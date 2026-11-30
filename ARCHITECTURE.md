@@ -10,15 +10,17 @@ what was chosen, the reasoning, what was rejected, and the trade-off accepted.
 ### 1.1 Separate agents joined by file contracts
 
 The pipeline is agent scripts under `research_assistant/agents/` (`agent0`…
-`agent7`) that communicate through files on disk, not function calls:
+`agent8`) that communicate through files on disk, not function calls:
 
 ```
-data/raw/*.pdf ─▶ agent1 ─▶ extracted_citations.json ─▶ agent2 ─▶ downloaded.json ─▶ agent3 ─▶ ChromaDB
+data/raw/*.pdf ─▶ agent1 ─▶ extracted_citations.json ─▶ agent2 ─▶ downloaded.json ─▶ agent3 ─▶ LanceDB
 ```
 
-Agents 5–7 (batch citing, manual ingestion, research chat) hang off the same
-`shared/` primitives and the same two indexes agent3 builds — they read the
-corpus, they don't extend this file chain.
+Agents 4–8 (single-sentence assistant, batch citing, manual ingestion, research
+chat, and citation verifier) hang off the same `shared/` primitives and the same
+two LanceDB tables (`physics_papers_v3` and `physics_summaries_v3`) that Agent 3
+builds — they read and audit against the corpus rather than extending this file
+chain.
 
 **Why.** Each stage is independently runnable and debuggable — you can re-run
 Agent 2 against a hand-edited `extracted_citations.json`, or inspect exactly
@@ -53,10 +55,10 @@ temp file in the same directory, `fsync`, then `os.replace` — so a reader sees
 either the previous file or the new one, never a half-written one. That matters
 more than it sounds: every reader of these files treats unparseable JSON as
 "start from scratch", so a single torn write during a power cut would silently
-discard a run's entire download history and fetch all of it again. The BM25
-pickle goes through the same path, where a partial write is worse still —
-`load_search_resources()` unpickles it on every query, so a torn one takes down
-every search path at once.
+discard a run's entire download history and fetch all of it again. Manifests
+(`ingested_v3.json`, `paper_index.json`, `downloaded.json`, seed audit caches)
+all go through this same atomic path (as did the legacy v1/v2 `bm25.pkl` index,
+where a partial write would have broken every search path at once).
 
 **Resuming skips what is settled, not what merely failed.** A key in
 `failed_downloads.json` is excluded from the next run only when its recorded
@@ -70,7 +72,7 @@ being written.
 
 ### 1.3 One implementation per capability, in `shared/`
 
-PDF processing, chunking, ChromaDB upsert, hybrid search, source-key derivation,
+PDF processing, chunking, LanceDB upsert, hybrid search, source-key derivation,
 durable file replacement, logging, retry — each lives once under `shared/` and
 is imported by every agent that needs it.
 
@@ -86,13 +88,14 @@ prompt the agent no longer used.
 `threading.RLock` against other threads in the process, and an `flock` on
 `data/ingest.lock` against other processes sharing a `DATA_DIR`.
 
-**Why.** Two ingests running at once corrupt the corpus rather than merely
-slowing each other down. `upsert_corpus()` allocates chunk ids by reading the
-collection's current maximum and counting up from it, so overlapping writers
-mint the same ids and one set of chunks is dropped. `rebuild_bm25()` rewrites a
-single pickle, so overlapping writers can leave an index that will not load at
-all. The ingestion manifest is a read-modify-write, so overlapping readers lose
-each other's updates.
+**Why.** Two ingests running at once risk corrupting manifests and duplicating
+work rather than merely slowing each other down. In v1/v2 (ChromaDB +
+`bm25.pkl`), concurrent writers minted colliding sequential chunk IDs and
+clobbered the single BM25 pickle. Even in v3 (`data/lancedb/` with
+content-addressed SHA-256 chunk IDs and MVCC Arrow fragments), `ingested_v3.json`
+and `paper_index.json` perform read-modify-write updates, Tantivy FTS rebuilds
+and zero-day MVCC compaction (`optimize()`) expect a single writer, and
+overlapping pre-parse deduplication sweeps can race on the same PDFs.
 
 This is not a hypothetical race. `watch.py` drives the `raw/` pipeline on one
 thread while its `pulled_pdfs/` watcher drains on another — and Agent 2 writes
@@ -108,7 +111,7 @@ silently.
 
 Long-running pipelines and batch operations support cooperative cancellation via `pipeline_status.cancel_requested` (`is_cancel_requested()`, `request_cancel()`, `clear_cancel_request()`).
 
-**Why.** Hard process termination (`SIGKILL`, thread aborts) during ingestion or vector store writes risks leaving ChromaDB in an inconsistent state or leaving orphaned locks. Cooperative cancellation polls for an abort signal between discrete item boundaries:
+**Why.** Hard process termination (`SIGKILL`, thread aborts) during ingestion or vector store writes risks leaving LanceDB fragments, manifests, or file locks in an inconsistent state. Cooperative cancellation polls for an abort signal between discrete item boundaries:
 - At every LangGraph graph node boundary
 - Between individual PDF downloads during reference fetching (Agent 2)
 - Between individual PDF parsings and summarization calls during ingestion (Agent 3)
@@ -246,37 +249,37 @@ where the axis read ±1.0; the embedder now takes the image directly (§4.9).
 median 242-character chunk that §4.7 describes; the sentence-window chunker
 replaced it.
 
-### 4.4 Chunk id encodes position
+### 4.4 Content-addressed chunk IDs (v3) vs positional IDs (v1/v2)
 
-ChromaDB ids are `chunk_0`, `chunk_1`, … assigned sequentially and never
-deleted. The integer doubles as the row's position in the BM25 corpus and the
-`texts` list.
+In legacy ChromaDB (v1/v2), chunk IDs were sequential (`chunk_0`, `chunk_1`, …)
+and never deleted so the integer doubled as the row's position in `bm25.pkl`. In
+index v3 (`shared/lance_store.py`, §14), chunk IDs are content-addressed SHA-256
+digests (`compute_chunk_id(doc_name, chunk_idx, text)`), and lexical search runs
+directly against LanceDB's embedded Tantivy FTS index over the same rows.
 
-**Why.** Hybrid search fuses a BM25 rank (array index) with a dense rank
-(ChromaDB id). They must refer to the same chunk. Encoding position in the id
-makes the mapping O(1) with no side table.
+**Why.** Content-addressed IDs allow targeted per-document deletes and repairs
+(`delete_by_document()`, reference-leak re-chunking, deduplication sweeps)
+without opening gaps in a global positional array or drifting out of sync with a
+separate BM25 pickle.
 
-**Trade-off.** The invariant (contiguous from zero, no deletes) is load-bearing
-but only partly enforced. Serialising ingestion (§1.4) closes the way two
-concurrent writers could mint the same id; nothing stops a manually deleted row
-from opening a gap. `hybrid_search` drops any id outside the loaded range and
-logs a warning rather than silently indexing the wrong chunk.
-
-### 4.5 Per-document summary, written to a separate collection
+### 4.5 Per-document summary, written to a separate table
 
 One LLM call per paper produces a 120–180-word summary, stored in
-`physics_summaries` (one row per document) — not in the main chunk collection.
+`physics_summaries_v3` (one row per document; `physics_summaries` in legacy v1)
+— not in the main chunk table.
 
 **Why.** This is the stage-1 index for two-stage retrieval (§5). It must be
 queryable independently of the chunks, and there is exactly one per paper, so a
-separate collection is the natural shape. Cost is one call per paper, once, at
+separate table is the natural shape. Cost is one call per paper, once, at
 ingest — not per chunk, not per query.
 
 ### 4.6 A chunk's identity is `(document, text)`, not `text`
 
 Re-ingesting a paper must not double its chunks, so `upsert_corpus()` skips text
-it has already stored. That check is keyed on the document *and* the text, and
-compares the text in the truncated form that actually reaches ChromaDB.
+it has already stored. That check is keyed on the document *and* the text
+(reflected in `compute_chunk_id(doc_name, chunk_idx, text)` in v3), and compares
+the text in the truncated form (`text[:EMBED_MAX_CHARS]`) that actually reaches
+the store.
 
 **Why both halves.** Keyed on text alone, the second of two papers sharing a
 sentence loses it — and boilerplate makes that common: shared method
@@ -286,18 +289,19 @@ follows". The passage then survives only under the first paper's
 output is citations, silently attributing a passage to the wrong paper is the
 worst failure it can have.
 
-**Why the truncated form.** `collection.add()` stores `text[:EMBED_MAX_CHARS]`.
+**Why the truncated form.** The store persists `text[:EMBED_MAX_CHARS]`.
 Comparing the full in-memory text against that stored prefix never matches for a
 long chunk, so every chunk over the limit was re-inserted on each run and the
 corpus grew a fresh copy of it every time.
 
-### 4.7 GROBID full text, then sentence windows (index v2 and v3)
+### 4.7 Docling AST + GROBID TEI, then sentence windows (index v2 and v3)
 
-Every PDF goes through GROBID's
-`processFulltextDocument` (TEI cached in `raw/grobid_output/`), and the
-chunker packs `pysbd` sentences into ~1,200-character windows within a
-section, with one sentence of overlap. PyMuPDF is the fallback, recorded per
-chunk as `extraction=pymupdf`.
+Index v2 routed every PDF through GROBID's `processFulltextDocument` (TEI cached
+in `raw/grobid_output/`), while index v3 promoted layout-aware Docling AST
+extraction (`PyPdfiumDocumentBackend`, cached in `data/docling_cache/`, §17)
+ahead of GROBID and PyMuPDF. Across both, the chunker packs `pysbd` sentences
+into ~1,200-character windows within a section, with one sentence of overlap.
+PyMuPDF remains the final fallback, recorded per chunk as `extraction=pymupdf`.
 
 **Why.** On the v1 corpus the median chunk was 242 characters and 45% were
 under 200 — chopped bibliography entries and font-map garbage, which BM25's
@@ -355,22 +359,23 @@ rests on the paper's text.
 
 **Why the crops are now data.** A future embedder re-embeds the image from its
 crop, so `data/images/` is no longer a debugging artefact to delete between
-runs. Chunk text and metadata are in Chroma, so a swap needs no GROBID run.
+runs. Chunk text and metadata are stored in LanceDB, so an embedder swap needs no
+new PDF parse.
 
 **Ollama detail.** Images are embedded only through `/api/embed` with
 `input=[{"text": "", "image": <base64>}]`. The `images=` field and
 `/api/embeddings` answer 200 with a text-only vector and ignore the image; the
 embedder checks the prompt-token count and raises if the image did not arrive.
 
-### 4.10 Ingestion v2: Deliberate scope boundaries and accepted losses
+### 4.10 Ingestion v2 historical scope boundaries (and v3 lifts)
 
-During the design and migration to Ingestion v2 (`CITATION_INDEX_VERSION=2`), five specific data sources were evaluated and intentionally excluded from indexing scope. These are documented architectural trade-offs, not unresolved defects:
+During the earlier migration to Ingestion v2 (`CITATION_INDEX_VERSION=2`), five data sources were intentionally excluded under the GROBID-only pipeline (items 1, 3, and 4 were subsequently lifted in Ingestion v3 via Docling, §§16.3 & 17.1):
 
-1. **Table cell contents**: GROBID `<tei:table>` rows and cell text are omitted from prose chunks. Table captions are always indexed as first-class `caption` chunks; fine-grained tabular cell retrieval is deferred.
+1. **Table cell contents (lifted in v3)**: v2 omitted GROBID `<tei:table>` cell text; v3 converts both Docling tables and GROBID TEI `<table>/<row>/<cell>` elements into structured Markdown tables.
 2. **Appendices**: Back-matter annexes (`<back><div type="annex">`) are skipped to prioritize peer-reviewed core body findings and maintain window coherence.
-3. **Display formulas**: Complex mathematical formulas are excluded from paragraph text chunks to prevent ASCII/Unicode glyph degradation from confounding dense and BM25 retrievals.
-4. **Vector-figure crops**: Rasterized crops rely on GROBID coordinate bounding boxes. For vector-only figures where coordinate bounding boxes are missing or approximate, crop generation is skipped gracefully while preserving the textual caption.
-5. **Legacy seed papers missing on-disk PDFs**: 19 seed papers from the early v1 corpus lacked full-text PDFs on disk (only cached summary/TEI records existed). The v2 index indexes only papers with confirmed full-text PDF files, keeping the on-disk PDF directory and ChromaDB index strictly in 1-to-1 parity.
+3. **Display formulas (lifted in v3)**: v2 dropped display formulas to avoid glyph soup; v3 extracts Docling and GROBID `<formula>` equations as LaTeX and retains math-heavy paragraphs (`alpha_ratio` tuning, §16.3).
+4. **Vector-figure crops (lifted in v3)**: v2 relied solely on GROBID `<graphic coords>`; v3 crops vector and raster figures directly from Docling visual canvas bounding boxes with subpanel merging (§17.1).
+5. **Legacy seed papers missing on-disk PDFs**: 19 seed papers from the early v1 corpus lacked full-text PDFs on disk (only cached summary/TEI records existed). Only confirmed on-disk PDFs (plus explicit Tier-2 abstract-only stubs in `physics_summaries_v3`, §16.5) are indexed.
 
 ---
 
@@ -421,14 +426,18 @@ that many papers fit. The measurement scripts are not in the repo yet.
 
 ### 5.2 `hybrid_search` gains a `doc_filter`
 
-Stage 2 passes the shortlisted document names. The dense side uses a ChromaDB
-`where={"document": {"$in": […]}}` filter; the sparse side post-filters the
-BM25 top-k by document. The candidate pool widens (`max(60, k·10)` instead of
-`max(15, k·3)`) because most global candidates get discarded by the filter.
+Stage 2 passes the shortlisted document names. In LanceDB (`shared/lance_store.py`),
+both the cosine vector search and the embedded Tantivy FTS search apply a
+`document IN (…) ` SQL predicate with `.prefilter(True)` so candidate scoring is
+strictly bounded to the shortlisted papers (replacing legacy ChromaDB `where`
+plus BM25 post-filtering). When citing or auditing a single paper, intra-document
+lexical rescue (`supplement_intra_doc_lexical_hits` in `shared/search.py`) further
+scans the paper's chunks for exact technical terms and author/year cues that
+dense embeddings or FTS tokenization might miss.
 
-**Why keep hybrid rather than dense-only for stage 2.** BM25 still matters for
-exact-term matches (a specific method name, a material) that dense retrieval
-blurs. Filtering both sides keeps that.
+**Why keep hybrid rather than dense-only for stage 2.** Lexical matching still
+matters for exact-term matches (a specific method name, Hamiltonian symbol, or
+material) that dense retrieval blurs. Filtering both sides keeps that.
 
 ### 5.3 Hybrid search = BM25 + dense + Reciprocal Rank Fusion
 
@@ -483,9 +492,11 @@ search-resource cache pay for part of it. Progress is shown per paper.
 ### 6.1 `shared/llm.py` — one abstraction for chat, streaming and embeddings
 
 Everything calls `chat()`, `chat_stream()` and `get_embeddings()`.
-`LLM_BACKEND` picks `ollama` | `openai` for chat; `EMBED_BACKEND` picks
-`ollama` | `openai` | `huggingface` for embeddings — the extra option exists
-because a deployment can serve chat itself but call out to
+`LLM_BACKEND` picks `ollama` | `gemini` | `openai` for chat (auto-selecting
+`gemini` with `gemini-2.5-flash` when `GEMINI_API_KEY` or `GOOGLE_API_KEY` is
+configured, otherwise defaulting to `ollama` with `gemma4:e2b`); `EMBED_BACKEND`
+picks `ollama` | `gemini` | `openai` | `huggingface` for embeddings — the extra
+option exists because a deployment can serve chat itself but call out to
 `huggingface_hub.InferenceClient` for embeddings, or vice versa.
 
 **Why.** The same code has to run two ways: fully local (Ollama daemon, nothing
@@ -521,9 +532,13 @@ rebuilding the store (`data/lancedb/`).
 ### 6.3 `config.py` is the only place constants live
 
 Every model name, path, threshold, rate limit, and RRF constant is in
-`config.py`, most overridable by environment variable. Paths anchor to
-`CITATION_DATA_DIR` (default: `<project>/data`, separate from the source tree
-— see §11.2).
+`config.py`, most overridable by environment variable (including
+`GEMINI_API_KEY`, `S2_API_KEY`, `OPENALEX_API_KEY`, and `UNPAYWALL_EMAIL`).
+Paths anchor to `CITATION_DATA_DIR` (default: `<project>/data`, separate from
+the source tree — see §11.2). `config.refresh_dotenv()` watches `.env` and
+`data/.env` mtimes and hot-reloads credentials (`app.py` and `shared/llm.py`
+invoke it automatically) so adding or rotating an API key takes effect without
+restarting the Streamlit server.
 
 **Why.** Changing a model or relocating the data store is a one-file edit, and
 the deployment configures everything through env vars without touching code.
@@ -565,8 +580,11 @@ per-file in the batch result.
 
 ### 8.1 One machine, one user, loopback only
 
-The tool runs where its user sits. `deploy/local.sh up` starts GROBID if it is not
-answering and the app on `127.0.0.1`; it starts, stops and removes nothing else.
+The tool runs where its user sits. `make up` (`deploy/local.sh up`) verifies the
+Python environment, starts GROBID if it is not answering, and launches the app on
+`127.0.0.1` (or `make docker-up` brings up the two-container `docker-compose.yml`
+stack on `127.0.0.1:8501` and `127.0.0.1:8070`); it starts, stops and removes
+nothing else.
 
 **Why.** It is a single-user tool: ingestion runs under one lock, there is no auth
 beyond an optional `APP_PASSWORD`, and the app spends the user's model API keys.
@@ -580,19 +598,21 @@ copy on their own corpus.
 
 ### 8.2 The corpus needs a real filesystem
 
-Should hosting ever be revisited: the corpus is `chroma.sqlite3` plus memory-mapped
-HNSW `.bin` files, with the BM25 pickle and the ingestion lock beside them.
+Should hosting ever be revisited: the corpus is LanceDB Apache Arrow `.lance`
+fragments and MVCC manifests (`data/lancedb/`), embedded Tantivy FTS segments,
+and `data/ingest.lock` (`flock`) plus atomic JSON manifests beside them.
 
 - **Object-store mounts cannot hold it.** Serverless platforms have no persistent disk;
-  the only durable option is a FUSE-mounted bucket, which has no POSIX file locking and
-  turns small random writes into whole-object rewrites. SQLite and a memory-mapped
-  vector index on that substrate is corruption, not slowness.
-- A machine with a persistent disk is an ordinary filesystem, and nothing in the
+  the only durable option is a FUSE-mounted bucket, which has no POSIX file locking
+  (`flock` on `ingest.lock` or Tantivy lockfiles) and turns small random writes and
+  atomic `os.replace` swaps into whole-object rewrites or torn state.
+- A machine with a persistent disk is an ordinary POSIX filesystem, and nothing in the
   application changes for persistence.
 
 **Rejected.** A managed NFS share gives real locking but costs far more than a
-single-user tool warrants. A managed Postgres with pgvector removes Chroma but rewrites
-`db.py`, `retrieve.py` and `ingestion.py`, and leaves the BM25 pickle homeless.
+single-user tool warrants. A managed Postgres with pgvector removes local columnar
+storage but rewrites `lance_store.py`, `retrieve.py` and `ingestion.py`, and loses
+embedded Tantivy lexical parity.
 
 ### 8.3 Streamlit, not Gradio or a custom frontend
 
@@ -635,23 +655,28 @@ chunks for one sentence; the audit judges every citation in a finished
 draft against re-retrieved evidence, with neighbour expansion and
 escalation. A wrong citation the gate lets through is still flagged there.
 
-### 9.2 Evidence is re-retrieved, not replayed
+### 9.2 Evidence is replayed when persisted, otherwise re-retrieved
 
-Agent 5 does not persist the chunk text it cited — `citation_entries` records
-only source metadata, and `_report.md` is prose. So the evidence behind a
-citation is not recoverable from Agent 5's output, and Agent 8 re-runs
-`hybrid_search` restricted to the cited source.
+Agent 5 persists the exact passage it judged for each inserted citation into
+`<stem>_citation_evidence.json` keyed bipartitely by `(sentence_idx, cite_key)`
+(`f"{sentence_idx}:{cite_key}"`, §16.2), deriving all sidecar filenames via
+`shared/draft_input.py:sidecar_path()` (`Path.with_name()`) so `.md` and `.tex`
+drafts never collide with or overwrite their source files. When Agent 8 audits an
+Agent 5 draft and finds `<stem>_citation_evidence.json`, it replays that exact
+persisted passage first; when auditing an externally authored draft, a seed
+paper (`seed_audit.py`), or a citation without a persisted entry, Agent 8 runs
+`hybrid_search` (plus intra-document lexical rescue) restricted to the cited
+source.
 
-**Why that is acceptable.** The question becomes "does this source's strongest
-evidence for this claim support it?" If even the best chunk fails, the citation
-is wrong regardless of what Agent 5 saw. The failure runs in the safe
-direction: re-retrieval cannot manufacture support the source does not
-contain. The report quotes the chunk that was judged under **Evidence
-judged** on every flagged citation (truncated to 400 characters), and the JSON
-record carries it in full for every citation, so the reader can always see
-which text the verdict rests on — including for `Does not support`, where
-`supporting_span` is legitimately `null` and the quoted chunk is the only
-evidence text there is.
+**Why both paths run in the safe direction.** Replaying persisted evidence avoids
+retrieval drift between Agent 5's gate and Agent 8's audit, while re-retrieval
+answers "does this source's strongest evidence for this claim support it?" and
+cannot manufacture support the source does not contain. The report quotes the
+chunk that was judged under **Evidence judged** on every flagged citation
+(truncated to 400 characters), and the JSON record carries it in full for every
+citation, so the reader can always see which text the verdict rests on —
+including for `Does not support`, where `supporting_span` is legitimately `null`
+and the quoted chunk is the only evidence text there is.
 
 The record's `sentence_index`, `claim` and `evidence` are the pipeline's own,
 never the model's: only the rubric's six fields are merged out of a reply, so
@@ -690,14 +715,17 @@ evaluation set (next) will measure.
 
 ### 9.6 Evidence: the top hit with its neighbours, then a second look
 
-Agent 8 retrieves `max(JUDGEMENT_TOP_K, JUDGEMENT_ESCALATE_TOP_K)` hits from
-the cited paper once, wraps each in its adjacent chunks (`expand_neighbours`),
-and judges the top `JUDGEMENT_TOP_K`. If that verdict reports it saw too
-little — `evidence_sufficiency` not *sufficient*, or *Unclear* / *Does not
-support* — it judges once more on the top `JUDGEMENT_ESCALATE_TOP_K`, capped
-at `JUDGEMENT_EVIDENCE_MAX_CHARS`. The second verdict stands; the first is
-kept (`first_judgement`, `first_sufficiency`, `escalated`). At most two calls
-per citation. `figure_description` chunks are never evidence.
+Agent 8 retrieves `max(JUDGEMENT_TOP_K, JUDGEMENT_ESCALATE_TOP_K)` hits
+(default `3` and `6`) from the cited paper once — supplemented by
+intra-document lexical rescue (`supplement_intra_doc_lexical_hits`) for exact
+technical terms — wraps each in its adjacent chunks (`expand_neighbours`), and
+judges the top `JUDGEMENT_TOP_K`. If that verdict reports it saw too little —
+`evidence_sufficiency` not *sufficient*, or *Unclear* / *Does not support* — it
+judges once more on the top `JUDGEMENT_ESCALATE_TOP_K`, capped at
+`JUDGEMENT_EVIDENCE_MAX_CHARS`. The second verdict stands; the first is kept
+(`first_judgement`, `first_sufficiency`, `escalated`). At most two calls per
+citation. `figure_image` and `figure_description` chunks (`EXCLUDED_FROM_EVIDENCE`)
+are never evidence.
 
 **Why.** `hits[0]` alone reported *strength: Insufficient* on a claim whose
 supporting paragraph sat one chunk away in the same paper. The rubric's
@@ -710,12 +738,12 @@ failure; now it drives one.
 
 ### 9.8 Scientific Source Assessor & Peer-Review Quality Grading
 
-`judgement/source_assessor.py` elevates citation audit from simple factual relation checking into true scientific rigor assessment. It inspects publication type, DOI prefixes, journal titles, and venue impact to classify cited evidence into standardized tiers (`SourceGrade`):
-- `RIGOROUS_PRIMARY`: High-impact peer-reviewed primary research journals (e.g. *Physical Review Letters*, *Physical Review B*, *Nature*, *Science*, *IEEE Transactions*). Special care is taken to recognize *Physical Review* publications as premier primary research despite the word "Review" in the publisher title.
+`judgement/source_assessor.py` elevates citation audit from simple factual relation checking into true scientific rigor assessment. Publication venues (`DownloadedPaper.venue`), retraction flags (`is_retracted`), and citation counts (`citation_count`) are persisted during reference fetching (`agent2_fetcher.py` / `academic_apis.py` via Crossref `container-title`, OpenAlex `primary_location.source.display_name`, Semantic Scholar `venue`, and Europe PMC `journalTitle`) and threaded through `audit/resolver.py` and `agent8_verifier.py`. `assess_source()` inspects publication type, DOI prefixes, journal/conference titles (avoiding bare-word `\b(science|cell)\b` substring false positives on titles like *Computer Science* or *Solar Cell*), and citation impact (`is_well_cited` at `citation_count >= 50`, evaluated independently of whether a venue string is present) to classify cited evidence into standardized tiers (`SourceGrade`):
+- `RIGOROUS_PRIMARY`: High-impact peer-reviewed primary research journals and flagship conferences across physics, ICT/AI, and biomedicine (e.g. *Physical Review Letters*, *Physical Review X/A–E*, *Nature*, *Science*, *Cell*, *IEEE Transactions*, *NeurIPS*, *ICML*, *ICLR*, *CVPR*, *ACL*, *ACM CCS*, *IEEE S&P*, *USENIX Security*, *NEJM*, *The Lancet*, *JAMA*, *BMJ*). Special care is taken to recognize *Physical Review* publications as premier primary research despite the word "Review" in the publisher title.
 - `STANDARD_PRIMARY`: General peer-reviewed journal or conference publications.
 - `SECONDARY_REVIEW`: Secondary surveys, reviews, or meta-analyses (*Reviews of Modern Physics*, *Chemical Reviews*, *Annual Reviews*) synthesizing existing primary studies.
-- `PREPRINT_UNREVIEWED`: Non-peer-reviewed preprints (identified via arXiv `10.48550`, bioRxiv `10.1101`, SSRN, Research Square, etc.).
-- `RETRACTED_OR_FLAWED`: Flagged or retracted literature containing corrupted data or withdrawn findings.
+- `PREPRINT_UNREVIEWED`: Non-peer-reviewed preprints (identified via arXiv `10.48550`, bioRxiv/medRxiv `10.1101`, SSRN, Research Square, etc.).
+- `RETRACTED_OR_FLAWED`: Flagged or retracted literature (`is_retracted=True`) containing corrupted data or withdrawn findings.
 - `UNKNOWN`: Insufficient metadata to evaluate publication status.
 
 ### 9.9 Deterministic Reliability Policy
@@ -834,14 +862,14 @@ making every run pay a cost that grows with the corpus, on top of whatever
 actual parsing it went on to do.
 
 **The fix.** `shared/manifest.py` replaces both sources of truth with
-`data/ingested.json`, a single JSON object mapping `pdf_key → ingest
-timestamp`, written atomically (temp file + `os.replace`, the same pattern
-`shared/fetch.py` already uses for downloads so a crash mid-write can't corrupt
-it). `load()` / `contains()` / `add()` / `add_many()` are all plain dict
-operations — no collection round-trip on the common path. The collection scan
-survives as `rebuild_from_collection()`, a repair function called on demand
-when the manifest itself is lost or corrupted, rather than something every
-ingest pays for.
+`data/ingested_v3.json` (in index v3; `data/ingested.json` in v1), a single JSON
+object mapping `pdf_key → ingest timestamp`, written atomically (temp file +
+`os.replace`, the same pattern `shared/fetch.py` already uses for downloads so a
+crash mid-write can't corrupt it). `load()` / `contains()` / `add()` /
+`add_many()` are all plain dict operations — no table round-trip on the common
+path. The table scan survives as `rebuild_from_collection()`, a repair function
+called on demand when the manifest itself is lost or corrupted, rather than
+something every ingest pays for.
 
 This was only free to do *now*, before the corpus exists — a manifest
 introduced against an already-populated collection would need a migration
@@ -887,13 +915,15 @@ warning, so an entire corpus can come out with no sections, captions or figures
 and nothing in the return value says so.
 
 That is the same shape of problem §11.1 solved for Agent 1, and it gets the
-same answer. Every entry carries the mode that produced it (`grobid` or
-`pymupdf`), and `ingest_pdfs()` returns `{"extraction": {"grobid": n,
-"pymupdf": n}}` counted per document, mirroring the `"extraction"` block Agent 1
-already writes into `extracted_citations.json`. A fallback also logs one
-batch-level summary instead of leaving the evidence scattered across per-PDF
-warnings. The result also carries `summaries` (attempted, made, failed) for the
-same reason: a model that cannot load must not look like a clean run.
+same answer. Every entry carries the mode that produced it (`docling`, `grobid`,
+`pymupdf`, or `ocr`, with `docling_cached` normalized to `docling` and
+`docling_ocr` normalized to `ocr` in `shared/ingestion.py`), and `ingest_pdfs()`
+returns `{"extraction": {"docling": n, "grobid": n, "pymupdf": n, "ocr": n}}`
+counted per document, mirroring the `"extraction"` block Agent 1 already writes
+into `extracted_citations.json`. A fallback also logs one batch-level summary
+instead of leaving the evidence scattered across per-PDF warnings. The result
+also carries `summaries` (attempted, made, failed) for the same reason: a model
+that cannot load must not look like a clean run.
 
 The tag rides on the corpus entries rather than the return type because
 `process_pdf()` can run inside a `ProcessPoolExecutor`, where only the return
@@ -992,13 +1022,14 @@ Managed by `research_assistant/tasks/workspace.py`:
   - `rationales/<task_id>_rationale.md`: Individual task rationales for each subagent.
   - `plan.json` & `antigravity_specs.json`: Machine-readable specifications for agent dispatch.
 
-### 13.6 Two-Cycle Reflexion Runner & Automated Test Harnesses
-During autonomous execution (`ExecutionMode.AUTONOMOUS`):
-1. **Subprocess Isolation**: Each task executes in an isolated Python subprocess, protecting the orchestrator from memory leaks, segfaults, or CUDA crashes.
-2. **Test Harness Generation (`harness.py`)**: A deterministic test harness (`harness_<task_id>.py`) verifies exit code 0, artifact presence, minimum file size, and tensor/tabular schemas.
-3. **Structured Failure Diagnostics**: If a test harness fails, `parse_execution_error` parses the exit code, error classification (`AssertionError`, `ImportError`, `TimeoutExpired`), failing assertion line, missing files, and stack trace.
-4. **Reflective Refinement**: The agent receives structured diagnostics and the previous code response, entering a second reflection cycle to refine the deliverables before re-testing.
-5. **Execution Scorecard**: Upon completion, `runner.py` compiles `execution_scorecard.md` recording task durations, SHA-256 artifact hashes, and certification status (`CERTIFIED_REPLICABLE` at 99%+, `PARTIALLY_REPLICATED` at 70%+).
+### 13.6 Two-Cycle Reflexion Runner, Simulation Dry Runs & Automated Test Harnesses
+`runner.py` supports two distinct execution modes so contract validation is never conflated with true empirical replication:
+1. **Simulation Dry-Run (`ExecutionMode.SIMULATION`, default)**: Materializes deterministic stub artifacts, runs generated contract test harnesses (`harness_<task_id>.py`), fails any task whose contract harness exits non-zero, and emits honest dry-run badges (`DRY_RUN_VALIDATED` at 99%+, `DRY_RUN_PARTIAL` at 70%+, `DRY_RUN_FAILED`) rather than claiming scientific replication.
+2. **Autonomous Execution (`ExecutionMode.AUTONOMOUS`, gated behind `--allow-untrusted-code`)**:
+   - **Subprocess Env-Stripping (`sandbox.py`)**: Each task runs in a child Python subprocess (`python -E -s`, stripping API keys/credentials from `os.environ` and pinning `OMP_NUM_THREADS=1`). Note that `sandbox.py` provides environment and user-site isolation, not OS container, namespace, or `seccomp` containment — hence the explicit `--allow-untrusted-code` consent gate.
+   - **Test Harness Generation (`harness.py`)**: A deterministic test harness (`harness_<task_id>.py`) verifies exit code 0, artifact presence, minimum file size, and tensor/tabular/JSON schemas.
+   - **Structured Failure Diagnostics & Reflexion**: If a harness fails, `parse_execution_error` extracts the exit code, error class (`AssertionError`, `ImportError`, `TimeoutExpired`), failing assertion line, missing files, and traceback, feeding them into a second reflective refinement cycle.
+   - **Replication Certification Scorecard**: Upon completion, `runner.py` compiles `execution_scorecard.md` recording task durations, SHA-256 artifact hashes, and empirical certification status (`CERTIFIED_REPLICABLE` at 99%+, `PARTIALLY_REPLICATED` at 70%+, `REPLICATION_FAILED`).
 
 ---
 
@@ -1011,7 +1042,7 @@ Historically, Marvin used ChromaDB as the primary vector store. While adequate f
 3. **Index Drift**: BM25 keyword search lived as a separate, fragile pickle file that had to be reconstructed and reloaded on each query.
 
 ### 14.2 The LanceDB Architecture (`shared/lance_store.py`)
-Marvin defaults to LanceDB (`CITATION_USE_LANCEDB=true`), storing tables directly on disk under `data/lancedb/` (`physics_papers_v3` and `physics_summaries_v3`):
+In index v3, serverless LanceDB is the sole active vector and lexical store (the legacy ChromaDB path and `CITATION_USE_LANCEDB` toggle have been removed), storing tables directly on disk under `data/lancedb/` (`physics_papers_v3`, `physics_summaries_v3`, and `quarantine_chunks_v3`):
 - **Apache Arrow Columnar Format**: Zero-copy disk-backed data representation allows instant reading of large metadata attributes without loading high-dimensional vector embeddings into memory.
 - **Embedded Tantivy Full-Text Search**: LanceDB natively integrates Tantivy for lexical search. Scientific punctuation characters (`[`, `]`, `:`, `(`, `)`, `^`, `/`, `-`, `\`, `"`) are automatically escaped in `escape_tantivy_query` before dispatch, preventing parser crashes on scientific formulas.
 - **Cosine Metric & Prefiltering**: Vector search explicitly uses `.metric("cosine")` and enables `.prefilter(True)` on document-scoped queries, ensuring that metadata filters are applied before computing vector nearest neighbours.
@@ -1027,20 +1058,22 @@ Breakthroughs in science frequently occur when a mathematical technique or exper
 
 Pipeline 3 (`research_assistant/transfer/`) operationalizes this process through a 4-stage pipeline:
 1. **Invariant Technique Cards (`data/transfer/cards/`)**:
-   - `cards.py` and `scripts/build_cards.py` scan papers across diverse fields and extract invariant methodology cards (`Card`), while `CardStore.prune()` (`--prune-stale`) drops cards whose source documents are no longer in the corpus.
+   - `cards.py` and `scripts/build_cards.py` scan papers across diverse fields and extract invariant methodology cards (`Card`), while `CardStore.prune()` (`--prune-stale`) drops cards whose source documents are no longer in the corpus and `CardStore.repair_evidence_links()` (`--repair-links`) re-anchors stale chunk IDs after corpus rebuilds or deduplication.
    - Each card strips out field-specific nouns (e.g. specific materials, biological organisms, or particle names) and records the abstract problem solved, operational steps (`mechanism`, 2–5 sequential actions), and verbatim evidence quotes.
    - `chunk_store.py` (`ChunkStore` protocol with `LanceChunkStore` and `SequenceChunkStore`) decouples card evidence, premise verification, and neighbour-window lookups from full-table offset scans.
-2. **Three-Tier Bottleneck Abstraction**:
-   - When given a target problem, `stages.ground()` extracts its computational bottlenecks and formulates three abstraction tiers: *specific*, *mid-level*, and *broad/domain-agnostic*.
-   - A fourth formulation ("what is inferred from what") is derived for inverse problems.
+2. **Three-Tier Bottleneck Abstraction, Operator Matching & Active Scouting**:
+   - When given a target problem, `stages.ground()` extracts its computational bottlenecks and formulates three abstraction tiers: *specific*, *mid-level*, and *broad/domain-agnostic*, plus a fourth inverse-problem formulation ("what is inferred from what").
+   - Candidate retrieval combines card embedding/lexical similarity with **mathematical operator-signature matching** across 5 canonical operator families (Fourier/spectral, variational/convex, Green's/resolvent, renormalization/coarse-graining, martingale/transport), **baseline-echo filtering** (preventing standard target-field baselines from occupying transfer slots), and **domain-echo discounting** (`_domain_echo_factor`, favouring genuinely cross-disciplinary mechanisms).
+   - `scout.py` (`--source-topic`, `--scout` / `enable_scout`) adds two-topic directed bridging (targeting a specific source discipline) and active LLM-guided scouting over arXiv/OpenAlex when the local corpus lacks distant analogies, synthesizing temporary `Card` objects directly from retrieved literature.
 3. **Analogical Mapping, Parallel Seed Development & Rebuttal Verification**:
    - `engine.py` develops independent candidate seeds concurrently via `ThreadPoolExecutor` (`TRANSFER_MAX_WORKERS`, default 3) using `develop_isolated()` and merges passages/warnings deterministically with `merge_developed()`.
    - Each proposal maps source roles to the target problem, argues mathematical *identifiability* (whether target measurements suffice to determine unknown parameters), and states concrete steps, a baseline, a directional prediction, and a refuting result.
    - Replies across transfer, critique, revision, and rebuttal-check stages are enforced by `replies.py` (`ReplyValidationError` and stage-specific nested schema validators with a targeted nudge retry).
    - An adversarial critique and revision pass scrutinizes hidden assumptions and scale/gauge/non-convexity failures; when `verify_rebuttals` is enabled, the critic checks whether each rebuttal actually holds (`rebuttal_accepted`) before allowing a broken core row to become `"contested"`.
-4. **Calibrated Deterministic Scoring, Prior Art & Persistence**:
+4. **Calibrated Deterministic Scoring, Resilient Prior Art & Persistence**:
    - `scoring.py` enforces hard set-aside gates (contradicted evidence, conceded core breaks, underdetermined identifiability, metric mismatch, prior art) and evaluates the 10-item `DEPTH_CHECKS` rubric.
-   - `score_transfer()` calibrates the final reward by prior-art status (verified against live arXiv and OpenAlex APIs via `prior_art.py`), contested core-row penalties, partial shape-match penalties (`TRANSFER_PARTIAL_SHAPE_PENALTY`), tune-only penalties, `premise_quality`, and `mechanism_overlap`.
+   - `prior_art.py` queries OpenAlex (`OPENALEX_API_KEY` polite/authenticated pool) and arXiv **independently** behind a thread-safe rate-limit lock (`ARXIV_RATE_LIMIT`, default 3.1s), HTTP 429/5xx exponential backoff, and per-query caching: if one provider fails or rate-limits, the surviving provider still verifies novelty, warnings are logged, and `PriorArt.error` surfaces partial or unchecked status cleanly in reports and UI badges rather than silently collapsing to `"unchecked"`.
+   - `score_transfer()` calibrates the final reward by prior-art status, contested core-row penalties, partial shape-match penalties (`TRANSFER_PARTIAL_SHAPE_PENALTY`), tune-only penalties, `premise_quality`, and `mechanism_overlap`.
    - `store.py` persists every completed run atomically as both JSON and rendered Markdown under `data/transfer/runs/` (from both `scripts/transfer.py` and `ui/transfer_tab.py`).
 
 ---
@@ -1084,11 +1117,12 @@ To resolve systemic extraction limitations inherent in GROBID (e.g., loss of com
    - Eliminates caption-box contamination: crops only the visual canvas coordinates of vector plots and photographic figures into `data/images/`, leaving caption text in structured chunk metadata.
    - Subpanel merging: groups adjacent or touching multi-panel subplots (`Figure 1a`, `Figure 1b`) on the same page into unified figure crops.
    - Decorative artifact and full-page rejection: filters out page border headers, decorative lines, and sub-60px visual artifacts ($W < 60\text{ px}$ or $H < 60\text{ px}$), as well as false-positive full-page crops (>80% page dimensions without captions).
-3. **Scanned Document Handling & Memory Optimization**:
-   - Integrated `needs_ocr()` pre-flight detection (`data/ocr_preflight.json`).
-   - Defaults to local EasyOCR with `--no-ocr` and `force_full_page_ocr=False` guards to prevent high-resolution image tensor memory spikes and kernel OOM kills.
-4. **PyMuPDF Fallback Guard (`shared/ingest_v2.py`)**:
+3. **Scanned Document Handling, Dual-Tier OCR & Memory Bounds**:
+   - Uses `PyPdfiumDocumentBackend` (`DOCLING_PDF_BACKEND=pypdfium`) with bounded layout/table batch sizes (`page_batch_size=1`, `layout_batch_size=1`, `queue_max_size=4`) and explicit converter teardown (`release_converters()` + glibc `malloc_trim(0)`) to prevent >6 GB C++ heap spikes on dense vector-graphic physics PDFs.
+   - `enable_ocr=True` gates `needs_ocr()` (`data/ocr_preflight.json`) rather than forcing `force_ocr=True`, so born-digital PDFs use fast native text extraction while genuinely scanned pages route to either local `easyocr` (`force_full_page_ocr=False`) or `vlm` (page-level Vision-LLM Markdown transcription via `shared.llm.chat()` in `ingest_v2.py` / `docling_extract.py`).
+4. **PyMuPDF Fallback & Batch Fetcher Guards (`shared/ingest_v2.py`, `shared/batch_uploader.py`)**:
    - When Docling yields an empty document tree (e.g. single-page synthetic notes or short non-hierarchical abstracts), `process_pdf_v2` automatically falls back to PyMuPDF text extraction, ensuring 100% chunk retention across edge cases.
+   - In `batch_uploader.py`, DOI batch resolution unpacks `(ok, reason)` tuples from Unpaywall before cascading to `try_europepmc()`, ensuring open-access Europe PMC full texts download whenever Unpaywall has no PDF link.
 
 ### 17.2 Corpus Deduplication & Canonical Manifest (`data/corpus_dedupe.json`)
 Before rebuilding the corpus, an automated deduplication analysis scanned all PDFs on disk:
@@ -1105,22 +1139,23 @@ LanceDB uses an append-only Multi-Version Concurrency Control (MVCC) architectur
 ### 17.4 Production Cutover & 1:1:1 Consistency Verification
 The cutover from staging (`data/lancedb_docling/`, `data/images_docling/`, `data/ingested_docling.json`) to production (`data/lancedb/`, `data/images/`, `data/ingested_v3.json`) was executed atomically with pre-cutover backups archived to `_archive_20261102/data_pre_docling/`.
 
-The production corpus satisfies strict 1:1:1 invariant consistency:
-- **Manifest (`data/ingested_v3.json`)**: exactly 1,719 entries.
-- **Papers Table (`physics_papers_v3`)**: exactly 1,719 distinct documents across 125,084 chunks.
-- **Summaries Table (`physics_summaries_v3`)**: exactly 1,719 distinct documents.
-- **Figure Images (`data/images/`)**: 14,668 clean figure crops with 0 small figures ($< 60\text{ px}$).
-- **Quarantine / Aliases**: 0 quarantined documents and 0 unresolved alias keys in the database.
+The initial cutover baseline satisfied strict 1:1:1 invariant consistency (and subsequent ingestions have grown the live store past `2,155` indexed documents and `1,938` `PaperIndex` records under the same invariants):
+- **Cutover Baseline (`data/ingested_v3.json`)**: 1,719 entries at cutover (`2,155`+ in the current workspace).
+- **Papers Table (`physics_papers_v3`)**: 1,719 distinct documents across 125,084 chunks at cutover.
+- **Summaries Table (`physics_summaries_v3`)**: 1,719 distinct documents at cutover.
+- **Figure Images (`data/images/`)**: 14,668+ clean figure crops with 0 small figures ($< 60\text{ px}$).
+- **Quarantine / Aliases**: 0 quarantined documents in active tables (`quarantine_chunks_v3` isolates quarantined chunks) and 0 unresolved alias keys.
 
 ---
 
-## 18. Post-Cutover Hardening: Modular Audit, Two-Layer Deduplication & Reference-Leak Repair
+## 18. Post-Cutover Hardening: 7-Step Citation Auditor Remediation, Two-Layer Deduplication & Corpus Metadata Joins
 
-### 18.1 Modular Citation Audit (`research_assistant/audit/`)
-To keep `shared/seed_audit.py` maintainable, TEI extraction, reference resolution/contextualization, and verdict report rendering were factored into `research_assistant/audit/`:
-- `extractor.py`: Extracts in-text citation claims and bibliography references from GROBID TEI XML.
-- `resolver.py`: Matches references against `downloaded.json`, contextualizes search queries from surrounding paragraphs, and attaches cited paper summaries.
-- `report.py`: Formats verdict explanations, badges, unassessed-item buckets, and Markdown scorecards.
+### 18.1 Modular Citation Audit & 7-Step Precision Remediation (`research_assistant/audit/`)
+To keep `shared/seed_audit.py` maintainable and eliminate bibliography-shift false negatives, extraction, alignment, contextualization, retrieval rescue, and report rendering live in `research_assistant/audit/` (benchmarked via `scripts/evaluate_auditor.py`):
+- `extractor.py` & `pdf_refs.py`: Extracts in-text citation claims and bibliography entries from GROBID TEI XML, then aligns TEI `<biblStruct>` entries against PyMuPDF numbered bibliography blocks via monotonic dynamic programming ($O(N_b \times N_s)$ in `pdf_refs.py`) to detect and repair merged, split, or shifted reference numbers before resolving sources.
+- `claim_text.py`: Isolates the sub-clause governed by `[THIS CITATION]` in multi-citation sentences (`... [1, 2] ... and ... [3]`) so the judge evaluates only the proposition attributed to the target reference rather than failing on sibling citations' claims.
+- `resolver.py` & `shared/search.py`: Matches references against `downloaded.json` (threading `venue`, `citation_count`, and `is_retracted`), contextualizes search queries from surrounding paragraphs, attaches cited paper summaries, and runs intra-document lexical rescue (`supplement_intra_doc_lexical_hits`) alongside hybrid search (`JUDGEMENT_ESCALATE_TOP_K=6`).
+- `report.py`: Formats verdict explanations, badges, disaggregated `reliability_breakdown` counters (`high`, `moderate`, `low`, `contradicted`, `unresolved`), unassessed-item buckets (`paywalled_missing`, `unlinked_reference`, `skipped_budget`), and Markdown scorecards.
 
 ### 18.2 Two-Layer Pre-Parse Deduplication (`paper_index.py`, `paper_header.py`, `store_dedupe.py`)
 To stop duplicate PDFs and abstract stubs from entering the index across batches:
@@ -1130,4 +1165,7 @@ To stop duplicate PDFs and abstract stubs from entering the index across batches
 
 ### 18.3 Reference-Leak Filtering & Cache-Based Repair (`bibliography.py`, `reference_repair.py`)
 Unlabelled reference lists that appear inside body sections are filtered during chunking by `shared/bibliography.py` (dropping runs of three or more consecutive citation-marked entries in addition to Docling `reference` items and bibliography headings). Existing papers ingested before that rule are audited and repaired via `shared/reference_repair.py` and `scripts/repair_reference_leak.py`, which re-chunk affected papers directly from their Docling caches without re-running PDF conversion.
+
+### 18.4 Corpus Explorer Multi-Index Metadata Resolution (`ui/corpus_tab.py`)
+Because corpus PDFs enter from three distinct channels — reference downloads (`downloaded.json`), seed discoveries/uploads (`seed_papers.json`), and manual/batch drops (`data/pulled_pdfs/` indexed in `paper_index.json`) — keying the Corpus Explorer table solely on bare filenames against `downloaded.json` missed papers keyed by `doi:` / `arxiv:` prefixes or manual ingestions. `build_corpus_explorer_records()` joins `PaperIndex` (`data/paper_index.json`), `downloaded.json`, and `seed_papers.json` across `source_key`, `doi:<id>`, `arxiv:<id>`, normalized paths, and filename stems so titles, publication years, venues, and identifiers populate consistently across the entire corpus.
 

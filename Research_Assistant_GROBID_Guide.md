@@ -2,7 +2,7 @@
 title: "Research Assistant: GROBID Setup Guide"
 subtitle: "Running the citation-extraction server with Docker"
 author: "Shardul Mukim"
-date: "2026-09-08"
+date: "2026-11-30"
 geometry: "margin=0.85in"
 fontsize: 11pt
 colorlinks: true
@@ -143,7 +143,16 @@ export GROBID_SERVER=http://their-machine-address:8070
 
 ### Starting GROBID again next time
 
-Docker does not remember to start GROBID for you after a reboot. Each time you sit down to work, run the same command from Part 2:
+Docker does not remember to start GROBID for you after a reboot. The easiest way to launch both GROBID and Marvin together (bound safely to `127.0.0.1`) is:
+```bash
+make up          # or: deploy/local.sh up
+```
+Or, to run the entire stack inside Docker Compose:
+```bash
+make docker-up   # or: docker compose up --build -d
+```
+
+If you prefer starting GROBID manually on its own before running `streamlit run app.py`, use the same command from Part 2:
 ```bash
 docker run --rm -d --name grobid -p 8070:8070 grobid/grobid:0.8.1
 ```

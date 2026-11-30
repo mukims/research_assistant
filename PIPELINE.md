@@ -23,14 +23,18 @@ reference extraction, is in
 Design rationale for every major choice is in
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
-Models run locally through [Ollama](https://ollama.com) by default, or against
-any OpenAI-compatible API (`LLM_BACKEND=openai`). A Streamlit UI
-([app.py](app.py)) is included. The
+Models run locally through [Ollama](https://ollama.com) by default, auto-select
+the Google Gemini API when `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) is configured
+(`LLM_BACKEND=gemini`), or connect to any OpenAI-compatible API
+(`LLM_BACKEND=openai`). A Streamlit UI ([app.py](app.py)) is included. The
 bibliographic lookups (Agent 0: arXiv / OpenAlex / Semantic Scholar; Agent 2:
-Crossref, Unpaywall, Europe PMC, arXiv) always go out to those services.
+Crossref, Unpaywall, Europe PMC, arXiv, OpenAlex, Semantic Scholar) always go
+out to those services.
 
-It runs on one machine, for one user: [deploy/local.sh](deploy/local.sh) starts GROBID
-and the app on `127.0.0.1`. See [deploy/README.md](deploy/README.md).
+It runs on one machine, for one user: `make up` ([deploy/local.sh](deploy/local.sh))
+starts GROBID and the app on `127.0.0.1`, or `make docker-up` launches the
+Docker Compose stack ([docker-compose.yml](docker-compose.yml)). See
+[deploy/README.md](deploy/README.md).
 
 ## Pipeline
 
@@ -38,15 +42,14 @@ and the app on `127.0.0.1`. See [deploy/README.md](deploy/README.md).
 |-------|--------|--------------|
 | **Agent 0 — Discoverer** | [agent0_discoverer.py](research_assistant/agents/agent0_discoverer.py) | Takes a free-text research idea and searches relevance-ranked indexes in turn — arXiv, then OpenAlex, then Semantic Scholar — downloading the first result whose PDF actually fetches (paywalled publisher links are skipped, not fatal). Saves it into `data/raw/` under a `source_key`-derived name and records the query → paper in `seed_papers.json`. If nothing downloads, `--url` / `discover_from_url()` takes an arXiv or direct-PDF link instead, and `--seed-file` / `discover_from_file()` seeds from a PDF you already have — validating the magic bytes, reading a title / DOI / arXiv id out of it, and filing it under the same `source_key` scheme (falling back to a content hash). With that path the research query is optional: left blank, it is inferred from the paper's title or filename. From here the rest of the pipeline runs unchanged. |
 | **Agent 1 — Extractor** | [agent1_extractor.py](research_assistant/agents/agent1_extractor.py) | Sends every PDF in `data/raw/` to a GROBID server and parses the TEI output into each paper's own metadata plus its full reference list (title, authors, year, DOI, raw string), scoring each consolidated DOI against the printed reference so grey-literature mismatches can be flagged. **When GROBID is unreachable — or returns no reference list for a particular paper — it falls back** to pattern-matching a numbered reference list (`[1]`, `1.`, `(1)`) out of that PDF's `pdftotext` output instead. The fallback is weaker (a raw string per reference, no DOIs, no authors/year), but it keeps the pipeline moving instead of dead-ending on a single external Java service. The path taken — `grobid`, `regex`, or `none` — is recorded per PDF, and a per-run count sits under `"extraction"` in `extracted_citations.json`. |
-| **Agent 2 — Fetcher** | [agent2_fetcher.py](research_assistant/agents/agent2_fetcher.py) | Collapses the references to distinct sources, resolves a DOI per source (trusting Agent 1 when it was confident, otherwise asking Crossref), and tries to download an open-access PDF from Unpaywall → Europe PMC → arXiv. Writes `downloaded.json` / `failed_downloads.json` atomically after every paper, so a crashed run resumes where it stopped. A recorded failure is skipped next run only when it was definitive (paywalled, not indexed, 404); a transient one (dropped connection, rate limit, 5xx, truncated body) is retried. A paper whose PDF is already in `pulled_pdfs/` under the name its source key gives (and starts with `%PDF-`) is adopted from disk instead of downloaded again, even when `downloaded.json` no longer lists it; it is recorded with `provider: local_file`. Two-layer duplicate guard: Layer 1 checks `data/paper_index.json` before downloading by DOI or arXiv ID (in Agent 0, Agent 2, and pasted inputs) and points to the existing file. Layer 2 drops duplicate PDFs before the Docling parse, using GROBID's header with a Docling first-pages fallback, including copies within one batch; the post-parse check remains as a backstop. Dropped files in `data/pulled_pdfs/` are deleted (seed papers and user uploads in `data/raw/` are kept on disk). An end-of-run sweep writes `data/dedupe_report.json` to report any remaining duplicate groups. |
-| **Agent 3 — Ingestor** | [agent3_ingestor.py](research_assistant/agents/agent3_ingestor.py) | For each downloaded PDF: Docling/GROBID full text split into sentence-window chunks, embedded into LanceDB (or ChromaDB); a rebuild of the Tantivy/BM25 index; **one LLM summary per paper** into a separate `physics_summaries_v3` collection; and, for every figure and table, a caption chunk plus the cropped image itself embedded by embeddinggemma-2. No model describes the image. Tracks what is ingested in `data/ingested_v3.json` so re-runs are cheap. Before ingesting abstract-only fallbacks, Agent 3 checks their normalized titles against existing PDFs and abstract stubs already in the store, skipping duplicates. The CLI script `scripts/dedupe_store.py` scans the store for existing duplicates across PDFs and stubs, generating a dry-run plan (`data/store_dedupe_plan.json`) and applying safe deletions to prune redundant chunks while preserving metadata and moving PDFs to quarantine. The result reports summaries that failed and figure images embedded. |
-| **Two-stage retrieval** | [shared/retrieve.py](research_assistant/shared/retrieve.py) | Stage 1: rank papers by summary similarity → LLM gate ("relevant prior work? Y/N") → shortlist. Stage 2: hybrid chunk search restricted to the shortlist. `research_answer()` then reads every shortlisted paper — its own restricted search and, in `map_reduce` mode, its own notes — and synthesises what is established, where the papers differ, and the gap, citing by checkable keys. |
+| **Agent 2 — Fetcher** | [agent2_fetcher.py](research_assistant/agents/agent2_fetcher.py) | Collapses the references to distinct sources, resolves a DOI per source (trusting Agent 1 when it was confident, otherwise asking Crossref with bidirectional title/author/year matching), and tries to download an open-access PDF from Unpaywall → Europe PMC → arXiv → OpenAlex/Semantic Scholar OA URLs (falling back to Tier-2 `abstract_only` records when full text is paywalled). Persists typed `DownloadedPaper` records (`venue`, `is_retracted`, `citation_count`, `doi`, `arxiv_id`, `abstract`) in `downloaded.json` / `failed_downloads.json` atomically so a crashed run resumes where it stopped. Definitive failures (paywalled, not indexed, 404) are skipped next run while transient ones (dropped connection, rate limit, 5xx) are retried; `backfill_failed_downloads()` unblocks recoverable entries. Two-layer duplicate guard: Layer 1 checks `data/paper_index.json` before downloading by DOI or arXiv ID and points to the existing file; Layer 2 drops duplicate PDFs before the Docling parse using GROBID's header with a Docling first-pages fallback. An end-of-run sweep writes `data/dedupe_report.json`. |
+| **Agent 3 — Ingestor** | [agent3_ingestor.py](research_assistant/agents/agent3_ingestor.py) | For each downloaded PDF: Docling layout-aware AST extraction (`PyPdfium` memory-bounded backend, gating `needs_ocr()` via `enable_ocr` and supporting `easyocr` or `vlm` OCR; GROBID/PyMuPDF fallback) split into sentence-window chunks, embedded into serverless LanceDB (`data/lancedb/`) with embedded Tantivy FTS; **one LLM summary per paper** into `physics_summaries_v3`; and, for every figure, a caption chunk plus the cropped image itself embedded by `embeddinggemma-2` (tables are exported directly as Markdown). Tracks what is ingested in `data/ingested_v3.json` so re-runs are cheap, deduplicates abstract-only fallbacks against existing PDFs/stubs, and reports extraction mode counts (`docling`, `grobid`, `pymupdf`, `ocr`), failed summaries, and embedded figure images. |
+| **Two-stage retrieval** | [shared/retrieve.py](research_assistant/shared/retrieve.py) | Stage 1: rank papers by summary similarity (`DOC_SELECT_K=6`) plus papers behind top whole-corpus hybrid chunks (`DOC_FLAT_K=6`) → batched LLM relevance gate → shortlist. Stage 2: hybrid chunk search restricted to the shortlist. `research_answer()` then reads every shortlisted paper — its own restricted search and, in `map_reduce` mode, its own notes — and synthesises what is established, where the papers differ, and the gap, citing by checkable `[P#]` keys. |
 | **Agent 4 — Assistant** | [agent4_assistant.py](research_assistant/agents/agent4_assistant.py) | Given a single sentence of draft text, runs hybrid search over the corpus and asks the LLM to rewrite the sentence with the correct `\cite{key}` inserted, plus an explanation of why that source supports the claim. |
-
-| **Agent 5 — Batch citer** | [agent5_batch_citer.py](research_assistant/agents/agent5_batch_citer.py) | The same job as Agent 4, over a whole draft file at once. Splits the text into sentences, batches an LLM citation-need check across them, then cites every sentence that needs it and the corpus supports. Writes the cited draft, a `_citations.json` key → source mapping (BibTeX input), and a `_report.md` explaining every decision sentence by sentence. Aborts and writes nothing if a batched verdict list cannot be aligned back to its input sentences, rather than guessing which verdict belongs to which sentence. |
-| **Agent 6 — Manual ingestor** | [agent6_manual_ingestor.py](research_assistant/agents/agent6_manual_ingestor.py) | Watches `data/pulled_pdfs/` for PDFs dropped in by hand — papers Agent 2 couldn't find automatically (e.g. paywalled, so downloaded manually) — and ingests each one through the same pipeline as Agent 3, with the same already-ingested check. `--once <file>` ingests a single PDF immediately instead of watching. |
-| **Agent 7 — Research chat** | [agent7_research_chat.py](research_assistant/agents/agent7_research_chat.py) | A multi-turn conversational agent over the ingested corpus, with `/sources` and `/export` (to a timestamped markdown file) commands. Streams its answers token-by-token via `shared.llm.chat_stream()` instead of returning one block. |
-| **Agent 8 — Verifier** | [agent8_verifier.py](research_assistant/agents/agent8_verifier.py) | Audits an already-cited draft. For every `\cite{key}` Agent 5 inserted, it re-retrieves the best-matching chunk from that source and asks a claim–evidence rubric whether the evidence actually supports the claim — decomposing the claim into `finding` / `scope` / `strength`, verdicting each, and aggregating into `Supports` / `Partially supports` / `Contradicts` / `Does not support` / `Unclear`. It reports rather than gates: a wrong citation stays in the draft and is flagged, with a slot table and a verbatim supporting span. Separately rates `evidence_sufficiency`, which distinguishes "the paper does not support this" from "retrieval did not return enough to tell". Writes `_verification.json` and `_verification.md`. Claims keep their sentence boundary (Agent 5 restores the full stop after `\cite{}`); the aggregate is derived from the slots in code and disagreement is recorded; the supporting span is verified verbatim; the top hit is judged with its neighbours and, when the verdict says it saw too little, re-judged once on the top 3. |
+| **Agent 5 — Batch citer** | [agent5_batch_citer.py](research_assistant/agents/agent5_batch_citer.py) | Segments a whole `.txt`, `.md`, or `.tex` draft into sentences, batches an LLM citation-need check across them (aborting cleanly if numbered verdicts drift), and deterministically inserts `\cite{cite_N}` via the claim–evidence judge (`CITATION_CITER_JUDGE=True`) when a retrieved passage supports the claim verbatim. Uses `sidecar_path()` (`Path.with_name()`) to write `_citations.json`, bipartite `(sentence_idx, cite_key)` `_citation_evidence.json`, and `_report.md` without overwriting non-`.txt` (`paper.md` / `paper.tex`) outputs. |
+| **Agent 6 — Manual ingestor** | [agent6_manual_ingestor.py](research_assistant/agents/agent6_manual_ingestor.py) | Watches `data/pulled_pdfs/` for PDFs dropped in by hand — papers Agent 2 couldn't find automatically — or batch-ingests directories (`--dir`) / single files (`--once <file>`) with `--ocr` and `--ocr-engine {easyocr,vlm}` through the shared `ingest_pdfs()` pipeline. |
+| **Agent 7 — Research chat** | [agent7_research_chat.py](research_assistant/agents/agent7_research_chat.py) | A multi-turn conversational agent over the ingested corpus, with query condensation, 5 analytical lenses, turn-to-turn focus search, rolling memory folding, and `/sources` + `/export` commands. Streams answers token-by-token via `shared.llm.chat_stream()`. |
+| **Agent 8 — Verifier** | [agent8_verifier.py](research_assistant/agents/agent8_verifier.py) | Audits an already-cited draft (or, via `shared/seed_audit.py`, a seed paper's own citations). Replays persisted `(sentence_idx, cite_key)` evidence from `_citation_evidence.json` when available, or re-retrieves from the cited paper (with intra-document lexical rescue and escalation from `JUDGEMENT_TOP_K=3` to `JUDGEMENT_ESCALATE_TOP_K=6`). Evaluates Rubric V1.6 (`finding` / `scope` / `strength`), derives the aggregate verdict in code, verifies verbatim supporting spans (preserving minus signs), enriches `venue` / `citation_count` / `is_retracted` from `downloaded.json`, and computes `SourceGrade` + `ReliabilityRating`. Writes `_verification.json` and `_verification.md` via `sidecar_path()`. |
 
 Agent 0 just leaves a PDF in `data/raw/`, which is exactly what Agent 1 already
 reads — nothing downstream needs to know it ran. The reference-list format
@@ -67,8 +70,8 @@ discover ─(no seed, --ask)─► fallback ─► END      answer from the mode
    ▼
 ingest_seed ─► extract ─(both strategies found nothing)─► END
                  ▼
-               fetch ─► ingest_refs ─(--ask)─► respond ─► END
-                             └───────────────────────────► END
+               fetch ─► ingest_refs ─(--ask or --audit-citations)─► respond ─► END
+                             └───────────────────────────────────────────────► END
 ```
 
 Each node wraps the same agent entry point you'd otherwise call by hand; the
@@ -76,13 +79,17 @@ conditional edges handle "no seed paper found" (answer from general knowledge,
 still asking for a PDF link) and "neither extraction strategy found anything to
 fetch". A dead GROBID server no longer ends the run on its own — Agent 1
 degrades to the regex fallback instead (see the Agent 1 row above), so this
-branch only fires when *that* also comes up empty.
+branch only fires when *that* also comes up empty. When `--audit-citations` is
+passed, the `respond` node also runs `shared/seed_audit.py` to audit the seed
+paper's in-text citations against its fetched references.
 Every agent keeps its own on-disk state, so a run that dies partway is resumed
 by running it again — finished stages no-op.
 
 ```bash
 python orchestrate.py --query "topological protection in disordered quantum wires"
 python orchestrate.py --query "..." --ask --workers 4
+python orchestrate.py --seed-file path/to/paper.pdf --ask --audit-citations
+python orchestrate.py --seed-url "https://arxiv.org/abs/2301.00001" --ask
 ```
 
 **[watch.py](watch.py)** is the other entry point: instead of one query-driven
@@ -100,45 +107,47 @@ python watch.py --chat        # watch mode + an interactive research chat in the
 
 ```
 research_assistant/                the checkout root
-├── pyproject.toml                 editable install; package + pytest config
-├── requirements.txt               the install (UI, orchestration, ingestion)
+├── pyproject.toml                 editable install; console entry points (marvin-orchestrate, marvin-tasks, marvin-watch) + pytest config
+├── Makefile                       developer & ops targets (install, install-test, test, up, down, status, docker-up, dist)
+├── Dockerfile  docker-compose.yml loopback containerized stack (marvin-app + grobid)
+├── requirements.txt               the install (UI, orchestration, Docling + LanceDB ingestion)
 ├── requirements-test.txt          the light packages CI installs
-├── .gitignore  .env.example
-├── model_final.pth                v1 layout checkpoint, no longer read (gitignored; safe to delete)
+├── .gitignore  .dockerignore  .env.example
 │
 ├── app.py                         Streamlit page layout: sidebar, seven tabs (Labs holds two more; also the container entry point)
-├── orchestrate.py                 LangGraph — one research idea, end to end
-├── orchestrate_tasks.py           CLI for the Agent task planner (plan / show / run)
+├── orchestrate.py                 LangGraph — one research idea or seed PDF, end to end
+├── orchestrate_tasks.py           CLI for the Agent task planner (plan / show / query / run)
 ├── watch.py                       watchdog daemon — directory-driven
 │
-├── README.md  HOW_TO_USE.md  PIPELINE.md  ARCHITECTURE.md  Research_Assistant_GROBID_Guide.md
+├── README.md  HOW_TO_USE.md  PIPELINE.md  ARCHITECTURE.md  SCOPE.md  Research_Assistant_GROBID_Guide.md
 │                                  (HOW_TO_USE.md is also rendered in-app, tab 7)
-├── GEMINI.md                      project invariants for the Gemini CLI agent
 │
 ├── research_assistant/            the installable package
-│   ├── config.py                  every model name, path and tunable
+│   ├── config.py                  every model name, path, tunable, and live .env refresh_dotenv()
 │   ├── prompts.py                 every prompt sent to a model
-│   ├── schemas.py                 inter-stage contracts: Reference, DownloadedPaper, SeedPaper
+│   ├── schemas.py                 inter-stage contracts: Reference, DownloadedPaper (with venue), SeedPaper
 │   ├── agents/
-│   │   ├── agent0_discoverer.py       idea → seed paper
+│   │   ├── agent0_discoverer.py       idea / URL / file → seed paper
 │   │   ├── agent1_extractor.py        PDF → reference list (GROBID + regex fallback)
-│   │   ├── agent2_fetcher.py          references → open-access PDFs
-│   │   ├── agent3_ingestor.py         PDFs → chunks + summaries
+│   │   ├── agent2_fetcher.py          references → open-access PDFs + bibliometrics
+│   │   ├── agent3_ingestor.py         PDFs → LanceDB chunks + summaries
 │   │   ├── agent4_assistant.py        one sentence → citation
-│   │   ├── agent5_batch_citer.py      whole draft → cited draft + report
-│   │   ├── agent6_manual_ingestor.py  dropped file → corpus
+│   │   ├── agent5_batch_citer.py      whole draft → cited draft + sidecars + report
+│   │   ├── agent6_manual_ingestor.py  dropped file / directory → corpus
 │   │   ├── agent7_research_chat.py    multi-turn chat over the corpus
 │   │   ├── agent8_verifier.py         cited draft → claim–evidence audit
 │   │   └── grobid_controller.py       agent-level re-export of shared/grobid_manager
-│   ├── audit/                  modular citation audit helpers (used by shared/seed_audit)
+│   ├── audit/                  modular citation audit helpers (used by shared/seed_audit and agent8)
 │   │   ├── extractor.py        TEI claim & bibliography extraction
-│   │   ├── resolver.py         reference matching, query contextualization, summary attachment
-│   │   └── report.py           verdict explanations, badges, and Markdown scorecard generation
+│   │   ├── pdf_refs.py         monotonic dynamic-programming alignment of GROBID biblStructs to PDF reference blocks
+│   │   ├── resolver.py         reference matching, bibliometric/venue enrichment, query contextualization, summary attachment
+│   │   └── report.py           verdict explanations, disaggregated reliability breakdown, and Markdown scorecard generation
 │   ├── judgement/
-│   │   ├── judge.py            claim–evidence rubric used by Agent 8 and the seed audit
-│   │   ├── prompt.md           the rubric prompt (frozen; only {{CONTEXT_BLOCK}} is filled)
+│   │   ├── judge.py            claim–evidence rubric used by Agent 8, Agent 5, seed audit, and technique transfer
+│   │   ├── prompt.md           the rubric prompt (frozen; invariant prefix cached across judgements)
 │   │   ├── policy.py           deterministic reliability rating from verdict + source grade
-│   │   ├── source_assessor.py  peer-reviewed / preprint / review heuristics for a cited source
+│   │   ├── source_assessor.py  peer-reviewed / preprint / review / venue & citation-impact grading (physics, ICT/AI, clinical)
+│   │   ├── evidence.py         evidence assembly, context-window warning, and escalation predicate
 │   │   ├── evalset.py  metrics.py  harvest.py  labeling.py  transforms.py
 │   │   │                       the judge evaluation harness (pure; scripts/ do the I/O)
 │   │   └── cases/              labelled examples: cases.jsonl (in-prompt), human.jsonl, transforms.jsonl
@@ -148,22 +157,23 @@ research_assistant/                the checkout root
 │   │   └── cases/              gold sets, one jsonl per seed paper, plus transfer_retro.jsonl
 │   ├── tasks/                  the Agent task planner (Pipeline 2); its tab is tasks/ui.py
 │   │   ├── extractor.py        paper methods → task graph (GROBID TEI, or PyMuPDF text)
-│   │   ├── retrieval.py        evidence for four facets from the corpus
+│   │   ├── retrieval.py        paper-scoped reference subgraph + 4-facet retrieval + TechniqueCard linking
 │   │   ├── iteration.py  critic.py   proposer–critic loop, at most three turns
 │   │   ├── graph.py            DAG checks, topological waves, Mermaid / Markdown / Antigravity export
 │   │   ├── roles.py  prompts.py  models.py   the six agent roles, their prompts, the data classes
 │   │   ├── runner.py  harness.py  sandbox.py  workspace.py  ui.py
-│   │   │                       wave execution, acceptance tests, stripped env, paper workspaces, Labs sub-tab
+│   │   │                       wave execution (DRY_RUN_VALIDATED vs CERTIFIED_REPLICABLE), harnesses, stripped env, workspaces, UI
 │   ├── transfer/               cross-disciplinary technique transfer (Pipeline 3); tab is ui/transfer_tab.py
-│   │   ├── models.py  deps.py  Card, Passage, Premise, Bottleneck, MappingRow, Transfer, RunResult, Deps, TransferSettings
-│   │   ├── cards.py            technique card extraction, CardStore/CardIndex search, and stale-card pruning
+│   │   ├── models.py  deps.py  Card, Passage, Premise, Bottleneck, MappingRow, Transfer, TechniqueLead, PriorArt, RunResult, Deps
+│   │   ├── cards.py            technique card extraction, operator signatures, CardStore/CardIndex search, link repair, pruning
 │   │   ├── chunk_store.py      ChunkStore protocol (LanceChunkStore / SequenceChunkStore) for fast chunk & neighbour lookup
 │   │   ├── premises.py         premise grounding against ChunkStore and the claim–evidence judge
 │   │   ├── prompts.py  replies.py  transfer/critique/revise/verify_rebuttal prompts and strict nested JSON validators
-│   │   ├── stages.py           grounding, bottleneck abstraction, candidate card search, isolated development, critique & rebuttal check
+│   │   ├── stages.py           grounding, bottleneck abstraction, domain-echo discounting, isolated development, critique & rebuttal check
+│   │   ├── scout.py            LLM-guided cross-disciplinary leads, two-topic bridging, and active OA card materialization
 │   │   ├── engine.py           parallel seed development (ThreadPoolExecutor), TransferEngine, call accounting
-│   │   ├── scoring.py          gates, 10-item depth checklist, calibrated reward (premise/shape/mechanism/tune penalties)
-│   │   ├── prior_art.py        arXiv and OpenAlex novelty verification and date bounds
+│   │   ├── scoring.py          8 zero-reward gates, 10-item depth checklist, calibrated reward
+│   │   ├── prior_art.py        decoupled arXiv + OpenAlex novelty verification with thread-safe rate limiting, retry, and date bounds
 │   │   ├── render.py  store.py  executive Markdown reports, Mermaid trees, and atomic JSON/Markdown persistence
 │   │   └── review.py           card review sheet generation and Gate F1 scoring
 │   ├── ui/                     the Streamlit UI that app.py lays out, one module per concern
@@ -173,33 +183,33 @@ research_assistant/                the checkout root
 │   │   │                       finished runs, audit report/jobs, sidebar widgets, first-run preflight checks
 │   └── shared/
 │       ├── llm.py              backend-agnostic chat / chat_stream / embeddings (timeouts, JSON schemas, client pool)
-│       ├── lance_store.py      LanceDB adapter: zero-copy cosine search, Tantivy FTS, prefiltering, compaction
-│       ├── docling_extract.py  Docling multi-modal parser: layout detection, vector figure cropping, Markdown tables, OCR routing
-│       ├── ingestion.py        process → upsert → mark → index (with two-layer dedupe & paper_index integration)
+│       ├── lance_store.py      LanceDB adapter: zero-copy cosine search, Tantivy FTS, prefiltering, MVCC compaction
+│       ├── docling_extract.py  Docling multi-modal parser (PyPdfium backend): layout, figure crops, tables, needs_ocr() & VLM OCR routing
+│       ├── ingestion.py        process → upsert → mark → index (two-layer dedupe, mode aliasing & paper_index integration)
 │       ├── paper_index.py  paper_header.py  dedupe_sweep.py  store_dedupe.py
 │       │                       canonical paper index, pre-parse header extraction, sweep & store duplicate cleanup
 │       ├── bibliography.py  reference_repair.py
 │       │                       unlabelled reference-run detection and Docling-cache chunk repair
 │       ├── tokenize.py         NFKC normalisation, English Snowball stemming, stopword removal
-│       ├── extract.py          PDF → Document: Docling/GROBID full-text TEI with PyMuPDF fallback
+│       ├── extract.py          legacy GROBID full-text TEI / PyMuPDF / OCR fallback extractor
 │       ├── chunking.py         sentence windows packed within sections (preserves math/quantitative text)
 │       ├── figures.py          figure crops: the cropping and the naming; the image embedding lives in ingest_v2
 │       ├── ingest_v2.py        PDF → corpus entries: extract, chunk, caption, crop, embed the image
-│       ├── ocr.py              Optical Character Recognition: local EasyOCR (MPS/CUDA) and Vision LLM
-│       ├── batch_uploader.py   multi-PDF / ZIP upload, directory scanning, and online identifier staging
-│       ├── draft_input.py      safe decoding of uploaded .txt / .md / .tex drafts
-│       ├── academic_apis.py    unified rate-limited Crossref / OpenAlex / arXiv / Unpaywall clients
+│       ├── ocr.py              Optical Character Recognition: local EasyOCR (MPS/CUDA/CPU) and Vision LLM
+│       ├── batch_uploader.py   multi-PDF / ZIP upload, directory scanning, and SSRF-guarded identifier staging
+│       ├── draft_input.py      safe decoding of .txt / .md / .tex drafts and extension-safe sidecar_path()
+│       ├── academic_apis.py    unified rate-limited Crossref / OpenAlex / Semantic Scholar / arXiv / Unpaywall clients
 │       ├── pdf_metadata.py     lightweight PDF header/title/DOI/arXiv metadata extraction
 │       ├── preflight.py        first-run dependency & model checks
 │       ├── seed_audit.py       seed paper's own citations → claims → judged against the corpus (UI tab 1)
-│       ├── claim_text.py       GROBID paragraph → judgeable sentences, citation roles, context
+│       ├── claim_text.py       GROBID paragraph → judgeable sentences, sub-clause locus focus, citation roles, context
 │       ├── run_jobs.py         pipeline runs as server-side jobs that outlive the browser session
 │       ├── pipeline_status.py  file-based progress, persistent cancellation ledger, and event history
 │       ├── chat_context.py     the mechanics of a research-chat turn (pure)
 │       ├── grobid_manager.py   GROBID lifecycle: start / stop / health (Docker, JAR or remote)
 │       ├── manifest.py         what has been ingested (data/ingested_v3.json, abstract_only tracking)
-│       ├── search.py           hybrid BM25/Tantivy + dense with Reciprocal Rank Fusion
-│       ├── retrieve.py         two-stage retrieval (summary shortlist → deep chunk search)
+│       ├── search.py           hybrid Tantivy/BM25 + dense with RRF, intra-doc lexical rescue, and section-diverse reranking
+│       ├── retrieve.py         two-stage retrieval (summary + flat-chunk shortlist → deep chunk search)
 │       ├── fetch.py            stream-a-PDF-to-disk-with-validation
 │       ├── source_key.py       deterministic identity for a reference / document
 │       ├── atomic.py           write-temp-then-replace, for every manifest on disk
@@ -211,36 +221,35 @@ research_assistant/                the checkout root
 │   ├── dedupe_store.py             detect and clean up duplicate PDFs/stubs in the LanceDB store
 │   ├── build_paper_index.py        backfill/build data/paper_index.json from PDFs on disk and manifests
 │   ├── repair_reference_leak.py    dry-run and repair stored papers whose text chunks contain reference lists
+│   ├── evaluate_auditor.py         6-stage deterministic + retrieval + optional --live-judge seed-auditor benchmark
 │   ├── evaluate_judge.py           judge / verifier evaluation on the held-out set; --compare two runs
 │   ├── evaluate_citer.py           citer evaluation against the seed papers' own citations
 │   ├── evaluate_transfer.py        transfer evaluation and retrodiction benchmark runner
-│   ├── build_cards.py              extract invariant technique cards from ingested corpus (--prune-stale drops removed docs)
+│   ├── build_cards.py              extract invariant technique cards (--prune-stale / --repair-links)
 │   ├── review_cards.py             generate Gate F1 card review sheets (--sheet) and score ratings (--score)
 │   ├── build_case_corpus.py        populate isolated case corpora for technique-transfer retrodiction benchmarks
-│   ├── transfer.py                 CLI for technique transfer pipeline (proposals, critic, reports)
+│   ├── transfer.py                 CLI for technique transfer (--source-topic, --scout, --show-cards)
 │   ├── judge_harvest.py  judge_label.py  judge_bench.py
 │   ├── index_stats.py              chunk-length distribution of the active index
 │   └── synth_compare.py            research_answer in both synthesis modes, side by side
 ├── notebooks/                      pipeline.ipynb: Agents 0-8 on one paper, swapping embedding and inference models
-├── deploy/                         local.sh: run the app on this machine, loopback only (and its README)
-├── tests/                          pytest suite (collects unittest.TestCase classes unchanged)
+├── deploy/                         local.sh and migrate_setup.sh: run and check the stack on 127.0.0.1 (and its README)
+├── tests/                          hermetic pytest suite (2,526 tests across 142 files; collects unittest.TestCase classes)
 ├── .github/workflows/tests.yml
 └── data/                           all runtime state (gitignored; CITATION_DATA_DIR overrides)
     ├── raw/                        PDFs to process; raw/grobid_output/ caches GROBID's TEI
     │   └── seed_audits/            cached seed audits, history/ of every run, runs/ (job results)
     ├── pulled_pdfs/                PDFs from Agent 2, or dropped by hand for Agent 6
     ├── drafts/                     drop a .txt here and watch.py runs Agent 5 on it
-    ├── eval/                       evaluation harness results (judge/, transfer/)
-    ├── lancedb/                    persistent LanceDB tables (physics_papers_v3, physics_summaries_v3)
-    ├── transfer/                   technique cards (cards/), runs, and evaluation results
+    ├── docling_cache/              cached DoclingDocument JSON ASTs
+    ├── eval/                       evaluation harness results (auditor/, judge/, transfer/)
+    ├── lancedb/                    persistent LanceDB tables (physics_papers_v3, physics_summaries_v3, quarantine_chunks_v3)
+    ├── transfer/                   technique cards (cards.jsonl), runs/, and evaluation results
     ├── jobs/                       server-side job status ledgers (<job_id>/status.json)
     ├── logs/
-    ├── corpus_dedupe.json          deduplication manifest: canonical kept IDs, alias mappings, and quarantine list
-    ├── physics_vectordb/           legacy ChromaDB store (read-only fallback)
+    ├── paper_index.json  dedupe_report.json  corpus_dedupe.json
     ├── seed_papers.json  extracted_citations.json  downloaded.json  failed_downloads.json
-    ├── ingested.json  bm25_index.pkl          the v1 index (read-only history; CITATION_INDEX_VERSION=1)
-    ├── ingested_v2.json  bm25_index_v2.pkl    the v2 index, nomic (read-only history; CITATION_INDEX_VERSION=2)
-    ├── ingested_v3.json  bm25_index_v3.pkl    the current index (embeddinggemma-2; CITATION_INDEX_VERSION=3)
+    ├── ingested_v3.json            the current ingestion manifest (embeddinggemma-2; CITATION_INDEX_VERSION=3)
     ├── images/                     figure crops; the source for any future image re-embed, so keep them
     ├── pipeline_status.json(.lock) live progress and persistent cancellation ledger
     └── ingest.lock                 flock held while a batch is ingesting
@@ -373,12 +382,12 @@ streamlit run app.py
   task-planner workspaces default to `CITATION_WORKSPACE_DIR` (`<project>/workspace_runs`).
   Code is anchored to the installed package, so scripts can be run from
   anywhere.
-- Storage: `CITATION_USE_LANCEDB` (`true` default: LanceDB disk-backed zero-copy vector store with cosine metric and Tantivy full-text search), `CITATION_LANCEDB_PATH` (default `<data>/lancedb`).
-- Backend: `LLM_BACKEND`, `EMBED_BACKEND`, `OPENAI_BASE_URL`, `OPENAI_API_KEY` /
-  `HF_TOKEN`, `CITATION_LLM_MODEL`, `CITATION_CHAT_MODEL`, `CITATION_EMBED_MODEL`, `LLM_REQUEST_TIMEOUT` (default `60`s).
-- Ingestion: `CITATION_IMAGES_DIR`, `CITATION_FIGURE_CROP_DPI`,
+- Storage: serverless LanceDB disk-backed zero-copy vector store with cosine metric, MVCC compaction, and embedded Tantivy full-text search at `CITATION_LANCEDB_PATH` (default `<data>/lancedb`).
+- Backend & live reload: `LLM_BACKEND`, `EMBED_BACKEND`, `GEMINI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_API_KEY` /
+  `HF_TOKEN`, `CITATION_LLM_MODEL`, `CITATION_CHAT_MODEL`, `CITATION_EMBED_MODEL`, `LLM_REQUEST_TIMEOUT` (default `60`s), `CITATION_OLLAMA_TIMEOUT` (default `600`s). Credential edits to `.env` or `data/.env` hot-reload automatically via `config.refresh_dotenv()`.
+- Ingestion & Docling: `CITATION_DOCLING_PDF_BACKEND` (`pypdfium2` default), `CITATION_DOCLING_BATCH_SIZE` (`1`), `CITATION_DOCLING_QUEUE_MAX_SIZE` (`4`), `CITATION_DOCLING_NUM_THREADS` (`2`), `CITATION_ENABLE_OCR` (`true`), `CITATION_OCR_ENGINE` (`easyocr` | `vlm`), `CITATION_OCR_MODEL_DIR`, `CITATION_IMAGES_DIR`, `CITATION_FIGURE_CROP_DPI`,
   `CITATION_SUMMARY_MODEL`, `CITATION_SUMMARY_MAX_CHARS`, `CITATION_CHUNK_TARGET_CHARS`,
-  `CITATION_CHUNK_MAX_CHARS`, `GROBID_FULLTEXT_TIMEOUT`, `CITATION_OCR_MODEL_DIR`.
+  `CITATION_CHUNK_MAX_CHARS`, `GROBID_FULLTEXT_TIMEOUT`.
 - Index: `CITATION_INDEX_VERSION` (3 default; 1 and 2 open the older read-only indexes and
   need their own `CITATION_EMBED_MODEL`). A collection records its embedder and refuses a different one.
 - Retrieval: `CITATION_DOC_SELECT_K` (stage-1 summary shortlist size, default `6`),
@@ -389,12 +398,11 @@ streamlit run app.py
   `CITATION_SYNTHESIS_PER_PAPER_CHUNKS`, `CITATION_SYNTHESIS_PER_PAPER_MAX_CHARS`,
   `CITATION_SYNTHESIS_TEMPERATURE`.
 - Agent 1: `GROBID_SERVER`, `GROBID_BATCH_CONCURRENCY`.
-- Agent 0: `CITATION_SEARCH_PROVIDERS` (default `arxiv,openalex,semanticscholar`,
-  tried in order), `OPENALEX_MAILTO`, `S2_API_KEY` (optional Semantic Scholar
-  key — the keyless pool is heavily rate-limited).
-- Verifier: `CITATION_JUDGEMENT_MODEL`, `CITATION_JUDGEMENT_TOP_K` (default 3, expands to 6), `CITATION_JUDGEMENT_ESCALATE_TOP_K`, `CITATION_JUDGEMENT_NEIGHBOUR_WINDOW`, `CITATION_JUDGEMENT_EVIDENCE_MAX_CHARS`, `CITATION_AUDIT_MAX_CLAIMS` (default `100`), `CITATION_AUDIT_DEFERRED_PAYWALL_THRESHOLD` (default `0.90`).
-- Technique Transfer: `CITATION_TRANSFER_CRITIC_MODEL`, `CITATION_TRANSFER_TEMPERATURE`, `CITATION_TRANSFER_BOTTLENECK_TEMPERATURE`, `CITATION_TRANSFER_MAX_WORKERS` (default `3`), `CITATION_TRANSFER_CONTESTED_PENALTY`, `CITATION_TRANSFER_PARTIAL_SHAPE_PENALTY`, `CITATION_TRANSFER_TUNE_PENALTY`.
-- Misc: `UNPAYWALL_EMAIL`, `CITATION_LOG_DIR`, `CITATION_LOG_FILE=0`.
+- Agent 0 & Bibliometrics: `CITATION_SEARCH_PROVIDERS` (default `arxiv,openalex,semanticscholar`,
+  tried in order), `UNPAYWALL_EMAIL`, `OPENALEX_MAILTO`, `OPENALEX_API_KEY` (optional OpenAlex key for elevated daily rate limits), `S2_API_KEY` (optional Semantic Scholar key).
+- Verifier & Auditor: `CITATION_JUDGEMENT_MODEL`, `CITATION_JUDGEMENT_VOTES`, `CITATION_JUDGEMENT_SELECTIVE_VOTES` (`true`), `CITATION_JUDGEMENT_SECOND_PASS` (`true`), `CITATION_JUDGEMENT_TOP_K` (default `3`, escalates to `6`), `CITATION_JUDGEMENT_ESCALATE_TOP_K`, `CITATION_JUDGEMENT_NEIGHBOUR_WINDOW`, `CITATION_JUDGEMENT_EVIDENCE_MAX_CHARS`, `CITATION_AUDIT_MAX_CLAIMS` (default `100`), `CITATION_AUDIT_DEFERRED_PAYWALL_THRESHOLD` (default `0.90`), `CITATION_AUDIT_CHECK_UNCITED` (default `false`).
+- Technique Transfer: `CITATION_TRANSFER_CRITIC_MODEL`, `CITATION_TRANSFER_TEMPERATURE`, `CITATION_TRANSFER_BOTTLENECK_TEMPERATURE`, `CITATION_TRANSFER_MAX_WORKERS` (default `3`), `CITATION_TRANSFER_SCOUT_MAX_PAPERS` (default `3`), `CITATION_TRANSFER_CONTESTED_PENALTY`, `CITATION_TRANSFER_PARTIAL_SHAPE_PENALTY`, `CITATION_TRANSFER_TUNE_PENALTY`.
+- Misc: `APP_PASSWORD`, `CITATION_LOG_DIR`, `CITATION_LOG_FILE=0`.
 
 ## Pipeline 2: Scientific Paper-to-Agent Task Decomposition & Replication
 
@@ -450,11 +458,11 @@ While Pipeline 1 builds literature corpora and answers research questions, **Pip
 | **Proposer-Critic Refinement** | `research_assistant.tasks.iteration` | Multi-turn refinement engine (`ProposerCriticEngine`). Runs up to 3 turns between proposer and critic to iteratively eliminate blocking flaws and optimize replication quality. |
 | **Test Harness Generator** | `research_assistant.tasks.harness` | Generates deterministic Python test harnesses (`harness_<task_id>.py`) asserting file existence, minimum byte sizes, non-empty outputs, and tensor/tabular schemas. |
 | **Agent Roles & Prompts** | `research_assistant.tasks.roles` | Specialized role definitions, capabilities, tool access, and dynamic task prompt formatting for 6 personas: `devops_agent`, `data_engineer`, `model_architect`, `experiment_runner`, `evaluation_agent`, and `audit_agent`. Includes instructions for maintaining `rationale.md`. |
-| **Reflexion Runner & Dispatcher** | `research_assistant.tasks.runner` | Orchestrates topological wave execution, manages artifact routing between parent/child tasks, writes pre-execution `rationale.md` files (AUTOMAT protocol), executes Two-Cycle Reflexion against test harnesses with structured error diagnostics, and compiles `execution_scorecard.md`. |
+| **Reflexion Runner & Dispatcher** | `research_assistant.tasks.runner` | Orchestrates topological wave execution, manages artifact routing between parent/child tasks, writes pre-execution `rationale.md` files (AUTOMAT protocol), separates simulation ratings (`DRY_RUN_VALIDATED` / `DRY_RUN_PARTIAL` / `DRY_RUN_FAILED`, failing tasks if contract harnesses fail) from autonomous ratings (`CERTIFIED_REPLICABLE` / `PARTIALLY_REPLICATED` / `REPLICATION_FAILED`), executes Two-Cycle Reflexion against test harnesses with structured error diagnostics, and compiles `execution_scorecard.md`. |
 | **Workspace Manager** | `research_assistant.tasks.workspace` | Creates and manages dedicated paper root directories (`workspace_runs/<paper_id>/`), strictly protected from persistent data directories. Materializes the complete Markdown bundle (`plan.md`, `dag.md`, `scorecard.md`, `paper_summary.md`, `rationale.md`, `rationales/*.md`, `README.md`, `plan.json`, `antigravity_specs.json`). |
 | **Graph Visualizer & Exporter** | `research_assistant.tasks.graph` | Color-coded Mermaid DAG flowcharts, comprehensive executive Markdown execution plans, Google Antigravity subagent invocation payloads, and atomic JSON persistence. |
 | **Streamlit Interface** | `research_assistant.tasks.ui` | The **Agent task planner (experimental)** tab under Labs in `app.py`: interactive paper selection, upload staging, instant DAG synthesis, live pan/zoom Mermaid flowcharts, expandable task cards, and single-click wave execution. |
-| **CLI Orchestrator** | `orchestrate_tasks.py` | Command-line interface for planning (`plan`), running (`run`), and previewing (`show`) task graphs with automatic workspace materialization. |
+| **CLI Orchestrator** | `orchestrate_tasks.py` | Command-line interface (`marvin-tasks`) for planning (`plan`), inspecting (`show`), querying the paper's reference subgraph (`query`), and running (`run`, requiring `--allow-untrusted-code` for `--mode autonomous`) task graphs. |
 
 ### Two-Level Hierarchical Critic & Quantitative Rubric Scorecard
 
@@ -513,23 +521,27 @@ python orchestrate_tasks.py plan path/to/paper.tei.xml --format json -o plan.jso
 python orchestrate_tasks.py show plan.json --format markdown
 python orchestrate_tasks.py show plan.json --format mermaid
 
-# 3. Execute the planned task graph (dry-run simulation)
+# 3. Query the paper's reference subgraph for a task
+python orchestrate_tasks.py query plan.json -q "Hamiltonian spectral cutoff" --scope subgraph
+
+# 4. Execute the planned task graph (dry-run simulation -> DRY_RUN_VALIDATED)
 python orchestrate_tasks.py run plan.json --mode simulation --report-out report.md
 ```
 
 ## Pipeline 3: Cross-Disciplinary Technique Transfer (Methodology Translation)
 
-**Pipeline 3** (`research_assistant/transfer/`) mines the corpus for foundational techniques established in other disciplines and translates them to overcome target computational or experimental bottlenecks.
+**Pipeline 3** (`research_assistant/transfer/`) mines the corpus (and optionally scouts live open-access literature) for foundational techniques established in other disciplines and translates them to overcome target computational or experimental bottlenecks.
 
 ```
                     ┌────────────────────────┐
                     │ Target Problem Query   │
+                    │ (+ Optional Source Fld)│
                     └───────────┬────────────┘
                                 │
                                 ▼
                     ┌────────────────────────┐
-                    │ Candidate Card Search  │
-                    │ (Abstracted Invariants)│
+                    │ Card Search & Scouting │
+                    │ (Operator-Matched)     │
                     └───────────┬────────────┘
                                 │
                                 ▼
@@ -546,7 +558,7 @@ python orchestrate_tasks.py run plan.json --mode simulation --report-out report.
                                 │
                                 ▼
                     ┌────────────────────────┐
-                    │ Prior-Art Verification │
+                    │ Decoupled Prior-Art    │
                     │ & Deterministic Score  │
                     └────────────────────────┘
 ```
@@ -555,24 +567,26 @@ python orchestrate_tasks.py run plan.json --mode simulation --report-out report.
 
 | Module | Location | Responsibilities |
 |---|---|---|
-| **Transfer Engine & Deps** | `research_assistant.transfer.engine`, `deps.py` | Orchestrates grounding, candidate card search, parallel seed development (`ThreadPoolExecutor`, `TRANSFER_MAX_WORKERS`), `TransferEngine`, and call accounting. |
-| **Card Indexing & ChunkStore** | `research_assistant.transfer.cards`, `chunk_store.py` | Builds, stores, prunes, and searches invariant `Card` structures (`CardStore`, `CardIndex`); `ChunkStore` (`LanceChunkStore` / `SequenceChunkStore`) decouples chunk and neighbour lookups from offset scans. |
-| **Stages, Premises & Replies** | `research_assistant.transfer.stages`, `premises.py`, `prompts.py`, `replies.py` | Problem grounding, 3-tier bottleneck abstraction, isolated transfer development, adversarial critique, revision, critic rebuttal verification (`verify_rebuttals`), premise checking, and strict nested JSON reply validation (`ReplyValidationError`). |
-| **Data Models** | `research_assistant.transfer.models` | Dataclasses for `Passage`, `Premise`, `Bottleneck`, `Card`, `MappingRow`, `Identifiability`, `Step`, `Critique`, `PriorArt`, `Scores`, `Transfer`, and `RunResult`. |
-| **Scoring & Prior Art** | `research_assistant.transfer.scoring`, `prior_art.py` | Enforces set-aside gates, evaluates the 10-item `DEPTH_CHECKS` rubric, calibrates reward by `premise_quality`, `shape_factor`, `mechanism_overlap`, contested/tune penalties, and queries arXiv/OpenAlex prior art. |
+| **Transfer Engine & Deps** | `research_assistant.transfer.engine`, `deps.py` | Orchestrates grounding, optional active scouting, candidate card search, parallel seed development (`ThreadPoolExecutor`, `TRANSFER_MAX_WORKERS`), `TransferEngine`, and call accounting. |
+| **Card Indexing & ChunkStore** | `research_assistant.transfer.cards`, `chunk_store.py` | Builds, stores, repairs (`repair_evidence_links`), prunes, and searches invariant `Card` structures (`CardStore`, `CardIndex`) with 5-family mathematical operator signatures; `ChunkStore` (`LanceChunkStore` / `SequenceChunkStore`) decouples `(document, seq)` lookups from offset scans. |
+| **Active Scouting & Bridging** | `research_assistant.transfer.scout` | Proposes cross-disciplinary `TechniqueLead`s, supports two-topic bridging (`source_topic`), fetches missing target/source OA papers from arXiv/OpenAlex, ingests them, and materializes new verified technique cards dynamically. |
+| **Stages, Premises & Replies** | `research_assistant.transfer.stages`, `premises.py`, `prompts.py`, `replies.py` | Problem grounding, 3/4-tier bottleneck abstraction (with forward-problem guards), baseline-echo filtering, domain-echo discounting (`_domain_echo_factor`), isolated transfer development, adversarial critique, revision, rebuttal verification, and nested JSON reply validation (`ReplyValidationError`). |
+| **Data Models** | `research_assistant.transfer.models` | Dataclasses for `Passage`, `Premise`, `Bottleneck`, `Card`, `MappingRow`, `Identifiability`, `Step`, `Critique`, `PriorArt` (with `error` telemetry), `Scores`, `TechniqueLead`, `Transfer`, and `RunResult`. |
+| **Scoring & Prior Art** | `research_assistant.transfer.scoring`, `prior_art.py` | Enforces 8 hard zero-reward gates, evaluates the 10-item `DEPTH_CHECKS` rubric, calibrates reward, and queries OpenAlex (`OPENALEX_API_KEY` supported) and arXiv independently with thread-safe rate limiting (`ARXIV_RATE_LIMIT` lock), retry, and query caching. |
 | **Renderer, Store & Review** | `research_assistant.transfer.render`, `store.py`, `review.py` | Generates Markdown dossiers and Mermaid trees, atomically saves JSON + Markdown runs to `data/transfer/runs/`, and generates/scores Gate F1 card review sheets. |
 
 ### CLI Usage
 
 ```bash
-# 1. Extract technique cards across the corpus (once; resumes incrementally; --prune-stale drops removed docs)
+# 1. Extract technique cards across the corpus (resumes incrementally; --prune-stale / --repair-links available)
 python scripts/build_cards.py
 
 # 2. Search candidate cards and bottlenecks for a query
 python scripts/transfer.py -q "inverse problem parameter recovery under correlated noise" --show-cards
 
-# 3. Execute full transfer run with adversarial critique and prior art verification
+# 3. Execute full transfer run (optionally bridging from a source discipline with active OA scouting)
 python scripts/transfer.py -q "inverse problem parameter recovery under correlated noise"
+python scripts/transfer.py -q "inverse problem parameter recovery under correlated noise" -s "compressed sensing" --scout
 
 # 4. Generate or score Gate F1 card review sheets
 python scripts/review_cards.py --sheet
@@ -584,14 +598,13 @@ python scripts/evaluate_transfer.py --retrieval-only
 ## Development
 
 ```bash
-pip install -e .
-pip install -r requirements-test.txt
-CITATION_LOG_FILE=0 python -m pytest tests/ -v
+make install-test   # or: pip install -e . && pip install -r requirements-test.txt
+make test           # or: CITATION_LOG_FILE=0 python -m pytest tests/ -v
 ```
 
-The suite exercises pure logic — citation parsing, paper naming, extractor
-filing, ingestion bookkeeping, retrieval ranking, task decomposition, and DAG execution — and needs none of the heavy
-stack (ChromaDB, PyTorch, an LLM backend, GROBID). CI
+The suite (`2,526` tests across `142` files) exercises pure logic — citation parsing, monotonic DP bibliography alignment, paper naming, extractor
+filing, ingestion bookkeeping, retrieval ranking, rubric enforcement, task decomposition, dry-run/autonomous DAG execution, and technique transfer — with outbound TCP sockets blocked, needing no
+PyTorch, LLM backend, or GROBID. CI
 (`.github/workflows/tests.yml`) runs it on Python 3.10 and 3.12 and separately
 import-sweeps every module in the package to catch a broken import that no
 test happens to cover.

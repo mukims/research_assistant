@@ -59,13 +59,13 @@ experimental, so treat what they produce as leads, not findings.
 
 | Tab | You give him | He gives you |
 |-----|--------------|--------------|
-| **Citation auditor** | a published paper — one PDF to **Audit this paper**, or one or more PDFs (or a ZIP) to **Add papers to library** without auditing | he parses its in-text citations with GROBID, fetches the open-access references, and checks each citation against the cited paper's text: a verdict, the passage behind it, and an upload card for every paywalled reference he couldn't reach. Scanned papers and notes are automatically salvaged via local OCR. Optionally a related-work synthesis across them |
-| **Cite a draft** | a `.txt`, `.md` or `.tex` draft, uploaded or pasted (a `.tex` file is read as its body text, existing `\cite` keys kept; the cited draft comes back as text with `\cite` keys, not a compilable `.tex`) | the cited draft, a key → source map for BibTeX, a sentence-by-sentence report, and a verdict on every citation: *supports*, *partially*, *contradicts*, *does not support*, or *unclear* |
+| **Citation auditor** | a published paper — one PDF to **Audit this paper**, or one or more PDFs (or a ZIP) to **Add papers to library** without auditing | he parses its in-text citations and bibliography via GROBID TEI + monotonic dynamic-programming PDF alignment, fetches open-access references, grades venue/retraction reliability, and checks each citation against the cited paper's text: a verdict, the verbatim passage behind it, and an upload card for every paywalled reference he couldn't reach. Scanned papers and notes are salvaged via OCR. Optionally a related-work synthesis across them |
+| **Cite a draft** | a `.txt`, `.md` or `.tex` draft, uploaded or pasted (a `.tex` file is read as its body text, existing `\cite` keys kept; the cited draft comes back as text with `\cite` keys, not a compilable `.tex`) | the cited draft, a key → source map (`_citations.json`), bipartite evidence log (`_citation_evidence.json`), a sentence-by-sentence report (`_report.md`), and an Agent 8 verdict on every citation: *supports*, *partially*, *contradicts*, *does not support*, or *unclear* |
 | **Research idea** | a research idea, an uploaded seed PDF, or a seed link (arXiv or direct URL) | a corpus built from the literature, starter prompt exploration, a synthesis of what's already been done (deep Map-Reduce notes or fast single-pass), an audit of the seed paper, Markdown/BibTeX export, and an instant handoff button to brainstorm the findings in Research Chat |
 | **Research chat** | questions | streamed answers grounded in the corpus, with the sources he used |
-| **Corpus library** | a folder of PDFs, a ZIP archive, or a list of DOIs/arXiv IDs/URLs | batch ingestion directly into LanceDB (or ChromaDB) and Tantivy/BM25 index with parallel workers, OCR for scanned papers, deduplication, and an interactive corpus inspector |
-| **Labs: Agent task planner** (experimental) | a paper — a PDF from your library, an upload, GROBID TEI XML, or plain-text methods notes | a dependency graph of replication tasks, grouped into parallel waves and assigned to six agent roles; a Mermaid flowchart, a Markdown plan and Antigravity agent specs to download; and a replication scorecard if you run it (a dry run, or autonomously, with the model writing each task's deliverables) |
-| **Labs: Technique transfer** (experimental) | a problem description or question from your scientific field | a cross-disciplinary technique transfer proposal: bottlenecks restated without field-specific jargon, matching technique cards from other disciplines, role-by-role mappings, refutable predictions, an adversarial critic debate, prior-art checks (arXiv, OpenAlex), and verifiable reward scoring |
+| **Corpus library** | a folder of PDFs, a ZIP archive, or a list of DOIs/arXiv IDs/URLs | batch ingestion directly into serverless LanceDB and embedded Tantivy FTS with parallel workers, two-layer pre-parse deduplication, OCR for scanned papers (`easyocr` or `vlm`), and a `PaperIndex`-backed corpus inspector |
+| **Labs: Agent task planner** (experimental) | a paper — a PDF from your library, an upload, GROBID TEI XML, or plain-text methods notes | a dependency graph of replication tasks, grouped into parallel waves and assigned to six agent roles; a Mermaid flowchart, a Markdown plan and Antigravity agent specs to download; and an execution scorecard (`DRY_RUN_VALIDATED` for stub dry runs, or `CERTIFIED_REPLICABLE` / `PARTIALLY_REPLICATED` in autonomous mode) |
+| **Labs: Technique transfer** (experimental) | a problem description or bottleneck (plus an optional source discipline to bridge from and active literature scouting) | a cross-disciplinary technique transfer proposal: bottlenecks restated without field-specific jargon, operator-matched technique cards (with optional live OA scouting), role-by-role mappings, identifiability checks, refutable predictions, an adversarial critic & rebuttal debate, decoupled arXiv + OpenAlex prior-art checks, and verifiable reward scoring |
 | **How to use** | nothing | [HOW_TO_USE.md](HOW_TO_USE.md), the step-by-step guide |
 
 Cite a draft and Research chat need a corpus, so build one in Corpus library,
@@ -137,11 +137,13 @@ When executed, a **Two-Cycle Reflexion Runner** runs tasks wave-by-wave, generat
 deterministic acceptance test harnesses, parses structured failure diagnostics
 (exit code, error type, failing assertions, missing files, tracebacks), and gives
 failing tasks one reflection cycle to refine deliverables before compiling a
-final `execution_scorecard.md`. Read the scorecard for what it is: the
-rating (`CERTIFIED_REPLICABLE` at 99%+, `PARTIALLY_REPLICATED` from 70%) is the
-share of tasks whose acceptance check passed. It does not say the paper's
-numbers were reproduced, and a dry run, which fills in placeholder data, can
-earn the top rating.
+final `execution_scorecard.md`. Read the scorecard for what it is: simulation
+mode (`--mode simulation`) validates DAG wiring and contract schemas over stub
+artifacts and earns `DRY_RUN_VALIDATED` (`DRY_RUN_PARTIAL` / `DRY_RUN_FAILED` if
+a contract check fails), never `CERTIFIED_REPLICABLE`. Even in `--mode autonomous`,
+`CERTIFIED_REPLICABLE` (at 99%+) and `PARTIALLY_REPLICATED` (from 70%) measure the
+share of tasks whose generated contract harness passed — not whether the paper's
+reported benchmark numbers were reproduced.
 
 Retrieval is two-stage so his reading stays bounded as the corpus grows:
 shortlist papers by their one-paragraph **paper summaries** plus the papers
@@ -180,16 +182,25 @@ runs directly from the **Technique transfer** tab in the UI or from the command 
 
 1. **Technique cards.** `scripts/build_cards.py` reads every paper in the corpus
    once and writes a card for each method in it that someone in another field
-   could carry out. A card holds the method's own name, the problem it solves
-   (worded so that no material, system or field is named), how it works in two
-   to five steps, and one sentence from the paper as evidence, which the judge
-   checks. Surveys, databases and benchmarks get no card, on purpose.
-2. **Bottlenecks.** For your problem he grounds himself in the nearest papers and
-   names what makes it hard. Each bottleneck is restated three ways (specific,
-   mid, broad) with the field's nouns taken out. A problem that infers something
-   from measurements gets a fourth restatement, saying what is inferred from what.
-3. **Transfers.** Each restatement searches the cards, and the best few per
-   bottleneck become proposals:
+   could carry out (`--prune-stale` drops removed papers; `--repair-links`
+   re-links stale chunk sequences via Arrow projection without LLM calls). A card
+   holds the method's own name, the problem it solves (worded so that no material,
+   system or field is named), how it works in two to five steps, and one sentence
+   from the paper as evidence, which the judge checks. Surveys, databases and
+   benchmarks get no card, on purpose.
+2. **Bottlenecks & active scouting.** For your problem he grounds himself in the
+   nearest papers (or, when `--scout` / **Active LLM-Guided Discovery** is enabled
+   on a sparse topic, automatically pulls open-access target and cross-disciplinary
+   bridge papers and builds verified cards on demand) and names what makes it hard.
+   Each bottleneck is restated three ways (specific, mid, broad) with the field's
+   nouns taken out. A problem that infers something from measurements gets a fourth
+   restatement, saying what is inferred from what (while forward simulations are
+   guarded against spurious inverse-problem framing).
+3. **Transfers.** Each restatement searches the cards — blending dense cosine
+   similarity, lexical overlap, a 5-family mathematical operator-signature bonus,
+   baseline-echo filtering, and domain-echo discounting so genuinely cross-field
+   cards surface above same-domain variants — and the best few per bottleneck
+   become proposals:
    - a role-by-role mapping from the source problem to yours;
    - an argument about whether your measurements can determine the unknowns;
    - concrete steps, a baseline, a prediction, and the result that would refute it.
@@ -204,20 +215,23 @@ runs directly from the **Technique transfer** tab in the UI or from the command 
    - a metric that misses the problem;
    - prior art that already did it.
 
-   Then a ten-item depth checklist, and a bonus when OpenAlex and arXiv turn up
-   no prior art. Rebutted objections, partial problem-shape matches, imperfect
-   premise support, weak mechanism overlap, and mere tuning of the current
-   method cost reward.
+   Then a ten-item depth checklist, and a bonus when decoupled OpenAlex and arXiv
+   prior-art checks turn up no prior art. Rebutted objections, partial problem-shape
+   matches, imperfect premise support, weak mechanism overlap, and mere tuning of
+   the current method cost reward.
 
 ```bash
-python scripts/build_cards.py                         # once; resumes where it stopped (add --prune-stale to drop removed docs)
-python scripts/transfer.py -q "your problem" --show-cards   # bottlenecks and candidate cards only
-python scripts/transfer.py -q "your problem"                # the full run
+python scripts/build_cards.py                                      # once; resumes (--prune-stale / --repair-links available)
+python scripts/transfer.py -q "your problem" --show-cards          # bottlenecks and candidate cards only
+python scripts/transfer.py -q "your problem"                       # full run over local cards
+python scripts/transfer.py -q "your problem" -s "compressed sensing" --scout   # two-topic bridge + active OA card discovery
 ```
 
 - **Where the report goes:** the full run (CLI and UI) writes a Markdown report
   and a JSON record to `data/transfer/runs/`.
 - **Options:**
+  - `--source-topic` (`-s`) bridges techniques specifically from a named source discipline.
+  - `--scout` (`--scout-max-papers`) proposes external technique leads and dynamically fetches/builds missing open-access cards.
   - `--exclude` keeps named documents out of the run.
   - `--before-year` counts only prior art published before that year.
   - `--bottlenecks` and `--techniques` tune how many bottlenecks and candidate
@@ -240,11 +254,11 @@ Results will follow when there are some. He has not been told this is a promise.
 
 Sometimes you already have forty PDFs in a folder, a ZIP archive from a colleague, or a list of DOIs, and you don't want Marvin searching arXiv for papers you're already looking at.
 
-The **Corpus library** tab bypasses discovery and feeds documents straight into LanceDB (or legacy ChromaDB) and the Tantivy/BM25 index:
-- **Multi-File & ZIP Upload**: Drag in dozens of PDFs or drop a `.zip` archive. Marvin validates `%PDF-` magic headers, extracts titles/metadata, and stages them cleanly.
+The **Corpus library** tab bypasses discovery and feeds documents straight into serverless LanceDB and the embedded Tantivy/BM25 index:
+- **Multi-File & ZIP Upload**: Drag in dozens of PDFs or drop a `.zip` archive (guarded against ZIP bombs and path traversal). Marvin validates `%PDF-` magic headers, deduplicates against `PaperIndex` and GROBID/Docling first-page headers before parsing, and stages them cleanly.
 - **Local Folder Scan**: Point him at any directory on disk (e.g. `/Users/you/papers/`) with recursive scanning to ingest an entire local library at once.
-- **Batch DOIs / URLs / arXiv IDs**: Paste a raw list of identifiers (one per line). Marvin resolves them via Unpaywall, Europe PMC, or arXiv, downloads the open-access PDFs, and embeds them.
-- **Corpus Explorer**: An interactive table of everything in his index, with document keys, timestamps, and direct DOI/arXiv links.
+- **Batch DOIs / URLs / arXiv IDs**: Paste a raw list of identifiers (one per line). Marvin checks local `PaperIndex` hits first, then resolves missing items via Unpaywall → Europe PMC → arXiv (with DNS-resolved SSRF protection on direct URLs), downloads the open-access PDFs, and embeds them.
+- **Corpus Explorer**: An interactive inspector joined across `PaperIndex`, `downloaded.json`, and `seed_papers.json`, showing resolved titles, authors, venues, timestamps, and direct DOI/arXiv links.
 
 Headless batch ingestion from the terminal:
 ```bash
@@ -255,12 +269,12 @@ python -m research_assistant.agents.agent6_manual_ingestor --dir /path/to/papers
 
 Historical journal reprints, photocopy PDFs, handwritten lab notebooks, and whiteboard photos have one thing in common: GROBID and PyMuPDF see zero extractable font characters. Previously, Marvin marked these as `scanned_or_empty` and threw them away.
 
-Now he reads them:
-- **Automatic Scanned-PDF Detection**: `is_scanned_pdf()` detects documents lacking a digital text layer (< 50 chars/page) and routes them straight to the OCR engine.
+Now he reads them without slowing down born-digital PDFs:
+- **Automatic Scanned-PDF Preflight**: `needs_ocr()` checks average character density (< 50 chars/page), hybrid scan pages ($\ge 20\%$ image pages with $< 20$ chars), and font-encoding corruption ($> 5\%$ `\ufffd` replacement chars). Leaving **Enable OCR** on keeps clean digital PDFs on the fast `PyPdfium` digital Docling path and invokes OCR *only* when a document actually needs it.
 - **Dual-Tier OCR Engine**:
-  - **Local EasyOCR** (default): Runs offline on Apple Silicon Metal Performance Shaders (MPS) or CUDA GPU using bundled weights (`data/models/ocr/`). Clusters bounding boxes into natural reading order, de-hyphenates split words (`super-\nconducting` $\to$ `superconducting`), and filters artifact noise.
-  - **Vision LLM Mode** (`vlm`): Routes page renderings to multimodal vision models (`gemini-3.5-flash-lite` or Ollama vision) for handwritten notes, complex mathematical notation, and low-contrast scans.
-- **Seamless Indexing**: Produces standard `Document(..., extraction="ocr")` objects with page-tracked paragraphs, which flow into sentence-window chunking, vector embedding, and BM25 retrieval without downstream changes.
+  - **Local EasyOCR** (default): Runs offline on Apple Silicon Metal Performance Shaders (MPS), CUDA GPU, or CPU using bundled weights (`data/models/ocr/`). Clusters bounding boxes into natural reading order, de-hyphenates split words (`super-\nconducting` $\to$ `superconducting`), and filters artifact noise.
+  - **Vision LLM Mode** (`vlm`): Wired end-to-end through `ingest_v2.py` and `docling_extract.py`, routing scanned page renderings to multimodal vision models (`gemini-3.5-flash-lite` or Ollama vision) for handwritten notes, complex mathematical notation, and low-contrast scans.
+- **Seamless Indexing**: Produces standard `Document` objects (`extraction="docling_ocr"` or `"ocr"`, tallied under `ocr` in batch reports) with page-tracked paragraphs that flow directly into sentence-window chunking, vector embedding, and Tantivy FTS.
 - **UI & CLI Controls**: Toggle OCR and select the engine in the **Corpus library**, **Citation auditor**, or **Research idea** tabs, or via `--ocr` / `--ocr-engine` on the CLI:
 
 ```bash
@@ -320,38 +334,39 @@ docker run --rm -d --name grobid -p 8070:8070 grobid/grobid:0.8.1
 streamlit run app.py
 ```
 
-- **One command instead of the last two.** `deploy/local.sh up` starts GROBID if it is not
-  answering, then the app, listening on `127.0.0.1` only (a bare `streamlit run app.py`
-  listens on every network interface). `status` and `down` do what they say.
-  See [deploy/README.md](deploy/README.md).
-- **The vector store defaults to LanceDB (`CITATION_USE_LANCEDB=true`)**, storing disk-backed
+- **One command instead of the last two.** `make up` (or `deploy/local.sh up`) starts GROBID
+  if it is not answering, verifies `lancedb` and `docling` imports, then starts the app listening
+  on `127.0.0.1` only (a bare `streamlit run app.py` listens on every network interface).
+  `make status`, `make down`, and `make docker-up` (`docker compose up --build -d`) do what
+  they say. See [deploy/README.md](deploy/README.md).
+- **The vector store runs natively on serverless LanceDB**, storing disk-backed
   columnar Apache Arrow tables under `data/lancedb/` (`physics_papers_v3` and `physics_summaries_v3`)
-  with embedded Tantivy full-text search. It requires no background server process, supports concurrent
-  readers/writers across processes safely, and compacts intermediate MVCC versions to keep disk usage
-  minimal (~780 MB for 1,719 papers and 125,000+ chunks). Legacy ChromaDB on `localhost:8000` is also
-  supported (`CITATION_USE_LANCEDB=false`).
-- **Models** run locally through [Ollama](https://ollama.com) by default. Set
+  with embedded Tantivy full-text search. It requires no background DB daemon, supports safe
+  concurrent readers, verifies embedder identity (`db.check_embedder()`), and compacts intermediate
+  MVCC versions to keep disk usage compact (~600 MB for 2,150+ indexed documents).
+- **Models & live `.env` reload** run locally through [Ollama](https://ollama.com) by default. Set
   `GEMINI_API_KEY` to use Gemini (`gemini-3.5-flash-lite`) for chat, synthesis
   and judging, or `LLM_BACKEND=openai` (with `OPENAI_BASE_URL` /
   `OPENAI_API_KEY`) for any OpenAI-compatible endpoint. Embeddings stay on
-  Ollama (`embeddinggemma-2`, which embeds text and figure images) with Gemini.
+  Ollama (`embeddinggemma-2`, which embeds text and figure images). Editing `.env` or
+  `data/.env` while the app is running propagates updated keys automatically via `config.refresh_dotenv()`.
 - **Access code.** Set `APP_PASSWORD` and the app asks for it before anything
   else. Unset, it is open.
 - **GROBID** is how Agent 1 reads reference lists. Without it Marvin still
   runs, but falls back to regex extraction — no DOIs, no authors, and
   noticeably fewer downloads. Setup and troubleshooting:
   [Research_Assistant_GROBID_Guide.md](Research_Assistant_GROBID_Guide.md).
-- **Unpaywall** requires a contact address on every request, and Crossref uses
-  the same one to put you in its faster "polite" pool. There is no default:
-  until you set your own (`export UNPAYWALL_EMAIL=you@example.com`) Unpaywall
-  lookups are skipped and Crossref and OpenAlex get no contact address.
-- **OpenAlex** now gives requests without an API key a small daily budget, shared
-  by everyone on your network's address (about a hundred searches). Once it runs
-  out:
-  - paper searches carry on with the other providers;
-  - technique-transfer prior-art checks come back `unchecked` until the budget resets.
+- **Unpaywall** requires a contact address on every request, and Crossref and
+  OpenAlex use the same one to put you in their faster "polite" pools. Until you
+  set your own (`export UNPAYWALL_EMAIL=you@example.com`), Unpaywall lookups are
+  skipped and Crossref and OpenAlex get no contact address.
+- **OpenAlex** gives anonymous requests a small shared daily budget; set
+  `OPENALEX_API_KEY` (and `S2_API_KEY` for Semantic Scholar) for higher limits.
+  In Technique Transfer, OpenAlex and arXiv prior-art lookups are decoupled and
+  rate-limited across worker threads, so if one provider throttles, the surviving
+  provider still scores prior art and logs a warning rather than collapsing to `unchecked`.
 
-Without the UI, one research idea end to end:
+Without the UI, one research idea end to end (`marvin-orchestrate` or `python orchestrate.py`):
 
 ```bash
 python orchestrate.py --query "topological protection in disordered quantum wires" --ask
@@ -360,17 +375,19 @@ python orchestrate.py --query "topological protection in disordered quantum wire
 `--seed-url` or `--seed-file` seeds from a paper you already have instead of
 searching, and `--audit-citations` also audits that paper's own citations.
 
-The task planner has its own command line: `plan` turns a paper (PDF, TEI XML
-or text) into a task graph, `show` renders it, `run` executes it.
+The task planner has its own command line (`marvin-tasks` or `python orchestrate_tasks.py`): `plan` turns a paper (PDF, TEI XML
+or text) into a task graph, `show` renders it, `query` searches its reference subgraph, and `run` executes it.
 
 ```bash
 python orchestrate_tasks.py plan paper.pdf --format json -o plan.json     # add --heuristic to skip the model
 python orchestrate_tasks.py show plan.json --format mermaid
+python orchestrate_tasks.py query plan.json -q "spectral cutoff wavevector"
 python orchestrate_tasks.py run plan.json --mode simulation --report-out report.md
 ```
 
-`--mode simulation` only validates the graph and writes placeholder
-deliverables. `--mode autonomous` has the model write each task's deliverables
+`--mode simulation` only validates the graph, runs contract harnesses over stub
+deliverables, and emits `DRY_RUN_VALIDATED` (`DRY_RUN_FAILED` if a contract fails).
+`--mode autonomous` has the model write each task's deliverables
 into the workspace, runs a generated acceptance test over them in a subprocess,
 and gives a failing task one reflection retry. Give it a scratch `--workspace`;
 the runner refuses to point at the persistent data directory. The generated code
@@ -386,27 +403,28 @@ or the acknowledgement checkbox in the UI.
 | Path | What it is |
 |------|------------|
 | `app.py` | the Streamlit page: sidebar and seven tabs (the last but one, Labs, holds two more). Each tab's code is in `research_assistant/ui/` |
-| `orchestrate.py` | one research idea end to end, as a LangGraph |
-| `orchestrate_tasks.py` | command line for the Agent task planner: `plan`, `show`, `run` |
-| `watch.py` | directory watcher: drop a PDF or a draft and the matching stage runs |
+| `orchestrate.py` | one research idea end to end, as a LangGraph (`marvin-orchestrate`) |
+| `orchestrate_tasks.py` | command line for the Agent task planner: `plan`, `show`, `query`, `run` (`marvin-tasks`) |
+| `watch.py` | directory watcher: drop a PDF or a draft and the matching stage runs (`marvin-watch`) |
+| `Makefile` / `Dockerfile` / `docker-compose.yml` | developer targets (`make install`, `make test`, `make up`, `make docker-up`, `make dist`) and loopback container stack |
 | `research_assistant/agents/` | Agents 0–8, one file each (the pipeline above) |
-| `research_assistant/audit/` | modular citation audit helpers: TEI claim extraction (`extractor.py`), reference resolution (`resolver.py`), and Markdown reports (`report.py`) |
-| `research_assistant/shared/` | what the agents share: model access, ingestion, retrieval, preflight checks, deduplication, reference-leak repair, and the seed citation audit |
-| `research_assistant/shared/lance_store.py` | LanceDB storage adapter: zero-copy vector search, Tantivy FTS, cosine metric, prefiltering, and file compaction |
-| `research_assistant/shared/docling_extract.py` | Docling multi-modal parser: layout detection, vector figure cropping, Markdown tables, and OCR routing |
-| `research_assistant/shared/ocr.py` | Optical Character Recognition layer: EasyOCR (MPS/GPU) and Vision LLM |
-| `research_assistant/shared/batch_uploader.py` | staging, directory scanning, ZIP extraction, and online URL/DOI fetching |
+| `research_assistant/audit/` | modular citation audit helpers: TEI claim extraction (`extractor.py`), monotonic DP dual-bibliography alignment (`pdf_refs.py`), reference resolution & bibliometrics (`resolver.py`), and Markdown reports (`report.py`) |
+| `research_assistant/shared/` | what the agents share: model access, ingestion, retrieval, preflight checks, deduplication, reference-leak repair, `.txt`/`.md`/`.tex` draft helpers (`draft_input.py`), and the seed citation audit |
+| `research_assistant/shared/lance_store.py` | LanceDB storage adapter: zero-copy vector search, Tantivy FTS, cosine metric, prefiltering, and MVCC compaction |
+| `research_assistant/shared/docling_extract.py` | Docling multi-modal parser (`PyPdfium` backend): layout detection, vector figure cropping, Markdown tables, memory bounds, and `needs_ocr()` / VLM OCR routing |
+| `research_assistant/shared/ocr.py` | Optical Character Recognition layer: EasyOCR (MPS/GPU/CPU) and Vision LLM (`vlm`) |
+| `research_assistant/shared/batch_uploader.py` | staging, directory scanning, ZIP-bomb/path-traversal guards, and SSRF-guarded URL/DOI/arXiv fetching |
 | `research_assistant/ui/` | Streamlit tab modules (`audit_tab.py`, `draft_tab.py`, `idea_tab.py`, `chat_tab.py`, `corpus_tab.py`, `transfer_tab.py`, `help_tab.py`), sidebar status, and preflight checks |
-| `research_assistant/judgement/` | the claim–evidence judge, source assessor, reliability policy, and the judge's evaluation set |
+| `research_assistant/judgement/` | the claim–evidence judge, bibliometric source assessor, deterministic reliability policy, and held-out evaluation cases |
 | `research_assistant/eval/` | evaluation of the citer and technique transfer, scored against gold sets and retrodiction cases |
 | `research_assistant/tasks/` | the Agent task planner (Pipeline 2): `models`, `extractor`, `critic`, `iteration`, `retrieval`, `harness`, `roles`, `runner`, `sandbox`, `workspace`, `ui` |
-| `research_assistant/transfer/` | borrowing from other fields: technique cards, `ChunkStore` lookup, strict reply validation, bottlenecks, transfers, rebuttal checks, scoring, and run persistence |
-| `scripts/` | operator tools: Docling rebuild (`rebuild_corpus_docling.py`), deduplication (`dedupe_store.py`, `dedupe_corpus_pdfs.py`, `build_paper_index.py`), reference repair (`repair_reference_leak.py`), evaluation, labelling, and technique-transfer commands (`build_cards.py`, `review_cards.py`, `transfer.py`, `evaluate_transfer.py`) |
+| `research_assistant/transfer/` | borrowing from other fields (Pipeline 3): `cards`, `chunk_store`, `premises`, `prompts`, `replies`, `stages`, `scout` (active OA discovery & two-topic bridge), `engine`, `scoring`, `prior_art`, `render`, `store`, `review` |
+| `scripts/` | operator tools: Docling rebuild (`rebuild_corpus_docling.py`), deduplication (`dedupe_store.py`, `dedupe_corpus_pdfs.py`, `build_paper_index.py`), reference repair (`repair_reference_leak.py`), evaluation (`evaluate_auditor.py`, `evaluate_judge.py`, `evaluate_citer.py`, `evaluate_transfer.py`), and technique-transfer commands (`build_cards.py`, `review_cards.py`, `transfer.py`) |
 | `notebooks/` | `pipeline.ipynb`, a test bench that runs Agents 0–8 on one paper |
-| `deploy/` | `local.sh`, which starts GROBID and the app on this machine only |
-| `tests/` | the test suite |
+| `deploy/` | `local.sh` and `migrate_setup.sh`, which manage GROBID and the app on `127.0.0.1` |
+| `tests/` | the hermetic unit & regression test suite (`2,526` tests across `142` files) |
 | `workspace_runs/` | dedicated root workspaces for deconstructed and executed papers with all Markdown bundles |
-| `data/` | everything the pipeline writes: indexes, PDFs, logs. Gitignored |
+| `data/` | everything the pipeline writes: LanceDB tables, PDFs, manifests, logs. Gitignored |
 
 The full tree, down to individual files, is in [PIPELINE.md](PIPELINE.md#layout).
 
@@ -417,23 +435,22 @@ The full tree, down to individual files, is in [PIPELINE.md](PIPELINE.md#layout)
 | [HOW_TO_USE.md](HOW_TO_USE.md) | you want to drive the app — every tab, every button, what each failure message means |
 | [PIPELINE.md](PIPELINE.md) | you want the full technical reference: agents, on-disk state, every environment variable, the repo layout |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | you want to know *why* — each design decision, what was rejected, the trade-off accepted |
+| [SCOPE.md](SCOPE.md) | you want an honest assessment of maturity, measured accuracy, known gaps, and open roadmap choices |
 | [Research_Assistant_GROBID_Guide.md](Research_Assistant_GROBID_Guide.md) | GROBID won't start, or you've never installed Docker |
-| [deploy/README.md](deploy/README.md) | you want to run him on this machine: `local.sh`, GROBID, low memory |
+| [deploy/README.md](deploy/README.md) | you want to run him on this machine: `local.sh`, Docker Compose, GROBID, low memory |
 
 ## Development
 
 He has tests. They pass. He finds this suspicious.
 
 ```bash
-pip install -e .
-pip install -r requirements-test.txt
-CITATION_LOG_FILE=0 python -m pytest tests/ -v
+make install-test   # or: pip install -e . && pip install -r requirements-test.txt
+make test           # or: CITATION_LOG_FILE=0 python -m pytest tests/ -v
 ```
 
-The suite covers the pure logic — reference parsing, source naming, extractor
+The suite (`2,526` tests across `142` files) covers the pure logic — reference parsing, monotonic DP bibliography alignment, source naming, extractor
 filing, ingestion bookkeeping, retrieval ranking, the claim–evidence rubric,
-task-graph construction and execution, and technique transfer (against a small
-fake world of papers and cards). It needs none of the heavy stack: no ChromaDB,
-no PyTorch, no model backend, no GROBID. Each run gets its own throwaway data
-directory, so a test can never open the real corpus. CI runs it on Python 3.10 and 3.12 and import-sweeps every module
+task-graph construction and dry-run/autonomous execution, and technique transfer (against a
+fake world of papers and cards). Every test runs with outbound TCP sockets blocked and its own throwaway data
+directory, needing no PyTorch, no model backend, and no GROBID. CI runs it on Python 3.10 and 3.12 and import-sweeps every module
 in the package to catch a broken import no test happens to cover.
