@@ -517,12 +517,25 @@ def _validate(result, raw):
     return result
 
 
+_INVALID_JSON_ESCAPE_RE = re.compile(r'\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})')
+
+
 def parse_judgement(raw: str) -> dict:
     """Parse and validate one model reply. Raises JudgementParseError."""
+    cleaned = _strip_fence(raw)
     try:
-        result = json.loads(_strip_fence(raw))
+        result = json.loads(cleaned)
     except json.JSONDecodeError as exc:
-        raise JudgementParseError(f"Reply was not valid JSON: {exc}", raw=raw) from exc
+        # Physics/math replies often quote LaTeX commands (\chi, \cos, \Gamma, \underline)
+        # without double-escaping backslashes; repair invalid JSON escapes once before failing.
+        repaired = _INVALID_JSON_ESCAPE_RE.sub(r"\\\\", cleaned)
+        if repaired != cleaned:
+            try:
+                result = json.loads(repaired)
+            except json.JSONDecodeError:
+                raise JudgementParseError(f"Reply was not valid JSON: {exc}", raw=raw) from exc
+        else:
+            raise JudgementParseError(f"Reply was not valid JSON: {exc}", raw=raw) from exc
     return _validate(result, raw)
 
 
