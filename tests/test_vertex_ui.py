@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import tempfile
+import unittest
 from unittest.mock import patch
 
 from research_assistant import config
@@ -22,60 +24,68 @@ def _tags_with(*names: str):
     return lambda url, timeout=None, **kw: _FakeTagsResp(list(names))
 
 
-def test_vertex_picker_offers_only_gemma(monkeypatch):
-    monkeypatch.setattr(config, "LLM_BACKEND", "vertex")
-    monkeypatch.setattr(config, "CHAT_MODEL", config.DEFAULT_VERTEX_MODEL)
-    monkeypatch.setattr(config, "GEMINI_API_KEY", "fake-gemini-key")
-    with patch.dict(os.environ, {"OLLAMA_HOST": "http://ollama:11434"}, clear=False), \
-         patch("research_assistant.shared.llm.list_ollama_models") as list_ollama_models:
-        choices = common._get_model_choices()
-    assert choices == [
-        {
-            "label": f"✨ Gemma 4 26B (Vertex): {config.DEFAULT_VERTEX_MODEL}",
-            "model": config.DEFAULT_VERTEX_MODEL,
-            "backend": "vertex",
-        }
-    ]
-    list_ollama_models.assert_not_called()
-
-
-def test_preflight_vertex_checks_project_not_ollama_chat(monkeypatch, tmp_path):
-    monkeypatch.setattr(config, "LLM_BACKEND", "vertex")
-    monkeypatch.setattr(config, "VERTEX_PROJECT", "proj-vertex-1")
-    monkeypatch.setattr(config, "CHAT_MODEL", config.DEFAULT_VERTEX_MODEL)
-    monkeypatch.setattr(config, "EMBED_BACKEND", "ollama")
-    monkeypatch.setattr(config, "EMBED_MODEL", "embeddinggemma-2")
-    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
-
-    checks = {
-        c.name: c
-        for c in preflight.run_checks(
-            http_get=_tags_with("embeddinggemma-2:latest"),
-            grobid_alive=lambda: True,
-            open_store=lambda: object(),
+class TestVertexUi(unittest.TestCase):
+    def test_vertex_picker_offers_only_gemma(self):
+        with patch.object(config, "LLM_BACKEND", "vertex"), \
+             patch.object(config, "CHAT_MODEL", config.DEFAULT_VERTEX_MODEL), \
+             patch.object(config, "GEMINI_API_KEY", "fake-gemini-key"), \
+             patch.dict(os.environ, {"OLLAMA_HOST": "http://ollama:11434"}, clear=False), \
+             patch("research_assistant.shared.llm.list_ollama_models") as list_ollama_models:
+            choices = common._get_model_choices()
+        self.assertEqual(
+            choices,
+            [
+                {
+                    "label": f"✨ Gemma 4 26B (Vertex): {config.DEFAULT_VERTEX_MODEL}",
+                    "model": config.DEFAULT_VERTEX_MODEL,
+                    "backend": "vertex",
+                }
+            ],
         )
-    }
-    assert checks["Model backend"].ok
-    assert checks["Model backend"].detail == "Vertex project: proj-vertex-1"
-    assert "Chat model" not in checks
-    assert checks["Embedding model"].ok
+        list_ollama_models.assert_not_called()
 
+    def test_preflight_vertex_checks_project_not_ollama_chat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(config, "LLM_BACKEND", "vertex"), \
+                 patch.object(config, "VERTEX_PROJECT", "proj-vertex-1"), \
+                 patch.object(config, "CHAT_MODEL", config.DEFAULT_VERTEX_MODEL), \
+                 patch.object(config, "EMBED_BACKEND", "ollama"), \
+                 patch.object(config, "EMBED_MODEL", "embeddinggemma-2"), \
+                 patch.object(config, "DATA_DIR", tmp):
+                checks = {
+                    c.name: c
+                    for c in preflight.run_checks(
+                        http_get=_tags_with("embeddinggemma-2:latest"),
+                        grobid_alive=lambda: True,
+                        open_store=lambda: object(),
+                    )
+                }
+        self.assertTrue(checks["Model backend"].ok)
+        self.assertEqual(checks["Model backend"].detail, "Vertex project: proj-vertex-1")
+        self.assertNotIn("Chat model", checks)
+        self.assertTrue(checks["Embedding model"].ok)
 
-def test_preflight_vertex_without_project_fails(monkeypatch, tmp_path):
-    monkeypatch.setattr(config, "LLM_BACKEND", "vertex")
-    monkeypatch.setattr(config, "VERTEX_PROJECT", None)
-    monkeypatch.setattr(config, "EMBED_BACKEND", "ollama")
-    monkeypatch.setattr(config, "EMBED_MODEL", "embeddinggemma-2")
-    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path))
-
-    checks = {
-        c.name: c
-        for c in preflight.run_checks(
-            http_get=_tags_with("embeddinggemma-2:latest"),
-            grobid_alive=lambda: True,
-            open_store=lambda: object(),
+    def test_preflight_vertex_without_project_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(config, "LLM_BACKEND", "vertex"), \
+                 patch.object(config, "VERTEX_PROJECT", None), \
+                 patch.object(config, "EMBED_BACKEND", "ollama"), \
+                 patch.object(config, "EMBED_MODEL", "embeddinggemma-2"), \
+                 patch.object(config, "DATA_DIR", tmp):
+                checks = {
+                    c.name: c
+                    for c in preflight.run_checks(
+                        http_get=_tags_with("embeddinggemma-2:latest"),
+                        grobid_alive=lambda: True,
+                        open_store=lambda: object(),
+                    )
+                }
+        self.assertFalse(checks["Model backend"].ok)
+        self.assertIn("VERTEX_PROJECT", checks["Model backend"].detail)
+        self.assertEqual(
+            checks["Model backend"].fix, "Set VERTEX_PROJECT (or GOOGLE_CLOUD_PROJECT)"
         )
-    }
-    assert not checks["Model backend"].ok
-    assert "VERTEX_PROJECT" in checks["Model backend"].detail
-    assert checks["Model backend"].fix == "Set VERTEX_PROJECT (or GOOGLE_CLOUD_PROJECT)"
+
+
+if __name__ == "__main__":
+    unittest.main()

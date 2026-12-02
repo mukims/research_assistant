@@ -5,9 +5,9 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import unittest
 from pathlib import Path
-
-import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 CPU_VM_SCRIPT = ROOT / "deploy" / "gcp_cpu_vm.sh"
@@ -45,7 +45,9 @@ def _make_gcloud_stub(bin_dir: Path, calls_log: Path, *, existing: bool = False)
     stub.chmod(0o755)
 
 
-def _run_script(tmp_path: Path, *args: str, existing: bool = False) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+def _run_script(
+    tmp_path: Path, *args: str, existing: bool = False
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     calls_log = tmp_path / "gcloud_calls.log"
@@ -70,170 +72,190 @@ def _run_script(tmp_path: Path, *args: str, existing: bool = False) -> tuple[sub
     return res, calls
 
 
-@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
-def test_requires_project_and_timezone(tmp_path):
-    res_no_tz, _ = _run_script(tmp_path / "notz", "--project", "proj-cpu")
-    assert res_no_tz.returncode == 2
-    assert "--timezone" in res_no_tz.stderr
+@unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "needs bash")
+class TestGcpCpuVm(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp_path = Path(self._tmp.name)
 
-    res_no_proj, _ = _run_script(tmp_path / "noproj", "--timezone", "Europe/London")
-    assert res_no_proj.returncode == 2
-    assert "--project" in res_no_proj.stderr
+    def test_requires_project_and_timezone(self):
+        res_no_tz, _ = _run_script(self.tmp_path / "notz", "--project", "proj-cpu")
+        self.assertEqual(res_no_tz.returncode, 2)
+        self.assertIn("--timezone", res_no_tz.stderr)
+
+        res_no_proj, _ = _run_script(self.tmp_path / "noproj", "--timezone", "Europe/London")
+        self.assertEqual(res_no_proj.returncode, 2)
+        self.assertIn("--project", res_no_proj.stderr)
+
+    def test_fresh_deploy_creates_everything(self):
+        res, calls = _run_script(
+            self.tmp_path,
+            "--project",
+            "proj-cpu",
+            "--timezone",
+            "Europe/London",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        joined = "\n".join(calls)
+
+        self.assertIn("iam service-accounts create", joined)
+        self.assertIn("roles/aiplatform.user", joined)
+        self.assertIn("roles/artifactregistry.reader", joined)
+        self.assertTrue(
+            any(
+                "secrets add-iam-policy-binding marvin-app-password" in c
+                and "roles/secretmanager.secretAccessor" in c
+                for c in calls
+            )
+        )
+        self.assertFalse(
+            any("projects add-iam-policy-binding" in c and "secretAccessor" in c for c in calls)
+        )
+        self.assertTrue(
+            any("compute addresses create" in c and "europe-west1" in c for c in calls)
+        )
+        self.assertTrue(
+            any(
+                "compute firewall-rules create" in c and "tcp:80" in c and "443" in c
+                for c in calls
+            )
+        )
+        self.assertTrue(
+            any("artifacts repositories create marvin" in c and "europe-west1" in c for c in calls)
+        )
+
+        build_idx = next(
+            i for i, c in enumerate(calls) if "builds submit" in c and "cloudbuild.yaml" in c
+        )
+        vm_idx = next(
+            i for i, c in enumerate(calls) if "compute instances create marvin-cpu" in c
+        )
+        self.assertLess(build_idx, vm_idx)
+        self.assertIn("_REGION=europe-west1", calls[build_idx])
+
+        self.assertTrue(any("compute disks create" in c and "50GB" in c for c in calls))
+
+        vm_cmd = calls[vm_idx]
+        self.assertIn("e2-highmem-8", vm_cmd)
+        self.assertIn("europe-west1-b", vm_cmd)
+        self.assertIn("startup-script=", vm_cmd)
+        self.assertIn("vm-startup.sh", vm_cmd)
+        self.assertIn("marvin-compose=", vm_cmd)
+        self.assertIn("docker-compose.vm.yml", vm_cmd)
+        self.assertIn("marvin-caddyfile=", vm_cmd)
+        self.assertIn("Caddyfile", vm_cmd)
+        self.assertIn("marvin-image=europe-west1-docker.pkg.dev/proj-cpu/marvin/marvin:latest", vm_cmd)
+        self.assertIn("marvin-domain=marvin-the-citebot.duckdns.org", vm_cmd)
+        self.assertIn("vertex-project=proj-cpu", vm_cmd)
+        self.assertIn("app-password-secret=marvin-app-password", vm_cmd)
+
+        sched_cmd = next(c for c in calls if "resource-policies create instance-schedule" in c)
+        self.assertIn("0 12 * * MON-FRI", sched_cmd)
+        self.assertIn("0 22 * * MON-FRI", sched_cmd)
+        self.assertIn("Europe/London", sched_cmd)
+
+    def test_missing_password_secret_is_generated_and_printed_once(self):
+        res, calls = _run_script(
+            self.tmp_path,
+            "--project",
+            "proj-cpu",
+            "--timezone",
+            "Europe/London",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        secret_creates = [c for c in calls if "secrets create marvin-app-password" in c]
+        self.assertEqual(len(secret_creates), 1)
+        self.assertIn("--data-file=-", secret_creates[0])
+
+        m = re.search(r"Generated APP_PASSWORD:\s*(\S+)", res.stdout)
+        self.assertIsNotNone(m, res.stdout)
+        pw = m.group(1)
+        self.assertGreaterEqual(len(pw), 24)
+
+    def test_rerun_reuses_existing_resources(self):
+        res, calls = _run_script(
+            self.tmp_path,
+            "--project",
+            "proj-cpu",
+            "--timezone",
+            "Europe/London",
+            existing=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(
+            any(
+                " create" in l
+                for l in calls
+                if ("instances" in l or "disks" in l or "addresses" in l)
+            )
+        )
+        self.assertFalse(any("secrets create" in l for l in calls))
+        self.assertNotIn("Generated APP_PASSWORD:", res.stdout)
+
+    def test_metadata_carries_secret_names_not_values(self):
+        res, calls = _run_script(
+            self.tmp_path,
+            "--project",
+            "proj-cpu",
+            "--timezone",
+            "Europe/London",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        m = re.search(r"Generated APP_PASSWORD:\s*(\S+)", res.stdout)
+        self.assertIsNotNone(m)
+        pw = m.group(1)
+        self.assertTrue(all(pw not in c for c in calls))
+
+    def test_resize_stops_sets_type_then_starts_in_order(self):
+        res, calls = _run_script(
+            self.tmp_path,
+            "--project",
+            "proj-cpu",
+            "--resize",
+            "e2-standard-16",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        stop_idx = next(
+            i for i, c in enumerate(calls) if "compute instances stop marvin-cpu" in c
+        )
+        type_idx = next(
+            i
+            for i, c in enumerate(calls)
+            if "compute instances set-machine-type marvin-cpu" in c and "e2-standard-16" in c
+        )
+        start_idx = next(
+            i for i, c in enumerate(calls) if "compute instances start marvin-cpu" in c
+        )
+        self.assertTrue(stop_idx < type_idx < start_idx)
+
+    def test_dry_run_makes_no_calls(self):
+        res, calls = _run_script(
+            self.tmp_path,
+            "--project",
+            "proj-cpu",
+            "--timezone",
+            "Europe/London",
+            "--dry-run",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(calls, [])
+        self.assertIn("[dry-run]", res.stdout)
+
+    def test_prints_ip_and_duckdns_hint_without_token(self):
+        res, _ = _run_script(
+            self.tmp_path,
+            "--project",
+            "proj-cpu",
+            "--timezone",
+            "Europe/London",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("34.77.10.20", res.stdout)
+        self.assertIn(
+            "duckdns.org/update?domains=marvin-the-citebot&token=<YOUR_TOKEN>", res.stdout
+        )
 
 
-@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
-def test_fresh_deploy_creates_everything(tmp_path):
-    res, calls = _run_script(
-        tmp_path,
-        "--project",
-        "proj-cpu",
-        "--timezone",
-        "Europe/London",
-    )
-    assert res.returncode == 0, res.stderr
-    joined = "\n".join(calls)
-
-    assert "iam service-accounts create" in joined
-    assert "roles/aiplatform.user" in joined
-    assert "roles/artifactregistry.reader" in joined
-    assert any(
-        "secrets add-iam-policy-binding marvin-app-password" in c
-        and "roles/secretmanager.secretAccessor" in c
-        for c in calls
-    )
-    assert not any(
-        "projects add-iam-policy-binding" in c and "secretAccessor" in c for c in calls
-    )
-    assert any("compute addresses create" in c and "europe-west1" in c for c in calls)
-    assert any(
-        "compute firewall-rules create" in c and "tcp:80" in c and "443" in c for c in calls
-    )
-    assert any("artifacts repositories create marvin" in c and "europe-west1" in c for c in calls)
-
-    build_idx = next(i for i, c in enumerate(calls) if "builds submit" in c and "cloudbuild.yaml" in c)
-    vm_idx = next(i for i, c in enumerate(calls) if "compute instances create marvin-cpu" in c)
-    assert build_idx < vm_idx
-    assert "_REGION=europe-west1" in calls[build_idx]
-
-    assert any("compute disks create" in c and "50GB" in c for c in calls)
-
-    vm_cmd = calls[vm_idx]
-    assert "e2-highmem-8" in vm_cmd
-    assert "europe-west1-b" in vm_cmd
-    assert "startup-script=" in vm_cmd and "vm-startup.sh" in vm_cmd
-    assert "marvin-compose=" in vm_cmd and "docker-compose.vm.yml" in vm_cmd
-    assert "marvin-caddyfile=" in vm_cmd and "Caddyfile" in vm_cmd
-    assert "marvin-image=europe-west1-docker.pkg.dev/proj-cpu/marvin/marvin:latest" in vm_cmd
-    assert "marvin-domain=marvin-the-citebot.duckdns.org" in vm_cmd
-    assert "vertex-project=proj-cpu" in vm_cmd
-    assert "app-password-secret=marvin-app-password" in vm_cmd
-
-    sched_cmd = next(c for c in calls if "resource-policies create instance-schedule" in c)
-    assert "0 12 * * MON-FRI" in sched_cmd
-    assert "0 22 * * MON-FRI" in sched_cmd
-    assert "Europe/London" in sched_cmd
-
-
-@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
-def test_missing_password_secret_is_generated_and_printed_once(tmp_path):
-    res, calls = _run_script(
-        tmp_path,
-        "--project",
-        "proj-cpu",
-        "--timezone",
-        "Europe/London",
-    )
-    assert res.returncode == 0, res.stderr
-    secret_creates = [c for c in calls if "secrets create marvin-app-password" in c]
-    assert len(secret_creates) == 1
-    assert "--data-file=-" in secret_creates[0]
-
-    m = re.search(r"Generated APP_PASSWORD:\s*(\S+)", res.stdout)
-    assert m is not None, res.stdout
-    pw = m.group(1)
-    assert len(pw) >= 24
-
-
-@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
-def test_rerun_reuses_existing_resources(tmp_path):
-    res, calls = _run_script(
-        tmp_path,
-        "--project",
-        "proj-cpu",
-        "--timezone",
-        "Europe/London",
-        existing=True,
-    )
-    assert res.returncode == 0, res.stderr
-    assert not any(
-        " create" in l
-        for l in calls
-        if ("instances" in l or "disks" in l or "addresses" in l)
-    )
-    assert not any("secrets create" in l for l in calls)
-    assert "Generated APP_PASSWORD:" not in res.stdout
-
-
-@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
-def test_metadata_carries_secret_names_not_values(tmp_path):
-    res, calls = _run_script(
-        tmp_path,
-        "--project",
-        "proj-cpu",
-        "--timezone",
-        "Europe/London",
-    )
-    assert res.returncode == 0, res.stderr
-    m = re.search(r"Generated APP_PASSWORD:\s*(\S+)", res.stdout)
-    assert m is not None
-    pw = m.group(1)
-    assert all(pw not in c for c in calls)
-
-
-@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
-def test_resize_stops_sets_type_then_starts_in_order(tmp_path):
-    res, calls = _run_script(
-        tmp_path,
-        "--project",
-        "proj-cpu",
-        "--resize",
-        "e2-standard-16",
-    )
-    assert res.returncode == 0, res.stderr
-    stop_idx = next(i for i, c in enumerate(calls) if "compute instances stop marvin-cpu" in c)
-    type_idx = next(
-        i
-        for i, c in enumerate(calls)
-        if "compute instances set-machine-type marvin-cpu" in c and "e2-standard-16" in c
-    )
-    start_idx = next(i for i, c in enumerate(calls) if "compute instances start marvin-cpu" in c)
-    assert stop_idx < type_idx < start_idx
-
-
-@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
-def test_dry_run_makes_no_calls(tmp_path):
-    res, calls = _run_script(
-        tmp_path,
-        "--project",
-        "proj-cpu",
-        "--timezone",
-        "Europe/London",
-        "--dry-run",
-    )
-    assert res.returncode == 0, res.stderr
-    assert calls == []
-    assert "[dry-run]" in res.stdout
-
-
-@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
-def test_prints_ip_and_duckdns_hint_without_token(tmp_path):
-    res, _ = _run_script(
-        tmp_path,
-        "--project",
-        "proj-cpu",
-        "--timezone",
-        "Europe/London",
-    )
-    assert res.returncode == 0, res.stderr
-    assert "34.77.10.20" in res.stdout
-    assert "duckdns.org/update?domains=marvin-the-citebot&token=<YOUR_TOKEN>" in res.stdout
+if __name__ == "__main__":
+    unittest.main()
