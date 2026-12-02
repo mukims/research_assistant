@@ -116,6 +116,70 @@ printf '%s' "$GEMINI_API_KEY" | gcloud secrets create marvin-gemini-api-key \
 deploy/gcp_deploy.sh --project YOUR_PROJECT_ID --backend gemini
 ```
 
+### CPU VM + Vertex Gemma (Scheduled `e2-highmem-8` + Local `embeddinggemma-2`)
+
+Runs Marvin on a single scheduled CPU VM (`e2-highmem-8`, 8 vCPU / 64 GB RAM in `europe-west1-b` by default) with:
+- **LLM backend (`LLM_BACKEND=vertex`):** All chat, paper summaries, synthesis, and citation judgements run on Vertex AI **Gemma 4 26B A4B MaaS** (`google/gemma-4-26b-a4b-it-maas`) using the VM service account's auto-refreshed OAuth token (no `GEMINI_API_KEY`).
+- **Embeddings (`embeddinggemma-2` on CPU Ollama):** Preserves **LanceDB Index v3** and multimodal figure-image search on a dedicated persistent SSD/balanced disk (`/mnt/disks/data`), so your workstation `data/` corpus copies over directly without re-embedding.
+- **HTTPS + Password Gate:** Only Caddy publishes ports `80`/`443` (automatic Let's Encrypt TLS); `vm-startup.sh` fetches `APP_PASSWORD` from Secret Manager into a `0600` root-only env file and refuses to start the stack if the secret is missing or empty.
+
+#### 1. Prerequisites
+- `gcloud` CLI signed in (`gcloud auth login`) and `openssl` installed locally.
+- Billing enabled on your GCP project.
+- An existing DuckDNS subdomain (default `marvin-the-citebot.duckdns.org`).
+
+#### 2. Provision Everything in One Command
+```bash
+# Preview every gcloud command without creating resources
+deploy/gcp_cpu_vm.sh --project YOUR_PROJECT_ID --timezone Europe/London --dry-run
+
+# Provision SA, Secret Manager password, Artifact Registry + Cloud Build image,
+# static IP, firewall, 50 GB data disk, Mon-Fri 12:00-22:00 schedule, and VM:
+deploy/gcp_cpu_vm.sh --project YOUR_PROJECT_ID --timezone Europe/London
+```
+If `marvin-app-password` does not yet exist in Secret Manager, the script generates a random 24+ character password, stores it via stdin (`--data-file=-`), and prints it **once**. Re-running `deploy/gcp_cpu_vm.sh` is idempotent and reuses existing resources without regenerating the password.
+
+#### 3. Point DuckDNS at the Reserved Static IP
+Run the one-liner printed by `gcp_cpu_vm.sh` (supplying your DuckDNS token locally; it is never written to the repo, disk, or VM metadata):
+```bash
+curl -fsS "https://www.duckdns.org/update?domains=marvin-the-citebot&token=<YOUR_TOKEN>&ip=<STATIC_IP>"
+dig +short marvin-the-citebot.duckdns.org
+```
+
+#### 4. Copy Your Existing Index v3 Corpus
+```bash
+gcloud compute scp --recurse data/ marvin-cpu:/mnt/disks/data/marvin/ \
+  --zone europe-west1-b --project YOUR_PROJECT_ID
+gcloud compute ssh marvin-cpu --zone europe-west1-b --project YOUR_PROJECT_ID \
+  --command="sudo chown -R root:root /mnt/disks/data/marvin"
+```
+
+#### 5. Redeploy Code, Resize for Bulk Ingest, or Adjust the Schedule
+- **Redeploy after code changes** (builds `:latest` in Cloud Build and restarts the compose stack):
+  ```bash
+  deploy/gcp_cpu_vm.sh --project YOUR_PROJECT_ID --redeploy
+  ```
+- **Temporarily resize for faster CPU ingestion** (stops the VM, switches machine type, and starts it; `vm-startup.sh` automatically scales `CITATION_INGEST_WORKERS` and `OLLAMA_NUM_PARALLEL` from `nproc` while keeping the persistent data disk intact):
+  ```bash
+  deploy/gcp_cpu_vm.sh --project YOUR_PROJECT_ID --resize e2-standard-16
+  # Switch back when finished:
+  deploy/gcp_cpu_vm.sh --project YOUR_PROJECT_ID --resize e2-highmem-8
+  ```
+- **Change the start/stop schedule** (replace the resource policy on `marvin-cpu`):
+  ```bash
+  gcloud compute instances remove-resource-policies marvin-cpu \
+    --resource-policies=marvin-cpu-schedule --zone=europe-west1-b --project=YOUR_PROJECT_ID
+  gcloud compute resource-policies delete marvin-cpu-schedule \
+    --region=europe-west1 --project=YOUR_PROJECT_ID
+  deploy/gcp_cpu_vm.sh --project YOUR_PROJECT_ID --timezone Europe/London \
+    --start 09:00 --stop 23:00 --days MON-SAT
+  ```
+- **What happens at the 22:00 scheduled stop:** GCE sends ACPI shutdown and terminates running containers. Batch PDF ingestion (`ingested_v3.json` + LanceDB batch commits) is resumable and continues from where it left off on the next start; an in-flight citation audit is interrupted and should be re-run (or start the VM manually / widen the schedule before a long evening audit).
+- **Stopping costs completely:**
+  - Pause compute billing immediately while keeping your corpus and IP (~few USD/month for disk + static IP):
+    `gcloud compute instances stop marvin-cpu --zone=europe-west1-b --project=YOUR_PROJECT_ID` (and detach `marvin-cpu-schedule` if pausing across weekdays).
+  - Tear down all billable resources: delete instance `marvin-cpu`, disk `marvin-cpu-data` (after backing up `data/`), static address `marvin-cpu-ip`, and schedule `marvin-cpu-schedule`.
+
 ## Rebuilding or Refreshing Index v3 (Docling & LanceDB)
 
 > **Note:** Index v3 runs natively on **LanceDB** + **Docling** (`PyPdfiumDocumentBackend` with bounded batch/queue memory) via `scripts/rebuild_corpus_docling.py`. `deploy/migrate_setup.sh` remains available as a machine setup helper (Python 3.10–3.12 virtualenv, `ollama pull embeddinggemma-2`, and Docker GROBID startup; pass `--check-only` to inspect without modifying anything).
