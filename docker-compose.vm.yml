@@ -1,0 +1,53 @@
+# Standalone Docker Compose stack for the scheduled GCE CPU VM (Vertex Gemma 4 26B + CPU embeddinggemma-2).
+# Only Caddy publishes host ports (80, 443); Marvin, GROBID, and Ollama stay on the internal network.
+
+services:
+  caddy:
+    image: caddy:2
+    container_name: marvin-caddy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - MARVIN_DOMAIN=${MARVIN_DOMAIN}
+    volumes:
+      - ${CADDYFILE_PATH:-/etc/marvin/Caddyfile}:/etc/caddy/Caddyfile:ro
+      - ${DATA_MOUNT:-/mnt/disks/data}/caddy:/data
+      - ${DATA_MOUNT:-/mnt/disks/data}/caddy_config:/config
+    depends_on:
+      - marvin
+    restart: unless-stopped
+
+  marvin:
+    image: ${MARVIN_IMAGE}
+    container_name: marvin-app
+    env_file:
+      - ${ENV_FILE:-/etc/marvin/app.env}
+    volumes:
+      - ${DATA_MOUNT:-/mnt/disks/data}/marvin:/app/data
+      - ${DATA_MOUNT:-/mnt/disks/data}/workspace_runs:/app/workspace_runs
+    extra_hosts:
+      - "metadata.google.internal:169.254.169.254"
+    depends_on:
+      - grobid
+      - ollama
+    restart: unless-stopped
+
+  grobid:
+    image: grobid/grobid:0.8.1
+    container_name: grobid
+    init: true
+    ulimits:
+      core: 0
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama
+    container_name: marvin-ollama
+    environment:
+      - OLLAMA_HOST=0.0.0.0:11434
+      - OLLAMA_NUM_PARALLEL=${OLLAMA_NUM_PARALLEL:-1}
+      - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:--1}
+    volumes:
+      - ${DATA_MOUNT:-/mnt/disks/data}/ollama:/root/.ollama
+    restart: unless-stopped

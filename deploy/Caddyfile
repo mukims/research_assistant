@@ -1,0 +1,3 @@
+{$MARVIN_DOMAIN} {
+	reverse_proxy marvin:8501
+}

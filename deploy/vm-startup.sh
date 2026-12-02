@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# GCE CPU VM startup script for Marvin (Vertex Gemma 4 26B MaaS + CPU embeddinggemma-2).
+# Never starts Caddy or Marvin unless APP_PASSWORD is retrieved non-empty from Secret Manager.
+
+set -euo pipefail
+
+META_BASE="http://metadata.google.internal/computeMetadata/v1/instance/attributes"
+
+meta_attr() {
+  curl -fsS -H "Metadata-Flavor: Google" "${META_BASE}/$1" 2>/dev/null || true
+}
+
+MARVIN_IMAGE="${MARVIN_IMAGE:-$(meta_attr marvin-image)}"
+MARVIN_DOMAIN="${MARVIN_DOMAIN:-$(meta_attr marvin-domain)}"
+VERTEX_PROJECT="${VERTEX_PROJECT:-$(meta_attr vertex-project)}"
+APP_PASSWORD_SECRET="${APP_PASSWORD_SECRET:-$(meta_attr app-password-secret)}"
+OPENALEX_SECRET="${OPENALEX_SECRET:-$(meta_attr openalex-secret)}"
+S2_SECRET="${S2_SECRET:-$(meta_attr s2-secret)}"
+UNPAYWALL_EMAIL="${UNPAYWALL_EMAIL:-$(meta_attr unpaywall-email)}"
+CITATION_DOCLING_NUM_THREADS="${CITATION_DOCLING_NUM_THREADS:-$(meta_attr docling-num-threads)}"
+CITATION_INGEST_WORKERS="${CITATION_INGEST_WORKERS:-$(meta_attr ingest-workers)}"
+
+DATA_MOUNT="${DATA_MOUNT:-/mnt/disks/data}"
+RUNTIME_DIR="${RUNTIME_DIR:-/etc/marvin}"
+ENV_FILE="${ENV_FILE:-${RUNTIME_DIR}/app.env}"
+SKIP_MOUNT="${SKIP_MOUNT:-0}"
+
+for req_var in MARVIN_IMAGE MARVIN_DOMAIN VERTEX_PROJECT APP_PASSWORD_SECRET; do
+  if [[ -z "${!req_var:-}" ]]; then
+    echo "ERROR: Required boot configuration ${req_var} is missing; aborting startup." >&2
+    exit 1
+  fi
+done
+
+# 1. Fetch required APP_PASSWORD from Secret Manager BEFORE touching containers or env files.
+APP_PASSWORD="$(gcloud secrets versions access latest --secret="${APP_PASSWORD_SECRET}" --project="${VERTEX_PROJECT}")"
+if [[ -z "${APP_PASSWORD}" ]]; then
+  echo "ERROR: Secret ${APP_PASSWORD_SECRET} returned an empty password; refusing to start." >&2
+  exit 1
+fi
+
+OPENALEX_API_KEY=""
+if [[ -n "${OPENALEX_SECRET}" ]]; then
+  OPENALEX_API_KEY="$(gcloud secrets versions access latest --secret="${OPENALEX_SECRET}" --project="${VERTEX_PROJECT}")"
+fi
+
+S2_API_KEY=""
+if [[ -n "${S2_SECRET}" ]]; then
+  S2_API_KEY="$(gcloud secrets versions access latest --secret="${S2_SECRET}" --project="${VERTEX_PROJECT}")"
+fi
+
+# 2. Mount persistent data disk unless SKIP_MOUNT=1 (tests).
+if [[ "${SKIP_MOUNT}" != "1" ]]; then
+  DISK_DEV="/dev/disk/by-id/google-marvin-data"
+  for _ in $(seq 1 30); do
+    [[ -b "${DISK_DEV}" ]] && break
+    sleep 1
+  done
+  if [[ ! -b "${DISK_DEV}" ]]; then
+    echo "ERROR: Data disk ${DISK_DEV} did not appear." >&2
+    exit 1
+  fi
+  if ! blkid "${DISK_DEV}" >/dev/null 2>&1; then
+    mkfs.ext4 -m 0 -E lazy_itable_init=0,lazy_journal_init=0,discard "${DISK_DEV}"
+  fi
+  mkdir -p "${DATA_MOUNT}"
+  if ! mountpoint -q "${DATA_MOUNT}"; then
+    mount -o discard,defaults "${DISK_DEV}" "${DATA_MOUNT}"
+  fi
+  if ! grep -qs "${DISK_DEV}" /etc/fstab; then
+    echo "${DISK_DEV} ${DATA_MOUNT} ext4 discard,defaults,nofail 0 2" >> /etc/fstab
+  fi
+fi
+
+mkdir -p \
+  "${DATA_MOUNT}/caddy" \
+  "${DATA_MOUNT}/caddy_config" \
+  "${DATA_MOUNT}/marvin" \
+  "${DATA_MOUNT}/workspace_runs" \
+  "${DATA_MOUNT}/ollama" \
+  "${RUNTIME_DIR}" \
+  "$(dirname "${ENV_FILE}")"
+
+# 3. Install Docker Engine + Compose v2 plugin on first boot if missing.
+if ! command -v docker >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -y
+  apt-get install -y ca-certificates curl gnupg docker.io docker-compose-plugin || \
+    apt-get install -y ca-certificates curl gnupg docker.io docker-compose-v2
+  systemctl enable --now docker
+fi
+
+# 4. Materialize docker-compose.vm.yml and Caddyfile.
+COMPOSE_FILE="${RUNTIME_DIR}/docker-compose.vm.yml"
+CADDYFILE_PATH="${RUNTIME_DIR}/Caddyfile"
+
+if [[ -n "${COMPOSE_SRC:-}" ]]; then
+  cp "${COMPOSE_SRC}" "${COMPOSE_FILE}"
+else
+  meta_attr marvin-compose > "${COMPOSE_FILE}"
+fi
+
+if [[ -n "${CADDYFILE_SRC:-}" ]]; then
+  cp "${CADDYFILE_SRC}" "${CADDYFILE_PATH}"
+else
+  meta_attr marvin-caddyfile > "${CADDYFILE_PATH}"
+fi
+
+# 5. Compute Docling threads, ingest workers, and Ollama parallelism from vCPU count.
+n="$(nproc)"
+if [[ -z "${CITATION_DOCLING_NUM_THREADS}" ]]; then
+  if (( n >= 8 )); then
+    docling_threads=6
+  else
+    docling_threads=$(( n - 2 ))
+    (( docling_threads < 1 )) && docling_threads=1
+  fi
+else
+  docling_threads="${CITATION_DOCLING_NUM_THREADS}"
+fi
+
+if [[ -z "${CITATION_INGEST_WORKERS}" ]]; then
+  workers=$(( (n - 2) / docling_threads ))
+  (( workers < 1 )) && workers=1
+else
+  workers="${CITATION_INGEST_WORKERS}"
+fi
+
+export OLLAMA_NUM_PARALLEL="${OLLAMA_NUM_PARALLEL:-${workers}}"
+export OLLAMA_KEEP_ALIVE="${OLLAMA_KEEP_ALIVE:--1}"
+
+# 6. Write root-only (0600) container env file (never contains GEMINI_API_KEY).
+(
+  umask 077
+  {
+    printf 'LLM_BACKEND=vertex\n'
+    printf 'VERTEX_PROJECT=%s\n' "${VERTEX_PROJECT}"
+    printf 'CITATION_EMBED_BACKEND=ollama\n'
+    printf 'CITATION_EMBED_MODEL=embeddinggemma-2\n'
+    printf 'CITATION_INDEX_VERSION=3\n'
+    printf 'OLLAMA_HOST=http://ollama:11434\n'
+    printf 'GROBID_SERVER=http://grobid:8070\n'
+    printf 'CITATION_DISABLE_OLLAMA_FALLBACK=1\n'
+    printf 'CITATION_DATA_DIR=/app/data\n'
+    printf 'CITATION_DOCLING_NUM_THREADS=%s\n' "${docling_threads}"
+    printf 'CITATION_DOCLING_BATCH_SIZE=1\n'
+    printf 'CITATION_INGEST_WORKERS=%s\n' "${workers}"
+    printf 'APP_PASSWORD=%s\n' "${APP_PASSWORD}"
+    [[ -n "${OPENALEX_API_KEY}" ]] && printf 'OPENALEX_API_KEY=%s\n' "${OPENALEX_API_KEY}"
+    [[ -n "${S2_API_KEY}" ]] && printf 'S2_API_KEY=%s\n' "${S2_API_KEY}"
+    [[ -n "${UNPAYWALL_EMAIL}" ]] && printf 'UNPAYWALL_EMAIL=%s\n' "${UNPAYWALL_EMAIL}"
+    true
+  } > "${ENV_FILE}"
+)
+chmod 600 "${ENV_FILE}"
+
+# 7. Authenticate Docker to Artifact Registry and start the stack.
+reg_host="${MARVIN_IMAGE%%/*}"
+if [[ "${reg_host}" == *.pkg.dev || "${reg_host}" == *gcr.io ]]; then
+  gcloud auth configure-docker "${reg_host}" --quiet
+fi
+
+export MARVIN_IMAGE MARVIN_DOMAIN DATA_MOUNT ENV_FILE CADDYFILE_PATH
+docker compose -f "${COMPOSE_FILE}" pull
+docker compose -f "${COMPOSE_FILE}" up -d
+
+# 8. Ensure embeddinggemma-2 is pulled once on the persistent data disk.
+ollama_list=""
+for _ in $(seq 1 30); do
+  if ollama_list="$(docker exec marvin-ollama ollama list 2>/dev/null)"; then
+    break
+  fi
+  sleep 1
+done
+
+if ! grep -Eq '(^|[[:space:]])embeddinggemma-2(:|[[:space:]]|$)' <<<"${ollama_list}"; then
+  docker exec marvin-ollama ollama pull embeddinggemma-2
+fi
