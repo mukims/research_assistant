@@ -147,6 +147,15 @@ def _stage_upload(uploaded_file) -> str:
 
 def _get_model_choices():
     """Build list of available chat models, prioritizing cloud on Cloud Run or local Ollama locally."""
+    if config.LLM_BACKEND == "vertex":
+        return [
+            {
+                "label": f"✨ Gemma 4 26B (Vertex): {config.CHAT_MODEL}",
+                "model": config.CHAT_MODEL,
+                "backend": "vertex",
+            }
+        ]
+
     cloud_only = bool(os.environ.get("K_SERVICE")) and not os.environ.get("OLLAMA_HOST")
 
     hosted_choices = []
