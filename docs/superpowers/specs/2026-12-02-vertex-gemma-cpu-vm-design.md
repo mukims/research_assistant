@@ -275,6 +275,11 @@ owner is told before anything else is written. `evaluate_judge.py` is run once o
 Gemma and the scores are reported; they do not gate go-live (owner accepts Gemma
 for the judge).
 
+**Recorded live check (2026-12-02, `scripts/vertex_smoke.py --project researchassistant-508111`, location `global`):**
+- **Confirmed model id:** `google/gemma-4-26b-a4b-it-maas` (unprefixed `gemma-4-26b-a4b-it-maas` returns HTTP 400: `Malformed publisher model ... expected '<publisher>/<model>'`).
+- **Structured output:** Both `json_schema` (`0.450 s`, `{"verdict": "Supports"}`) and `json_object` (`2.346 s`, `{"verdict": "Supports"}`) succeeded cleanly (`ok: true`). No `json_object` downgrade is needed.
+- **Latency:** `plain` `2.888 s`, `json_schema` `0.450 s`, `json_object` `2.346 s` (median **`2.346 s`**).
+
 ## Left to the builder
 
 - Exact names of new config variables beyond those above, file layout of the token
