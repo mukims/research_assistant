@@ -7,6 +7,7 @@ import re
 import streamlit as st
 
 from research_assistant.shared import pipeline_status
+from research_assistant.ui.common import get_current_user
 
 _VERDICT_BADGES = {
     "Supports": "🟢 Supports",
@@ -567,7 +568,11 @@ def _start_audit_job(
     from research_assistant.shared import run_jobs
     from research_assistant.shared.seed_audit import audit_seed_citations
 
-    job_id = run_jobs.job_id_for(os.path.basename(seed_file_path))
+    user_slug, user_display = get_current_user()
+    job_id = run_jobs.job_id_for(
+        os.path.basename(seed_file_path),
+        owner="" if user_slug == "local" else user_slug,
+    )
 
     def runner():
         pipeline_status.set_status(
@@ -597,7 +602,25 @@ def _start_audit_job(
         "force": force,
     }
     try:
-        run_jobs.start_job(job_id, label, runner, origin=origin, metadata=metadata, clear_cancel=True)
+        run_jobs.start_job(
+            job_id,
+            label,
+            runner,
+            origin=origin,
+            metadata=metadata,
+            clear_cancel=True,
+            lane="readonly",
+            queue=True,
+            owner=user_slug,
+            owner_display=user_display,
+        )
+    except run_jobs.JobQueueLimitReached as exc:
+        st.warning(
+            f"You already have {exc.limit} queued read-only job(s). "
+            "Wait for one to start or cancel a queued run before submitting another.",
+            icon="⏳",
+        )
+        return None
     except run_jobs.JobBusy as busy:
         st.warning(
             f"A run is already active on the server ({busy.job.label}). "

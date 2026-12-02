@@ -41,7 +41,12 @@ elif config.refresh_dotenv():
 
 from research_assistant.ui.audit_tab import render_audit_tab
 from research_assistant.ui.chat_tab import render_chat_tab
-from research_assistant.ui.common import _check_auth, _corpus_stats, _render_sidebar_backend_controls
+from research_assistant.ui.common import (
+    _check_auth,
+    _corpus_stats,
+    _render_sidebar_backend_controls,
+    _render_sidebar_user_badge,
+)
 from research_assistant.ui.corpus_tab import render_corpus_tab
 from research_assistant.ui.draft_tab import render_draft_tab
 from research_assistant.ui.grobid import _render_docker_fallback_notice, _render_grobid_controls
@@ -110,6 +115,7 @@ st.markdown(
 # ─── Sidebar ────────────────────────────────────────────────────────────────
 
 with st.sidebar:
+    _render_sidebar_user_badge()
     st.subheader("Pipeline Status")
     _render_sidebar_pipeline_status()
     st.divider()

@@ -561,7 +561,7 @@ def _ensure_references_built_for_pdf(pdf_path: str) -> None:
         logger.info("Building reference database around seed PDF: %s", pdf_path)
         extract_citations_from_pdf(pdf_path)
         newly_downloaded = fetch_papers()
-        if newly_downloaded:
+        if isinstance(newly_downloaded, dict):
             ingest_pdfs(
                 newly_downloaded,
                 workers=config.INGEST_WORKERS,
@@ -569,6 +569,10 @@ def _ensure_references_built_for_pdf(pdf_path: str) -> None:
                 rebuild_index=True,
                 log_prefix="[TaskRefBuild] ",
             )
+        elif newly_downloaded:
+            from research_assistant.agents.agent3_ingestor import run_ingestor
+
+            run_ingestor(workers=config.INGEST_WORKERS, target_keys=newly_downloaded)
     except Exception as e:
         logger.warning("Reference database build step skipped or failed for %s: %s", pdf_path, e)
 

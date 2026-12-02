@@ -57,7 +57,7 @@ def _run_script(
     env = {
         k: v
         for k, v in os.environ.items()
-        if k not in ("GCP_PROJECT", "APP_PASSWORD", "GEMINI_API_KEY")
+        if k not in ("GCP_PROJECT", "APP_PASSWORD", "GEMINI_API_KEY", "UNPAYWALL_EMAIL")
     }
     env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
 
@@ -137,7 +137,8 @@ class TestGcpCpuVm(unittest.TestCase):
         self.assertTrue(any("compute disks create" in c and "50GB" in c for c in calls))
 
         vm_cmd = calls[vm_idx]
-        self.assertIn("e2-highmem-8", vm_cmd)
+        self.assertIn("e2-highmem-16", vm_cmd)
+        self.assertNotIn("unpaywall-email=", vm_cmd)
         self.assertIn("europe-west1-b", vm_cmd)
         self.assertIn("startup-script=", vm_cmd)
         self.assertIn("vm-startup.sh", vm_cmd)
@@ -255,6 +256,55 @@ class TestGcpCpuVm(unittest.TestCase):
         self.assertIn(
             "duckdns.org/update?domains=marvin-the-citebot&token=<YOUR_TOKEN>", res.stdout
         )
+
+    def test_redeploy_updates_metadata_and_uses_noninteractive_ssh(self):
+        res, calls = _run_script(
+            self.tmp_path / "redeploy",
+            "--project",
+            "proj-cpu",
+            "--unpaywall-email",
+            "researcher@example.org",
+            "--redeploy",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        build_idx = next(
+            i for i, c in enumerate(calls) if "builds submit" in c and "cloudbuild.yaml" in c
+        )
+        meta_idx = next(
+            i for i, c in enumerate(calls) if "compute instances add-metadata marvin-cpu" in c
+        )
+        ssh_idx = next(
+            i for i, c in enumerate(calls) if "compute ssh marvin-cpu" in c
+        )
+        self.assertTrue(build_idx < meta_idx < ssh_idx)
+        self.assertIn("unpaywall-email=researcher@example.org", calls[meta_idx])
+        ssh_cmd = calls[ssh_idx]
+        self.assertIn("--quiet", ssh_cmd)
+        self.assertIn("BatchMode=yes", ssh_cmd)
+        self.assertIn("ConnectTimeout=15", ssh_cmd)
+        self.assertIn("ServerAliveInterval=30", ssh_cmd)
+        self.assertIn("ServerAliveCountMax=10", ssh_cmd)
+        self.assertIn("startup-script | sudo bash", ssh_cmd)
+
+    def test_redeploy_omits_unpaywall_email_when_unset(self):
+        res, calls = _run_script(
+            self.tmp_path / "redeploy_no_email",
+            "--project",
+            "proj-cpu",
+            "--redeploy",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        meta_cmd = next(
+            c for c in calls if "compute instances add-metadata marvin-cpu" in c
+        )
+        self.assertNotIn("unpaywall-email=", meta_cmd)
+
+    def test_help_reports_e2_highmem_16_default(self):
+        res, calls = _run_script(self.tmp_path / "help", "--help")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(calls, [])
+        self.assertIn("default: e2-highmem-16", res.stdout)
+        self.assertNotIn("e2-highmem-8", res.stdout)
 
 
 if __name__ == "__main__":

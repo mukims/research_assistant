@@ -1,6 +1,10 @@
 """Tests for Vertex AI routing, token refresh, and 401 retry in shared/llm.py."""
 from __future__ import annotations
 
+import concurrent.futures
+import os
+import threading
+import time
 import types
 import unittest
 from unittest.mock import ANY, MagicMock, patch
@@ -46,6 +50,8 @@ class TestLlmVertex(unittest.TestCase):
         self.addCleanup(p2.stop)
         llm._UNUSABLE_CLOUD_KEYS.clear()
         self.addCleanup(llm._UNUSABLE_CLOUD_KEYS.clear)
+        llm._CLIENT_CACHE.clear()
+        self.addCleanup(llm._CLIENT_CACHE.clear)
 
     def test_maas_id_routes_to_vertex_not_ollama(self):
         self.assertEqual(llm._infer_backend("gemma-4-26b-a4b-it-maas", None), "vertex")
@@ -134,6 +140,119 @@ class TestLlmVertex(unittest.TestCase):
                 llm.chat(MSGS, model="custom-unknown")
             with self.assertRaisesRegex(ValueError, "vertex"):
                 llm.chat_stream(MSGS, model="custom-unknown")
+
+    def test_get_openai_client_defaults_max_retries_from_config_and_keeps_3_tuple_key(self):
+        with patch("openai.OpenAI", side_effect=lambda **kw: MagicMock(kwargs=kw)) as openai_cls:
+            c1 = llm._get_openai_client(VERTEX_URL, "t1", 60.0)
+            c2 = llm._get_openai_client(VERTEX_URL, "t1", 60.0)
+        self.assertIs(c1, c2)
+        openai_cls.assert_called_once_with(
+            base_url=VERTEX_URL, api_key="t1", timeout=60.0, max_retries=5
+        )
+        self.assertIn((VERTEX_URL, "t1", 60.0), llm._CLIENT_CACHE)
+        self.assertIs(llm._CLIENT_CACHE[(VERTEX_URL, "t1", 60.0)], c1)
+
+        llm._CLIENT_CACHE.clear()
+        with patch.object(config, "LLM_MAX_RETRIES", 7), \
+             patch("openai.OpenAI", side_effect=lambda **kw: MagicMock(kwargs=kw)) as openai_cls:
+            c3 = llm._get_openai_client(VERTEX_URL, "t1", 60.0)
+        openai_cls.assert_called_once_with(
+            base_url=VERTEX_URL, api_key="t1", timeout=60.0, max_retries=7
+        )
+        self.assertIn((VERTEX_URL, "t1", 60.0), llm._CLIENT_CACHE)
+        self.assertIs(llm._CLIENT_CACHE[(VERTEX_URL, "t1", 60.0)], c3)
+
+    def test_get_openai_client_explicit_max_retries_uses_4_tuple_key_and_allows_zero(self):
+        with patch("openai.OpenAI", side_effect=lambda **kw: MagicMock(kwargs=kw)) as openai_cls:
+            c_default = llm._get_openai_client(VERTEX_URL, "t1", 60.0)
+            c_two = llm._get_openai_client(VERTEX_URL, "t1", 60.0, max_retries=2)
+            c_zero = llm._get_openai_client(VERTEX_URL, "t1", 60.0, max_retries=0)
+            c_zero_again = llm._get_openai_client(VERTEX_URL, "t1", 60.0, max_retries=0)
+
+        self.assertIs(c_zero, c_zero_again)
+        self.assertIsNot(c_default, c_two)
+        self.assertIsNot(c_default, c_zero)
+        self.assertIsNot(c_two, c_zero)
+        self.assertEqual(openai_cls.call_count, 3)
+        self.assertEqual(openai_cls.call_args_list[0].kwargs["max_retries"], 5)
+        self.assertEqual(openai_cls.call_args_list[1].kwargs["max_retries"], 2)
+        self.assertEqual(openai_cls.call_args_list[2].kwargs["max_retries"], 0)
+        self.assertIn((VERTEX_URL, "t1", 60.0), llm._CLIENT_CACHE)
+        self.assertIn((VERTEX_URL, "t1", 60.0, 2), llm._CLIENT_CACHE)
+        self.assertIn((VERTEX_URL, "t1", 60.0, 0), llm._CLIENT_CACHE)
+
+    def test_get_openai_client_cold_start_is_locked_single_construction(self):
+        barrier = threading.Barrier(8)
+        calls = 0
+
+        def _slow_openai(**kw):
+            nonlocal calls
+            calls += 1
+            time.sleep(0.02)
+            return MagicMock(kwargs=kw)
+
+        def _worker():
+            barrier.wait(timeout=5)
+            return llm._get_openai_client(VERTEX_URL, "cold", 60.0)
+
+        with patch("openai.OpenAI", side_effect=_slow_openai):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                clients = list(pool.map(lambda _: _worker(), range(8)))
+
+        self.assertEqual(calls, 1)
+        self.assertTrue(all(c is clients[0] for c in clients))
+
+    def test_evict_cached_openai_client_evicts_3_and_4_tuple_keys(self):
+        k3 = (VERTEX_URL, "t1", 60.0)
+        k4 = (VERTEX_URL, "t1", 60.0, 5)
+        other = (VERTEX_URL, "t2", 60.0)
+        llm._CLIENT_CACHE[k3] = object()
+        llm._CLIENT_CACHE[k4] = object()
+        llm._CLIENT_CACHE[other] = object()
+
+        llm._evict_cached_openai_client(VERTEX_URL, "t1")
+
+        self.assertNotIn(k3, llm._CLIENT_CACHE)
+        self.assertNotIn(k4, llm._CLIENT_CACHE)
+        self.assertIn(other, llm._CLIENT_CACHE)
+
+    def test_config_tunables_defaults_and_refresh_clears_client_cache(self):
+        self.assertGreaterEqual(config.MAX_CONCURRENT_PIPELINES, 1)
+        self.assertEqual(config.MAX_CONCURRENT_READONLY_JOBS, 5)
+        self.assertEqual(config.MAX_QUEUED_JOBS_PER_USER, 3)
+        self.assertEqual(config.LLM_MAX_RETRIES, 5)
+        for attr in (
+            "MAX_CONCURRENT_PIPELINES",
+            "MAX_CONCURRENT_READONLY_JOBS",
+            "MAX_QUEUED_JOBS_PER_USER",
+            "LLM_MAX_RETRIES",
+        ):
+            self.assertIn(attr, config._REFRESHABLE_ATTRS)
+
+        old_values = {k: getattr(config, k) for k in config._REFRESHABLE_ATTRS}
+        llm._CLIENT_CACHE[(VERTEX_URL, "stale", 60.0)] = object()
+        try:
+            with patch.dict(
+                os.environ,
+                {
+                    "CITATION_MAX_CONCURRENT_PIPELINES": "2",
+                    "CITATION_MAX_CONCURRENT_READONLY_JOBS": "7",
+                    "CITATION_MAX_QUEUED_JOBS_PER_USER": "4",
+                    "CITATION_LLM_MAX_RETRIES": "8",
+                },
+                clear=False,
+            ):
+                config._apply_env_settings()
+                config._propagate_config_changes(old_values)
+                self.assertEqual(config.MAX_CONCURRENT_PIPELINES, 2)
+                self.assertEqual(config.MAX_CONCURRENT_READONLY_JOBS, 7)
+                self.assertEqual(config.MAX_QUEUED_JOBS_PER_USER, 4)
+                self.assertEqual(config.LLM_MAX_RETRIES, 8)
+                self.assertEqual(llm._CLIENT_CACHE, {})
+        finally:
+            refreshed = {k: getattr(config, k) for k in config._REFRESHABLE_ATTRS}
+            config._apply_env_settings()
+            config._propagate_config_changes(refreshed)
 
 
 if __name__ == "__main__":

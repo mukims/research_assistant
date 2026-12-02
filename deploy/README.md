@@ -116,11 +116,12 @@ printf '%s' "$GEMINI_API_KEY" | gcloud secrets create marvin-gemini-api-key \
 deploy/gcp_deploy.sh --project YOUR_PROJECT_ID --backend gemini
 ```
 
-### CPU VM + Vertex Gemma (Scheduled `e2-highmem-8` + Local `embeddinggemma-2`)
+### CPU VM + Vertex Gemma (Scheduled `e2-highmem-16` + Local `embeddinggemma-2`)
 
-Runs Marvin on a single scheduled CPU VM (`e2-highmem-8`, 8 vCPU / 64 GB RAM in `europe-west1-b` by default) with:
+Runs Marvin on a single scheduled CPU VM (`e2-highmem-16`, 16 vCPU / 128 GB RAM in `europe-west1-b` by default) with:
 - **LLM backend (`LLM_BACKEND=vertex`):** All chat, paper summaries, synthesis, and citation judgements run on Vertex AI **Gemma 4 26B A4B MaaS** (`google/gemma-4-26b-a4b-it-maas`) using the VM service account's auto-refreshed OAuth token (no `GEMINI_API_KEY`).
 - **Embeddings (`embeddinggemma-2` on CPU Ollama):** Preserves **LanceDB Index v3** and multimodal figure-image search on a dedicated persistent SSD/balanced disk (`/mnt/disks/data`), so your workstation `data/` corpus copies over directly without re-embedding.
+- **5-User Multi-Lane Concurrency:** `vm-startup.sh` auto-scales by vCPU count — on 16+ vCPUs (`e2-highmem-16`) it configures `CITATION_DOCLING_NUM_THREADS=3`, `CITATION_INGEST_WORKERS=2`, `CITATION_MAX_CONCURRENT_PIPELINES=2`, `CITATION_MAX_CONCURRENT_READONLY_JOBS=5`, `CITATION_MAX_QUEUED_JOBS_PER_USER=3`, and `OLLAMA_NUM_PARALLEL=4` (and on 8–15 vCPUs: `CITATION_DOCLING_NUM_THREADS=4`, `CITATION_INGEST_WORKERS=1`, `CITATION_MAX_CONCURRENT_PIPELINES=1`, `CITATION_MAX_CONCURRENT_READONLY_JOBS=5`, `CITATION_MAX_QUEUED_JOBS_PER_USER=3`, `OLLAMA_NUM_PARALLEL=4`).
 - **HTTPS + Password Gate:** Only Caddy publishes ports `80`/`443` (automatic Let's Encrypt TLS); `vm-startup.sh` fetches `APP_PASSWORD` from Secret Manager into a `0600` root-only env file and refuses to start the stack if the secret is missing or empty.
 
 #### 1. Prerequisites
@@ -155,15 +156,15 @@ gcloud compute ssh marvin-cpu --zone europe-west1-b --project YOUR_PROJECT_ID \
 ```
 
 #### 5. Redeploy Code, Resize for Bulk Ingest, or Adjust the Schedule
-- **Redeploy after code changes** (builds `:latest` in Cloud Build and restarts the compose stack):
+- **Redeploy after code changes** (builds `:latest` in Cloud Build, refreshes VM metadata including optional `--unpaywall-email you@university.edu`, and restarts the compose stack over non-interactive SSH):
   ```bash
-  deploy/gcp_cpu_vm.sh --project YOUR_PROJECT_ID --redeploy
+  deploy/gcp_cpu_vm.sh --project YOUR_PROJECT_ID --unpaywall-email you@university.edu --redeploy
   ```
-- **Temporarily resize for faster CPU ingestion** (stops the VM, switches machine type, and starts it; `vm-startup.sh` automatically scales `CITATION_INGEST_WORKERS` and `OLLAMA_NUM_PARALLEL` from `nproc` while keeping the persistent data disk intact):
+- **Temporarily resize for faster CPU ingestion** (stops the VM, switches machine type, and starts it; `vm-startup.sh` automatically scales `CITATION_DOCLING_NUM_THREADS`, `CITATION_INGEST_WORKERS`, `CITATION_MAX_CONCURRENT_PIPELINES`, and `OLLAMA_NUM_PARALLEL` from `nproc` while keeping the persistent data disk intact):
   ```bash
-  deploy/gcp_cpu_vm.sh --project YOUR_PROJECT_ID --resize e2-standard-16
+  deploy/gcp_cpu_vm.sh --project YOUR_PROJECT_ID --resize e2-standard-32
   # Switch back when finished:
-  deploy/gcp_cpu_vm.sh --project YOUR_PROJECT_ID --resize e2-highmem-8
+  deploy/gcp_cpu_vm.sh --project YOUR_PROJECT_ID --resize e2-highmem-16
   ```
 - **Change the start/stop schedule** (replace the resource policy on `marvin-cpu`):
   ```bash

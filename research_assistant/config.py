@@ -512,6 +512,10 @@ DRAFT_COOLDOWN_SECONDS   = 2
 MANUAL_COOLDOWN_SECONDS  = 5
 DEFAULT_WORKERS          = 1
 INGEST_WORKERS           = max(1, _env_int("CITATION_INGEST_WORKERS", 1))
+MAX_CONCURRENT_PIPELINES     = max(1, _env_int("CITATION_MAX_CONCURRENT_PIPELINES", 1))
+MAX_CONCURRENT_READONLY_JOBS = max(1, _env_int("CITATION_MAX_CONCURRENT_READONLY_JOBS", 5))
+MAX_QUEUED_JOBS_PER_USER     = max(1, _env_int("CITATION_MAX_QUEUED_JOBS_PER_USER", 3))
+LLM_MAX_RETRIES              = max(0, _env_int("CITATION_LLM_MAX_RETRIES", 5))
 
 # ─── Contact Address and User-Agent ──────────────────────────────────────────
 # Unpaywall requires a contact email on every request; OpenAlex and Crossref
@@ -614,6 +618,10 @@ _REFRESHABLE_ATTRS = (
     "CHAT_WINDOW_TOKENS",
     "JUDGEMENT_MODEL",
     "INGEST_WORKERS",
+    "MAX_CONCURRENT_PIPELINES",
+    "MAX_CONCURRENT_READONLY_JOBS",
+    "MAX_QUEUED_JOBS_PER_USER",
+    "LLM_MAX_RETRIES",
     "UNPAYWALL_EMAIL",
     "USER_AGENT",
     "OPENALEX_MAILTO",
@@ -628,6 +636,7 @@ def _apply_env_settings() -> None:
     global EMBED_BACKEND, OPENAI_BASE_URL, OPENAI_API_KEY
     global HF_TOKEN, LLM_MODEL, CHAT_MODEL, EMBED_MODEL, EMBED_IMAGES, CHAT_WINDOW_TOKENS
     global JUDGEMENT_MODEL, INGEST_WORKERS, UNPAYWALL_EMAIL, USER_AGENT, OPENALEX_MAILTO, OPENALEX_API_KEY, S2_API_KEY
+    global MAX_CONCURRENT_PIPELINES, MAX_CONCURRENT_READONLY_JOBS, MAX_QUEUED_JOBS_PER_USER, LLM_MAX_RETRIES
 
     GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     VERTEX_PROJECT = (os.environ.get("VERTEX_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip() or None
@@ -691,6 +700,10 @@ def _apply_env_settings() -> None:
         default_judgement = None
     JUDGEMENT_MODEL = os.environ.get("CITATION_JUDGEMENT_MODEL") or default_judgement or None
     INGEST_WORKERS = max(1, _env_int("CITATION_INGEST_WORKERS", 1))
+    MAX_CONCURRENT_PIPELINES = max(1, _env_int("CITATION_MAX_CONCURRENT_PIPELINES", 1))
+    MAX_CONCURRENT_READONLY_JOBS = max(1, _env_int("CITATION_MAX_CONCURRENT_READONLY_JOBS", 5))
+    MAX_QUEUED_JOBS_PER_USER = max(1, _env_int("CITATION_MAX_QUEUED_JOBS_PER_USER", 3))
+    LLM_MAX_RETRIES = max(0, _env_int("CITATION_LLM_MAX_RETRIES", 5))
 
     UNPAYWALL_EMAIL = os.environ.get("UNPAYWALL_EMAIL") or None
     USER_AGENT = "research_assistant/0.2 (+" + PROJECT_URL + (
@@ -727,7 +740,12 @@ def _propagate_config_changes(old_values: dict[str, object]) -> None:
                     hdrs["User-Agent"] = changed["USER_AGENT"]
     llm_mod = sys.modules.get("research_assistant.shared.llm")
     if llm_mod is not None and hasattr(llm_mod, "_CLIENT_CACHE"):
-        llm_mod._CLIENT_CACHE.clear()
+        lock = getattr(llm_mod, "_CLIENT_CACHE_LOCK", None)
+        if lock is not None:
+            with lock:
+                llm_mod._CLIENT_CACHE.clear()
+        else:
+            llm_mod._CLIENT_CACHE.clear()
 
 
 def refresh_dotenv() -> bool:

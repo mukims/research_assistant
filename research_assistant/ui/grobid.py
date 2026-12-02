@@ -1,8 +1,9 @@
 """The sidebar's GROBID status and Start/Stop controls."""
 
-import os
-
 import streamlit as st
+
+from research_assistant import config
+from research_assistant.ui.common import is_cloud_multiuser_mode
 
 @st.cache_data(ttl=30, show_spinner=False)
 def _grobid_ok():
@@ -32,7 +33,7 @@ def _render_docker_fallback_notice():
     docker_ok, grobid_alive = _check_docker_and_grobid()
     if grobid_alive:
         return
-    if os.environ.get("K_SERVICE"):
+    if is_cloud_multiuser_mode():
         st.info(
             "ℹ️ **GROBID sidecar is not running**: reference extraction is using the built-in regex fallback.",
             icon="ℹ️",
@@ -101,7 +102,9 @@ def _render_grobid_controls():
                 "Reference extraction falls back to regex without metadata (authors, years, DOIs)."
             )
 
-        managed_sidecar = bool(os.environ.get("K_SERVICE")) and not status.docker_available
+        managed_sidecar = is_cloud_multiuser_mode() and not (
+            status.docker_available and config.LLM_BACKEND != "vertex"
+        )
 
         if managed_sidecar:
             if st.button("🩺 Check GROBID Status", key="btn_check_grobid_cloud", use_container_width=True, help="Probe managed GROBID sidecar health"):

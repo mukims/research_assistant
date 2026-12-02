@@ -10,7 +10,7 @@ PROJECT_ID=""
 TIMEZONE=""
 ZONE="europe-west1-b"
 VM_NAME="marvin-cpu"
-MACHINE_TYPE="e2-highmem-8"
+MACHINE_TYPE="e2-highmem-16"
 DATA_DISK_SIZE="50GB"
 DOMAIN="marvin-the-citebot.duckdns.org"
 START_TIME="12:00"
@@ -41,7 +41,7 @@ Required (provisioning):
 Options:
   --zone ZONE                   GCE zone (default: europe-west1-b)
   --name NAME                   VM name prefix (default: marvin-cpu)
-  --machine-type TYPE           GCE machine type (default: e2-highmem-8)
+  --machine-type TYPE           GCE machine type (default: e2-highmem-16)
   --data-disk-size SIZE         Persistent data disk size (default: 50GB)
   --domain HOST                 Public HTTPS hostname (default: marvin-the-citebot.duckdns.org)
   --start HH:MM                 Daily schedule start time (default: 12:00)
@@ -166,6 +166,11 @@ if [[ "${REDEPLOY}" -eq 1 ]]; then
     --metadata="$(build_metadata_kv)"
   echo "==> Restarting container stack on ${VM_NAME}"
   run_cmd gcloud compute ssh "${VM_NAME}" --zone="${ZONE}" --project="${PROJECT_ID}" \
+    --quiet \
+    --ssh-flag="-o BatchMode=yes" \
+    --ssh-flag="-o ConnectTimeout=15" \
+    --ssh-flag="-o ServerAliveInterval=30" \
+    --ssh-flag="-o ServerAliveCountMax=10" \
     --command="curl -fsS -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/attributes/startup-script | sudo bash"
   exit 0
 fi

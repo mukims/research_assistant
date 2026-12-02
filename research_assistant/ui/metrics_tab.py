@@ -10,6 +10,7 @@ from research_assistant.shared.metrics import (
     load_events,
     summarize_metrics,
 )
+from research_assistant.ui.common import is_cloud_multiuser_mode
 
 _WINDOW_OPTIONS = {
     "All time": None,
@@ -48,7 +49,12 @@ def render_metrics_tab() -> None:
         "ingestion, and other pipeline tasks — alongside the latest corpus & eval health snapshot."
     )
 
-    col_win, col_refresh, col_reset = st.columns([2, 1, 1])
+    cloud_mode = is_cloud_multiuser_mode()
+    if cloud_mode:
+        col_win, col_refresh = st.columns([3, 1])
+        col_reset = None
+    else:
+        col_win, col_refresh, col_reset = st.columns([2, 1, 1])
     with col_win:
         window_label = st.selectbox(
             "Time window",
@@ -60,15 +66,16 @@ def render_metrics_tab() -> None:
     with col_refresh:
         if st.button("Refresh", key="metrics_refresh_btn", use_container_width=True):
             st.rerun()
-    with col_reset:
-        if st.button(
-            "Clear live log",
-            key="metrics_clear_btn",
-            use_container_width=True,
-            help="Reset recorded live tool telemetry (does not touch corpus or eval files).",
-        ):
-            clear_metrics()
-            st.rerun()
+    if col_reset is not None:
+        with col_reset:
+            if st.button(
+                "Clear live log",
+                key="metrics_clear_btn",
+                use_container_width=True,
+                help="Reset recorded live tool telemetry (does not touch corpus or eval files).",
+            ):
+                clear_metrics()
+                st.rerun()
 
     since_hours = _WINDOW_OPTIONS[window_label]
     events = load_events(since_hours=since_hours)

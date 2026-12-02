@@ -9,7 +9,7 @@ import streamlit as st
 from research_assistant import config
 from research_assistant.agents.agent8_verifier import verify_draft
 from research_assistant.shared.draft_input import DraftInputError, read_draft, sidecar_path
-from research_assistant.ui.common import _get_resources_mtime, get_cached_search_resources
+from research_assistant.ui.common import _get_resources_mtime, get_cached_search_resources, get_current_user
 from research_assistant.ui.jobs import _handle_job_state
 
 
@@ -41,6 +41,8 @@ def _start_draft_job(kind: Literal["cite", "verify"], text_or_path: str) -> str 
 
     from research_assistant.shared import pipeline_status, run_jobs
 
+    user_slug, user_display = get_current_user()
+    owner_for_id = "" if user_slug == "local" else user_slug
     draft_path = None
     if kind == "cite":
         try:
@@ -57,13 +59,13 @@ def _start_draft_job(kind: Literal["cite", "verify"], text_or_path: str) -> str 
             fh.write(text_or_path)
             draft_path = fh.name
         out_path = sidecar_path(draft_path, "_cited.txt")
-        job_id = run_jobs.job_id_for(f"draft-cite:{draft_path}")
+        job_id = run_jobs.job_id_for(f"draft-cite:{draft_path}", owner=owner_for_id)
         label = "Citing the draft"
 
         def runner():
             return _run_cite(draft_path, out_path, cached_res)
     else:
-        job_id = run_jobs.job_id_for(f"draft-verify:{text_or_path}")
+        job_id = run_jobs.job_id_for(f"draft-verify:{text_or_path}", owner=owner_for_id)
         label = "Verifying citations"
 
         def runner():
@@ -71,7 +73,30 @@ def _start_draft_job(kind: Literal["cite", "verify"], text_or_path: str) -> str 
 
     metadata = {"kind": kind, "label": label, "draft_path": draft_path or text_or_path}
     try:
-        run_jobs.start_job(job_id, label, runner, origin="draft", metadata=metadata, clear_cancel=True)
+        run_jobs.start_job(
+            job_id,
+            label,
+            runner,
+            origin="draft",
+            metadata=metadata,
+            clear_cancel=True,
+            lane="readonly",
+            queue=True,
+            owner=user_slug,
+            owner_display=user_display,
+        )
+    except run_jobs.JobQueueLimitReached as exc:
+        if draft_path:
+            try:
+                os.unlink(draft_path)
+            except OSError:
+                pass
+        st.warning(
+            f"You already have {exc.limit} queued read-only job(s). "
+            "Wait for one to start or cancel a queued run before submitting another.",
+            icon="⏳",
+        )
+        return None
     except run_jobs.JobBusy as busy:
         if draft_path:
             try:

@@ -117,7 +117,7 @@ def _clear_in_process_caches():
         llm._embeddings_singleton = None
     run_jobs = mods.get("research_assistant.shared.run_jobs")
     if run_jobs is not None:
-        run_jobs._JOBS.clear()
+        run_jobs._reset_registry_for_tests()
     pipeline_status = mods.get("research_assistant.shared.pipeline_status")
     if pipeline_status is not None:
         pipeline_status._local.current_job_id = None

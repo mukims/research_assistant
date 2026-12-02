@@ -5,19 +5,22 @@ import os
 import shutil
 import tempfile
 import time
+import uuid
 from typing import Literal
 
 import streamlit as st
 
 from research_assistant import config
-from research_assistant.shared import pipeline_status
+from research_assistant.shared import pipeline_status, run_jobs
 from research_assistant.shared.atomic import atomic_write_json
 from research_assistant.shared.log import get_logger
+from research_assistant.shared.paper_index import download_manifests_lock
 from research_assistant.ui.audit import _start_audit_job
 from research_assistant.ui.common import (
     _corpus_stats,
     _get_resources_mtime,
     get_cached_search_resources,
+    get_current_user,
 )
 from research_assistant.ui.jobs import _handle_job_state, _render_recent_runs, _start_pipeline_job
 from research_assistant.ui.results import _render_build
@@ -81,6 +84,30 @@ def _stage_for_action(
         return staged, mode
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _record_staged_downloads(staged: list[dict]) -> None:
+    """Merge staged upload records into DOWNLOADED_JSON_PATH under download_manifests_lock."""
+    with download_manifests_lock():
+        dl_manifest: dict = {}
+        if os.path.exists(config.DOWNLOADED_JSON_PATH):
+            with open(config.DOWNLOADED_JSON_PATH, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                dl_manifest = loaded
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        for p in staged:
+            k = p.get("key") or os.path.basename(p["path"])
+            dl_manifest[k] = {
+                "key": k,
+                "title": p.get("title") or os.path.basename(p["path"]),
+                "doi": p.get("doi"),
+                "arxiv_id": p.get("arxiv_id"),
+                "path": p["path"],
+                "source": "upload",
+                "fetched_at": now_iso,
+            }
+        atomic_write_json(config.DOWNLOADED_JSON_PATH, dl_manifest, ensure_ascii=False)
 
 
 def render_audit_tab():
@@ -271,27 +298,41 @@ def render_audit_tab():
                         except Exception:
                             pass
 
-                    pipeline_status.register_progress_callback(_on_batch_progress)
+                    user_slug, user_display = get_current_user()
+                    batch_id = f"batch-audit-{user_slug}-{uuid.uuid4().hex[:8]}"
+                    batch_progress.progress(0.0, text="Waiting for an available pipeline slot…")
 
-                    with pipeline_status.track_stage(
-                        "ingest_refs",
-                        "Batch Paper Ingestion",
-                        current_step=1,
-                        total_steps=1,
-                        item_total=len(candidates),
-                        detail=f"Batch ingesting {len(candidates)} papers",
-                    ):
-                        try:
-                            ingest_res = ingest_pdfs(
-                                candidates,
-                                workers=config.INGEST_WORKERS,
-                                skip_ingested=not force,
-                                enable_ocr=enable_ocr,
-                            )
-                        finally:
-                            pipeline_status.unregister_progress_callback(_on_batch_progress)
+                    with pipeline_status.job_status_context(batch_id):
+                        with run_jobs.acquire_lane_slot(
+                            "pipeline",
+                            batch_id,
+                            owner=user_slug,
+                            owner_display=user_display,
+                            label="Batch Paper Ingestion",
+                        ):
+                            batch_progress.progress(0.0, text=f"Starting ingestion of {len(candidates)} papers…")
+                            pipeline_status.register_progress_callback(_on_batch_progress)
+                            try:
+                                with pipeline_status.track_stage(
+                                    "ingest_refs",
+                                    "Batch Paper Ingestion",
+                                    current_step=1,
+                                    total_steps=1,
+                                    item_total=len(candidates),
+                                    detail=f"Batch ingesting {len(candidates)} papers",
+                                    mark_idle_on_exit=True,
+                                    last_summary=f"Batch ingested {len(candidates)} paper(s)",
+                                ):
+                                    ingest_res = ingest_pdfs(
+                                        candidates,
+                                        workers=config.INGEST_WORKERS,
+                                        skip_ingested=not force,
+                                        enable_ocr=enable_ocr,
+                                    )
+                            finally:
+                                pipeline_status.unregister_progress_callback(_on_batch_progress)
 
-                    if pipeline_status.is_cancel_requested():
+                    if pipeline_status.is_cancel_requested(job_id=batch_id):
                         status.update(label="Batch ingestion stopped by user", state="error")
                         st.warning("Batch ingestion stopped by user.", icon="⏹️")
                     else:
@@ -313,23 +354,7 @@ def render_audit_tab():
                             )
 
                         try:
-                            dl_manifest = {}
-                            if os.path.exists(config.DOWNLOADED_JSON_PATH):
-                                with open(config.DOWNLOADED_JSON_PATH, "r", encoding="utf-8") as f:
-                                    dl_manifest = json.load(f)
-                            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                            for p in staged:
-                                k = p.get("key") or os.path.basename(p["path"])
-                                dl_manifest[k] = {
-                                    "key": k,
-                                    "title": p.get("title") or os.path.basename(p["path"]),
-                                    "doi": p.get("doi"),
-                                    "arxiv_id": p.get("arxiv_id"),
-                                    "path": p["path"],
-                                    "source": "upload",
-                                    "fetched_at": now_iso,
-                                }
-                            atomic_write_json(config.DOWNLOADED_JSON_PATH, dl_manifest, ensure_ascii=False)
+                            _record_staged_downloads(staged)
                         except Exception as e:
                             logger.warning("Could not update downloaded.json: %s", e)
 
@@ -360,18 +385,18 @@ def render_audit_tab():
 
                         status.update(label=f"Done — {len(staged)} paper(s) indexed!", state="complete")
 
-                    final = {
-                        "seed_path": staged[0]["path"] if staged else None,
-                        "seed_label": f"Uploaded collection ({len(staged)} papers)",
-                        "batch_uploaded": staged,
-                        "answer": answer,
-                    }
-                    effective_final_q = effective_q or "Uploaded paper collection"
-                    st.session_state["audit_result"] = final
-                    st.session_state["audit_query"] = effective_final_q
-                    st.session_state["build_result"] = final
-                    st.session_state["build_query"] = effective_final_q
-                    _corpus_stats.clear()
+                        final = {
+                            "seed_path": staged[0]["path"] if staged else None,
+                            "seed_label": f"Uploaded collection ({len(staged)} papers)",
+                            "batch_uploaded": staged,
+                            "answer": answer,
+                        }
+                        effective_final_q = effective_q or "Uploaded paper collection"
+                        st.session_state["audit_result"] = final
+                        st.session_state["audit_query"] = effective_final_q
+                        st.session_state["build_result"] = final
+                        st.session_state["build_query"] = effective_final_q
+                        _corpus_stats.clear()
 
     # A running job renders its own live view; a finished one is adopted
     # into session state here, so the read below must come after the call.

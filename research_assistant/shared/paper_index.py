@@ -4,12 +4,19 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+import errno
 import json
 import logging
 import os
 import re
 import threading
+from typing import Any
 import unicodedata
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore
 
 from research_assistant.shared.atomic import atomic_write_json
 from research_assistant.shared.source_key import fold_name, fold_title, normalise_doi
@@ -17,6 +24,113 @@ from research_assistant.shared.source_key import fold_name, fold_title, normalis
 logger = logging.getLogger(__name__)
 
 _EDIT_LOCK = threading.Lock()
+
+_FLOCK_UNSUPPORTED_ERRNOS = frozenset(
+    e for e in (
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOSYS", None),
+        getattr(errno, "EINVAL", None),
+    )
+    if e is not None
+)
+
+_MANIFEST_LOCKS_MUTEX = threading.Lock()
+_MANIFEST_PATH_LOCKS: dict[str, threading.RLock] = {}
+_MANIFEST_PATH_DEPTHS: dict[str, int] = {}
+_MANIFEST_PATH_HANDLES: dict[str, Any] = {}
+
+
+def _get_manifest_path_lock(canonical_path: str) -> threading.RLock:
+    with _MANIFEST_LOCKS_MUTEX:
+        if canonical_path not in _MANIFEST_PATH_LOCKS:
+            _MANIFEST_PATH_LOCKS[canonical_path] = threading.RLock()
+        return _MANIFEST_PATH_LOCKS[canonical_path]
+
+
+def _reset_manifest_locks_at_fork() -> None:
+    """Reset in-process lock state in forked child processes."""
+    global _EDIT_LOCK
+    _EDIT_LOCK = threading.Lock()
+    with _MANIFEST_LOCKS_MUTEX:
+        _MANIFEST_PATH_LOCKS.clear()
+        _MANIFEST_PATH_DEPTHS.clear()
+        _MANIFEST_PATH_HANDLES.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_manifest_locks_at_fork)
+
+
+@contextmanager
+def download_manifests_lock() -> Iterator[None]:
+    """Acquire per-canonical-path thread + flock lock for download manifests.
+
+    Must only be acquired at or after L3 in the global lock order:
+    L1 (_ingest_lock) -> L2 (_EDIT_LOCK) -> L3 (download_manifests_lock) -> L4 (_MANIFEST_LOCK) -> L5 (_status_lock).
+    """
+    from research_assistant import config
+
+    lock_path = os.path.join(getattr(config, "DATA_DIR", "data"), "download_manifests.lock")
+    canonical_lock = os.path.realpath(os.path.abspath(lock_path))
+    t_lock = _get_manifest_path_lock(canonical_lock)
+
+    with t_lock:
+        with _MANIFEST_LOCKS_MUTEX:
+            depth = _MANIFEST_PATH_DEPTHS.get(canonical_lock, 0)
+            if depth == 0:
+                os.makedirs(os.path.dirname(canonical_lock) or ".", exist_ok=True)
+                if fcntl is not None:
+                    handle = None
+                    try:
+                        handle = open(canonical_lock, "a")
+                        fcntl.flock(handle, fcntl.LOCK_EX)
+                        _MANIFEST_PATH_HANDLES[canonical_lock] = handle
+                    except OSError as exc:
+                        if handle is not None:
+                            try:
+                                handle.close()
+                            except OSError:
+                                pass
+                        _MANIFEST_PATH_HANDLES.pop(canonical_lock, None)
+                        if exc.errno in _FLOCK_UNSUPPORTED_ERRNOS:
+                            logger.debug(
+                                "flock unsupported on %s (%s); using in-process manifest lock only.",
+                                canonical_lock,
+                                exc,
+                            )
+                        else:
+                            raise
+                    except BaseException:
+                        if handle is not None:
+                            try:
+                                handle.close()
+                            except OSError:
+                                pass
+                        _MANIFEST_PATH_HANDLES.pop(canonical_lock, None)
+                        raise
+            _MANIFEST_PATH_DEPTHS[canonical_lock] = depth + 1
+
+        try:
+            yield
+        finally:
+            with _MANIFEST_LOCKS_MUTEX:
+                cur_depth = _MANIFEST_PATH_DEPTHS.get(canonical_lock, 1) - 1
+                if cur_depth <= 0:
+                    _MANIFEST_PATH_DEPTHS.pop(canonical_lock, None)
+                    handle = _MANIFEST_PATH_HANDLES.pop(canonical_lock, None)
+                    if handle is not None:
+                        if fcntl is not None:
+                            try:
+                                fcntl.flock(handle, fcntl.LOCK_UN)
+                            except OSError:
+                                pass
+                        try:
+                            handle.close()
+                        except OSError:
+                            pass
+                else:
+                    _MANIFEST_PATH_DEPTHS[canonical_lock] = cur_depth
 
 
 @dataclass(frozen=True)
@@ -369,28 +483,29 @@ def edit(path: str) -> Iterator[PaperIndex]:
 
 def repoint_manifest(manifest_path: str, old_path: str, new_path: str) -> int:
     """Rewrite downloaded.json records whose 'path' basename == basename(old_path) to new_path; returns count."""
-    if not os.path.exists(manifest_path):
-        return 0
-    try:
-        with open(manifest_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception as e:
-        logger.warning("Could not read manifest at %s: %s", manifest_path, e)
-        return 0
+    with download_manifests_lock():
+        if not os.path.exists(manifest_path):
+            return 0
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            logger.warning("Could not read manifest at %s: %s", manifest_path, e)
+            return 0
 
-    if not isinstance(data, (dict, list)):
-        return 0
+        if not isinstance(data, (dict, list)):
+            return 0
 
-    target_basename = os.path.basename(old_path)
-    count = 0
-    records = data.values() if isinstance(data, dict) else data
-    for record in records:
-        # Abstract-only records carry "path": null.
-        if isinstance(record, dict) and os.path.basename(record.get("path") or "") == target_basename:
-            record["path"] = new_path
-            count += 1
+        target_basename = os.path.basename(old_path)
+        count = 0
+        records = data.values() if isinstance(data, dict) else data
+        for record in records:
+            # Abstract-only records carry "path": null.
+            if isinstance(record, dict) and os.path.basename(record.get("path") or "") == target_basename:
+                record["path"] = new_path
+                count += 1
 
-    if count > 0:
-        atomic_write_json(manifest_path, data)
+        if count > 0:
+            atomic_write_json(manifest_path, data)
 
-    return count
+        return count

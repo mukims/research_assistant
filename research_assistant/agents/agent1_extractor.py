@@ -25,15 +25,25 @@ Provides:
                                          raw/processed/ and raw/failed/
 """
 
+import contextlib
 import copy
+import errno
 import glob
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
 from difflib import SequenceMatcher
 from functools import lru_cache
+from typing import Any
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore
 
 import requests
 
@@ -47,15 +57,113 @@ from research_assistant.config import (
 from research_assistant.schemas import Reference
 from research_assistant.shared.atomic import atomic_write_json
 from research_assistant.shared.log import get_logger
-from research_assistant.shared.paper_index import edit
+from research_assistant.shared.paper_index import PaperIndex, edit
 from research_assistant.shared import pipeline_status
 from research_assistant.shared.source_key import (
     extract_arxiv_from_text,
     extract_doi_from_text,
     normalise_doi,
+    pdf_key,
 )
 
 logger = get_logger("agent1")
+
+_FLOCK_UNSUPPORTED_ERRNOS = frozenset(
+    e for e in (
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOSYS", None),
+        getattr(errno, "EINVAL", None),
+    )
+    if e is not None
+)
+
+_LOCK_MUTEX = threading.Lock()
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+_PATH_DEPTHS: dict[str, int] = {}
+_PATH_HANDLES: dict[str, Any] = {}
+
+
+def _get_path_lock(canonical_path: str) -> threading.RLock:
+    with _LOCK_MUTEX:
+        if canonical_path not in _PATH_LOCKS:
+            _PATH_LOCKS[canonical_path] = threading.RLock()
+        return _PATH_LOCKS[canonical_path]
+
+
+def _reset_locks_at_fork() -> None:
+    with _LOCK_MUTEX:
+        _PATH_LOCKS.clear()
+        _PATH_DEPTHS.clear()
+        _PATH_HANDLES.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_locks_at_fork)
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: str):
+    """Per-canonical-path re-entrant thread + flock lock."""
+    canonical_lock = os.path.realpath(os.path.abspath(lock_path))
+    t_lock = _get_path_lock(canonical_lock)
+
+    with t_lock:
+        with _LOCK_MUTEX:
+            depth = _PATH_DEPTHS.get(canonical_lock, 0)
+            if depth == 0:
+                os.makedirs(os.path.dirname(canonical_lock) or ".", exist_ok=True)
+                if fcntl is not None:
+                    handle = None
+                    try:
+                        handle = open(canonical_lock, "a")
+                        fcntl.flock(handle, fcntl.LOCK_EX)
+                        _PATH_HANDLES[canonical_lock] = handle
+                    except OSError as exc:
+                        if handle is not None:
+                            try:
+                                handle.close()
+                            except OSError:
+                                pass
+                        _PATH_HANDLES.pop(canonical_lock, None)
+                        if exc.errno in _FLOCK_UNSUPPORTED_ERRNOS:
+                            logger.debug(
+                                "flock unsupported on %s (%s); using in-process lock only.",
+                                canonical_lock,
+                                exc,
+                            )
+                        else:
+                            raise
+                    except BaseException:
+                        if handle is not None:
+                            try:
+                                handle.close()
+                            except OSError:
+                                pass
+                        _PATH_HANDLES.pop(canonical_lock, None)
+                        raise
+            _PATH_DEPTHS[canonical_lock] = depth + 1
+
+        try:
+            yield
+        finally:
+            with _LOCK_MUTEX:
+                cur_depth = _PATH_DEPTHS.get(canonical_lock, 1) - 1
+                if cur_depth <= 0:
+                    _PATH_DEPTHS.pop(canonical_lock, None)
+                    handle = _PATH_HANDLES.pop(canonical_lock, None)
+                    if handle is not None:
+                        if fcntl is not None:
+                            try:
+                                fcntl.flock(handle, fcntl.LOCK_UN)
+                            except OSError:
+                                pass
+                        try:
+                            handle.close()
+                        except OSError:
+                            pass
+                else:
+                    _PATH_DEPTHS[canonical_lock] = cur_depth
 
 # GROBID's TEI output. Kept alongside the PDFs so a run can be inspected
 # and re-parsed without hitting the server again.
@@ -1061,6 +1169,42 @@ def _unique_destination(directory: str, filename: str) -> str:
 # ─── Strategy selection ──────────────────────────────────────────────────────
 
 
+def _resolve_target_pdfs(target_pdfs: list[str]) -> list[str]:
+    """Resolve requested PDF paths across RAW_DIR, processed/, failed/, and PaperIndex."""
+    resolved_list: list[str] = []
+    seen_abs: set[str] = set()
+    paper_index: PaperIndex | None = None
+
+    for raw_p in target_pdfs:
+        if not raw_p:
+            continue
+        base = os.path.basename(raw_p)
+        candidates = [
+            raw_p,
+            os.path.join(RAW_DIR, base),
+            os.path.join(RAW_DIR, "processed", base),
+            os.path.join(RAW_DIR, "failed", base),
+        ]
+        found = next((c for c in candidates if os.path.isfile(c)), None)
+        if found is None:
+            if paper_index is None:
+                try:
+                    paper_index = PaperIndex.load(PAPER_INDEX_PATH)
+                except Exception:
+                    paper_index = PaperIndex(PAPER_INDEX_PATH)
+            entry = paper_index.get(pdf_key(raw_p))
+            if entry and entry.path and os.path.isfile(entry.path):
+                found = entry.path
+        if found is not None:
+            abs_p = os.path.abspath(found)
+            if abs_p not in seen_abs:
+                seen_abs.add(abs_p)
+                resolved_list.append(found)
+        else:
+            logger.warning("Target PDF not found for extraction: %s", raw_p)
+    return resolved_list
+
+
 def _file_away(pdf_path: str, directory: str, name: str) -> None:
     """Move a finished PDF out of RAW_DIR, tolerating a concurrent filer.
 
@@ -1070,6 +1214,8 @@ def _file_away(pdf_path: str, directory: str, name: str) -> None:
     are already extracted by this point, and an uncaught error here would
     discard every other PDF's results along with this one's.
     """
+    if os.path.dirname(os.path.abspath(pdf_path)) == os.path.abspath(directory):
+        return
     os.makedirs(directory, exist_ok=True)
     destination = _unique_destination(directory, name)
     try:
@@ -1140,14 +1286,18 @@ def extract_citations_from_pdf(
     return [r.to_dict() for r in refs]
 
 
-def run_extractor() -> dict:
-    """Extract references from every PDF in RAW_DIR.
+def run_extractor(target_pdfs: list[str] | None = None) -> dict:
+    """Extract references from RAW_DIR PDFs (or only *target_pdfs* when provided).
 
     GROBID is tried first via a single batch call (run_grobid_batch), so the
     whole run gets GROBID_BATCH_CONCURRENCY's worth of parallelism against the
     server rather than one request per PDF. Each PDF then falls back to the
     regex path individually — a dead server, or one PDF GROBID could not
     parse, degrades only that PDF instead of ending the run.
+
+    When *target_pdfs* is supplied, those PDFs are staged in an isolated
+    temporary directory for run_grobid_batch() so sibling uploads in RAW_DIR
+    are left untouched.
 
     Files each source PDF by outcome so a paper is never silently swallowed:
     raw/processed/ when references were read, raw/failed/ when neither
@@ -1165,7 +1315,10 @@ def run_extractor() -> dict:
         mark_idle_on_exit=standalone,
         last_summary="Extracted references",
     ):
-        pdfs = sorted(glob.glob(os.path.join(RAW_DIR, "*.pdf")))
+        if target_pdfs is None:
+            pdfs = sorted(glob.glob(os.path.join(RAW_DIR, "*.pdf")))
+        else:
+            pdfs = _resolve_target_pdfs(target_pdfs)
         if not pdfs:
             logger.info("No PDFs found in %s.", RAW_DIR)
             pipeline_status.update_progress(item_current=0, item_total=0, detail="No PDFs found in raw directory")
@@ -1187,7 +1340,22 @@ def run_extractor() -> dict:
                 pipeline_status.add_event(f"📖 Querying GROBID server for reference extraction ({len(pdfs)} PDF(s))…")
                 pipeline_status.update_progress(detail="Querying GROBID batch endpoint…")
                 try:
-                    run_grobid_batch(RAW_DIR, XML_OUTPUT_DIR)
+                    if target_pdfs is None:
+                        run_grobid_batch(RAW_DIR, XML_OUTPUT_DIR)
+                    else:
+                        stage_dir = tempfile.mkdtemp(prefix="grobid_stage_")
+                        try:
+                            for p in pdfs:
+                                staged = os.path.join(stage_dir, os.path.basename(p))
+                                if os.path.exists(staged):
+                                    staged = _unique_destination(stage_dir, os.path.basename(p))
+                                try:
+                                    os.link(p, staged)
+                                except OSError:
+                                    shutil.copy2(p, staged)
+                            run_grobid_batch(stage_dir, XML_OUTPUT_DIR)
+                        finally:
+                            shutil.rmtree(stage_dir, ignore_errors=True)
                 except Exception as exc:  # noqa: BLE001 — any client failure means fall back
                     logger.warning(
                         "GROBID batch failed (%s) — falling back to pattern-based "
@@ -1206,6 +1374,7 @@ def run_extractor() -> dict:
         processed_dir = os.path.join(RAW_DIR, "processed")
         failed_dir = os.path.join(RAW_DIR, "failed")
         os.makedirs(processed_dir, exist_ok=True)
+        already_filed_dirs = {os.path.abspath(processed_dir), os.path.abspath(failed_dir)}
 
         articles, all_references = [], []
         by_method = {"grobid": 0, "regex": 0, "none": 0}
@@ -1235,51 +1404,72 @@ def run_extractor() -> dict:
                 if article:
                     articles.append(article)
 
+            already_filed = os.path.dirname(os.path.abspath(pdf)) in already_filed_dirs
             if references:
                 all_references.extend(references)
                 logger.info("%s: %d reference(s) via %s.", name, len(references), method)
-                _file_away(pdf, processed_dir, name)
+                if not already_filed:
+                    _file_away(pdf, processed_dir, name)
             else:
                 # Nothing came out: a scan with no text layer, an unrecognised
                 # reference format, or no reference list at all. Filing it under
                 # processed/ would claim a success it did not have.
                 logger.warning("%s: no references extracted — filing under failed/.", name)
-                _file_away(pdf, failed_dir, name)
+                if not already_filed:
+                    _file_away(pdf, failed_dir, name)
 
         reference_dicts = [r.to_dict() for r in all_references]
 
-        # Merge with existing extracted citations to prevent wiping earlier seed papers
-        merged_refs = list(reference_dicts)
-        merged_articles = list(articles)
-        if os.path.exists(EXTRACTED_CITATIONS_PATH):
-            try:
-                with open(EXTRACTED_CITATIONS_PATH, "r", encoding="utf-8") as f:
-                    old_payload = json.load(f)
-                    seen_ref_keys = {
-                        (r.get("source_file"), r.get("raw_reference"), r.get("doi"))
-                        for r in reference_dicts
-                    }
-                    for old_ref in old_payload.get("references") or []:
-                        k = (old_ref.get("source_file"), old_ref.get("raw_reference"), old_ref.get("doi"))
-                        if k not in seen_ref_keys:
-                            merged_refs.append(old_ref)
-                            seen_ref_keys.add(k)
-                    seen_art_dois = {a.get("doi") for a in articles if a.get("doi")}
-                    for old_art in old_payload.get("articles") or []:
-                        if old_art.get("doi") not in seen_art_dois:
+        # Lock-protected merge with existing extracted citations to prevent concurrent
+        # pipelines from clobbering earlier seed papers or duplicating doi=None articles.
+        citations_lock_path = os.path.join(
+            os.path.dirname(os.path.abspath(EXTRACTED_CITATIONS_PATH)) or ".",
+            "extracted_citations.lock",
+        )
+        with _file_lock(citations_lock_path):
+            merged_refs = list(reference_dicts)
+            merged_articles = list(articles)
+            if os.path.exists(EXTRACTED_CITATIONS_PATH):
+                try:
+                    with open(EXTRACTED_CITATIONS_PATH, "r", encoding="utf-8") as f:
+                        old_payload = json.load(f)
+                        seen_ref_keys = {
+                            (r.get("source_file"), r.get("raw_reference"), r.get("doi"))
+                            for r in reference_dicts
+                        }
+                        for old_ref in old_payload.get("references") or []:
+                            k = (old_ref.get("source_file"), old_ref.get("raw_reference"), old_ref.get("doi"))
+                            if k not in seen_ref_keys:
+                                merged_refs.append(old_ref)
+                                seen_ref_keys.add(k)
+                        seen_art_dois = {a.get("doi") for a in merged_articles if a.get("doi")}
+                        seen_art_keys = {
+                            (a.get("source_file"), a.get("title"), a.get("doi"))
+                            for a in merged_articles
+                        }
+                        for old_art in old_payload.get("articles") or []:
+                            if not isinstance(old_art, dict):
+                                continue
+                            old_doi = old_art.get("doi")
+                            old_key = (old_art.get("source_file"), old_art.get("title"), old_doi)
+                            if (old_doi and old_doi in seen_art_dois) or old_key in seen_art_keys:
+                                continue
                             merged_articles.append(old_art)
-            except Exception as e:
-                logger.warning("Could not read existing extracted citations to merge: %s", e)
+                            if old_doi:
+                                seen_art_dois.add(old_doi)
+                            seen_art_keys.add(old_key)
+                except Exception as e:
+                    logger.warning("Could not read existing extracted citations to merge: %s", e)
 
-        payload = {
-            "articles": merged_articles,
-            "references": merged_refs,
-            "summary": summarise(merged_refs),
-            "extraction": by_method,
-        }
-        # Atomic: Agent 2 reads this back as its work list, and a truncated write
-        # would strand the whole reference chain behind a JSONDecodeError.
-        atomic_write_json(EXTRACTED_CITATIONS_PATH, payload, ensure_ascii=False)
+            payload = {
+                "articles": merged_articles,
+                "references": merged_refs,
+                "summary": summarise(merged_refs),
+                "extraction": by_method,
+            }
+            # Atomic: Agent 2 reads this back as its work list, and a truncated write
+            # would strand the whole reference chain behind a JSONDecodeError.
+            atomic_write_json(EXTRACTED_CITATIONS_PATH, payload, ensure_ascii=False)
 
         pipeline_status.add_event(
             f"📖 Extracted {len(all_references)} references ({by_method['grobid']} via GROBID, {by_method['regex']} via regex)"

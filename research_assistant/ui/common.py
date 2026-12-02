@@ -1,13 +1,89 @@
 """Auth, the cached search index, and the small helpers every tab shares."""
 
+from __future__ import annotations
+
 import json
 import os
+import re
 import tempfile
 
 import streamlit as st
 
 from research_assistant import config
 from research_assistant.shared import pipeline_status
+
+_SESSION_CLEAR_KEYS = (
+    "authenticated",
+    "current_user",
+    "current_user_display",
+    "active_job",
+    "active_job_origin",
+    "audit_result",
+    "audit_query",
+    "build_result",
+    "build_query",
+    "idea_result",
+    "idea_query",
+    "idea_prefilled_query",
+    "batch_result",
+    "batch_upload",
+    "batch_paste",
+    "batch_out",
+    "chat_agent",
+    "chat_scratchpad",
+    "chat_pending_query",
+    "latest_transfer_result",
+    "transfer_prefilled_query",
+    "transfer_query_input",
+    "transfer_saved_run_picker",
+    "planner_active_graph",
+    "planner_last_report",
+    "grobid_feedback",
+    "chat_model",
+    "chat_backend",
+    "llm_model",
+    "llm_backend",
+    "selected_model",
+    "selected_backend",
+    "custom_ollama_model",
+    "sidebar_chat_model_selector",
+    "sidebar_custom_ollama_input",
+)
+_SESSION_CLEAR_PREFIXES = (
+    "verification:",
+    "processed_upload_",
+    "show_team_runs_",
+    "recent_runs_",
+)
+
+
+def is_cloud_multiuser_mode() -> bool:
+    return bool(os.environ.get("K_SERVICE")) or config.LLM_BACKEND == "vertex"
+
+
+def normalise_user_name(raw: str) -> tuple[str, str]:
+    display = " ".join(str(raw or "").strip().split())[:40]
+    slug = re.sub(r"[^a-z0-9]+", "-", display.lower()).strip("-")[:32].strip("-")
+    return slug, display
+
+
+def get_current_user() -> tuple[str, str]:
+    slug = str(st.session_state.get("current_user") or "").strip()
+    display = str(st.session_state.get("current_user_display") or "").strip()
+    if slug:
+        return slug, display or slug
+    return ("local", "Local User")
+
+
+def _clear_user_session_state() -> None:
+    """Clear this browser session's auth, active job pointer, and tab state without cancelling server jobs."""
+    for key in _SESSION_CLEAR_KEYS:
+        st.session_state.pop(key, None)
+    for key in list(st.session_state.keys()):
+        if isinstance(key, str) and key.startswith(_SESSION_CLEAR_PREFIXES):
+            st.session_state.pop(key, None)
+    st.query_params.pop("job", None)
+
 
 def _check_auth() -> bool:
     app_pwd = os.environ.get("APP_PASSWORD")
@@ -18,23 +94,46 @@ def _check_auth() -> bool:
         except Exception:
             app_pwd = None
 
-    if not app_pwd:
+    if not app_pwd or not str(app_pwd).strip():
         return True
-    if st.session_state.get("authenticated", False):
+    if st.session_state.get("authenticated", False) and st.session_state.get("current_user"):
         return True
 
     st.markdown("### 🔐 Marvin the Citebot — Access Verification")
-    st.caption("This research instance is currently protected during review. Please enter the access code to continue.")
+    st.caption(
+        "This research instance is currently protected during review. "
+        "Please enter your name and the access code to continue."
+    )
     with st.form("auth_form", clear_on_submit=False):
+        entered_name = st.text_input("Your Name", placeholder="e.g. Alice Smith")
         entered = st.text_input("Access Code", type="password", placeholder="Enter access password")
         submitted = st.form_submit_button("Unlock", type="primary")
         if submitted:
-            if entered.strip() == app_pwd.strip():
+            slug, display = normalise_user_name(entered_name)
+            if not slug:
+                st.error("Please enter your name (letters or numbers) before unlocking.", icon="🚫")
+            elif (entered or "").strip() == str(app_pwd).strip():
                 st.session_state["authenticated"] = True
+                st.session_state["current_user"] = slug
+                st.session_state["current_user_display"] = display
                 st.rerun()
             else:
                 st.error("Invalid access code. Please verify the code and try again.", icon="🚫")
     return False
+
+
+def _render_sidebar_user_badge() -> None:
+    """Render signed-in researcher badge and Switch user button without using st.subheader."""
+    has_auth = bool(st.session_state.get("current_user") or st.session_state.get("authenticated"))
+    if not has_auth and not is_cloud_multiuser_mode():
+        return
+    _slug, display = get_current_user()
+    st.markdown(f"👤 **{display}**")
+    if has_auth:
+        if st.button("Switch user", key="sidebar_switch_user_btn", use_container_width=True):
+            _clear_user_session_state()
+            st.rerun()
+    st.divider()
 
 
 @st.cache_resource(show_spinner=False)

@@ -67,17 +67,39 @@ def _served_model(resp) -> str | None:
 
 
 _CLIENT_CACHE: dict[tuple, Any] = {}
+_CLIENT_CACHE_LOCK = threading.Lock()
 
 
-def _get_openai_client(base_url: str, api_key: str, timeout: float = 60.0):
-    cache_key = (base_url, api_key, timeout)
-    client = _CLIENT_CACHE.get(cache_key)
-    if client is None:
-        from openai import OpenAI
+def _get_openai_client(
+    base_url: str,
+    api_key: str,
+    timeout: float = 60.0,
+    max_retries: int | None = None,
+):
+    from research_assistant import config
 
-        client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout)
-        _CLIENT_CACHE[cache_key] = client
-    return client
+    retries = max(
+        0,
+        int(getattr(config, "LLM_MAX_RETRIES", 5) if max_retries is None else max_retries),
+    )
+    cache_key = (
+        (base_url, api_key, timeout)
+        if max_retries is None
+        else (base_url, api_key, timeout, retries)
+    )
+    with _CLIENT_CACHE_LOCK:
+        client = _CLIENT_CACHE.get(cache_key)
+        if client is None:
+            from openai import OpenAI
+
+            client = OpenAI(
+                base_url=base_url,
+                api_key=api_key,
+                timeout=timeout,
+                max_retries=retries,
+            )
+            _CLIENT_CACHE[cache_key] = client
+        return client
 
 
 def _ollama_client():
@@ -85,13 +107,14 @@ def _ollama_client():
     ``ollama.chat`` has none, so a stuck model would hang the caller forever."""
     host = _ollama_host()
     cache_key = ("ollama", host, OLLAMA_REQUEST_TIMEOUT)
-    client = _CLIENT_CACHE.get(cache_key)
-    if client is None:
-        import ollama
+    with _CLIENT_CACHE_LOCK:
+        client = _CLIENT_CACHE.get(cache_key)
+        if client is None:
+            import ollama
 
-        client = ollama.Client(host=host, timeout=OLLAMA_REQUEST_TIMEOUT)
-        _CLIENT_CACHE[cache_key] = client
-    return client
+            client = ollama.Client(host=host, timeout=OLLAMA_REQUEST_TIMEOUT)
+            _CLIENT_CACHE[cache_key] = client
+        return client
 
 
 def list_ollama_models() -> list[str]:
@@ -199,8 +222,13 @@ def _infer_backend(model: str | None, backend: str | None) -> str:
 
 
 def _evict_cached_openai_client(base_url: str, api_key: str) -> None:
-    for k in [k for k in list(_CLIENT_CACHE.keys()) if len(k) >= 2 and k[0] == base_url and k[1] == api_key]:
-        _CLIENT_CACHE.pop(k, None)
+    with _CLIENT_CACHE_LOCK:
+        for k in [
+            k
+            for k in list(_CLIENT_CACHE.keys())
+            if len(k) >= 2 and k[0] == base_url and k[1] == api_key
+        ]:
+            _CLIENT_CACHE.pop(k, None)
 
 
 def _is_vertex_auth_error(exc: Exception) -> bool:

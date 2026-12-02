@@ -423,17 +423,46 @@ class TestDraftJobs(unittest.TestCase):
         self.assertEqual(job.result["verification"], verification)
         self.assertEqual(job.result["written"], "/d/x_cited.txt")
 
-    def test_a_second_run_while_one_is_active_warns_and_starts_nothing(self):
+    def test_draft_runs_in_readonly_lane_alongside_pipeline_and_warns_when_queue_full(self):
         import threading
         from unittest.mock import patch
+        from research_assistant import config
         from research_assistant.ui import draft_tab
         gate = threading.Event()
-        self.run_jobs.start_job("busy", "Other run", lambda: (gate.wait(5), {})[1], origin="audit")
+        pipe_job = self.run_jobs.start_job("busy", "Other run", lambda: (gate.wait(5), {})[1], origin="audit", lane="pipeline")
         self.addCleanup(gate.set)
-        with patch.object(draft_tab.st, "warning") as warn:
-            self.assertIsNone(draft_tab._start_draft_job("verify", "/d/x_cited.txt"))
-        warn.assert_called_once()
-        self.assertNotIn("active_job", self.st.session_state)
+        # Draft jobs use the readonly lane, so an active pipeline job does not block them.
+        with patch.object(draft_tab, "verify_draft", return_value={"totals": {"total": 1, "judged": 1}}):
+            draft_jid = draft_tab._start_draft_job("verify", "/d/ok_cited.txt")
+            self.assertIsNotNone(draft_jid)
+            self.assertEqual(self._wait(draft_jid).state, "done")
+            self.assertEqual(self.run_jobs.get_job(draft_jid).lane, "readonly")
+
+        # When the readonly lane + per-user queue are full, starting another warns and starts nothing.
+        self.st.session_state.pop("active_job", None)
+        with patch.object(config, "MAX_CONCURRENT_READONLY_JOBS", 1), \
+             patch.object(config, "MAX_QUEUED_JOBS_PER_USER", 1):
+            ro_gate = threading.Event()
+            self.addCleanup(ro_gate.set)
+            ro_running = self.run_jobs.start_job(
+                "ro-run", "RO active", lambda: (ro_gate.wait(5), {})[1],
+                origin="draft", lane="readonly", queue=True, owner="local",
+            )
+            ro_queued = self.run_jobs.start_job(
+                "ro-q1", "RO queued", lambda: {},
+                origin="draft", lane="readonly", queue=True, owner="local",
+            )
+            self.assertEqual(ro_running.state, "running")
+            self.assertEqual(ro_queued.state, "queued")
+            with patch.object(draft_tab.st, "warning") as warn:
+                self.assertIsNone(draft_tab._start_draft_job("verify", "/d/x_cited.txt"))
+            warn.assert_called_once()
+            self.assertNotIn("active_job", self.st.session_state)
+            ro_gate.set()
+            self._wait(ro_running.job_id)
+            self._wait(ro_queued.job_id)
+        gate.set()
+        self._wait(pipe_job.job_id)
 
     def test_failed_citing_job_shows_one_error_and_no_traceback(self):
         from unittest.mock import patch

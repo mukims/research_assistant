@@ -7,7 +7,7 @@ set -euo pipefail
 META_BASE="http://metadata.google.internal/computeMetadata/v1/instance/attributes"
 
 meta_attr() {
-  curl -fsS -H "Metadata-Flavor: Google" "${META_BASE}/$1" 2>/dev/null || true
+  curl -fsS --connect-timeout 2 -H "Metadata-Flavor: Google" "${META_BASE}/$1" 2>/dev/null || true
 }
 
 MARVIN_IMAGE="${MARVIN_IMAGE:-$(meta_attr marvin-image)}"
@@ -19,6 +19,10 @@ S2_SECRET="${S2_SECRET:-$(meta_attr s2-secret)}"
 UNPAYWALL_EMAIL="${UNPAYWALL_EMAIL:-$(meta_attr unpaywall-email)}"
 CITATION_DOCLING_NUM_THREADS="${CITATION_DOCLING_NUM_THREADS:-$(meta_attr docling-num-threads)}"
 CITATION_INGEST_WORKERS="${CITATION_INGEST_WORKERS:-$(meta_attr ingest-workers)}"
+CITATION_MAX_CONCURRENT_PIPELINES="${CITATION_MAX_CONCURRENT_PIPELINES:-$(meta_attr max-concurrent-pipelines)}"
+CITATION_MAX_CONCURRENT_READONLY_JOBS="${CITATION_MAX_CONCURRENT_READONLY_JOBS:-$(meta_attr max-concurrent-readonly-jobs)}"
+CITATION_MAX_QUEUED_JOBS_PER_USER="${CITATION_MAX_QUEUED_JOBS_PER_USER:-$(meta_attr max-queued-jobs-per-user)}"
+OLLAMA_NUM_PARALLEL="${OLLAMA_NUM_PARALLEL:-$(meta_attr ollama-num-parallel)}"
 
 DATA_MOUNT="${DATA_MOUNT:-/mnt/disks/data}"
 RUNTIME_DIR="${RUNTIME_DIR:-/etc/marvin}"
@@ -113,27 +117,35 @@ else
   meta_attr marvin-caddyfile > "${CADDYFILE_PATH}"
 fi
 
-# 5. Compute Docling threads, ingest workers, and Ollama parallelism from vCPU count.
+# 5. Compute Docling threads, ingest workers, concurrency limits, and Ollama parallelism from vCPU count.
 n="$(nproc)"
-if [[ -z "${CITATION_DOCLING_NUM_THREADS}" ]]; then
-  if (( n >= 8 )); then
-    docling_threads=6
-  else
-    docling_threads=$(( n - 2 ))
-    (( docling_threads < 1 )) && docling_threads=1
+if (( n >= 16 )); then
+  default_docling_threads=3
+  default_workers=2
+  default_max_pipelines=2
+  default_ollama_parallel=4
+elif (( n >= 8 )); then
+  default_docling_threads=4
+  default_workers=1
+  default_max_pipelines=1
+  default_ollama_parallel=4
+else
+  default_docling_threads=$(( n - 2 ))
+  if (( default_docling_threads < 1 )); then
+    default_docling_threads=1
   fi
-else
-  docling_threads="${CITATION_DOCLING_NUM_THREADS}"
+  default_workers=1
+  default_max_pipelines=1
+  default_ollama_parallel=2
 fi
 
-if [[ -z "${CITATION_INGEST_WORKERS}" ]]; then
-  workers=$(( (n - 2) / docling_threads ))
-  (( workers < 1 )) && workers=1
-else
-  workers="${CITATION_INGEST_WORKERS}"
-fi
+docling_threads="${CITATION_DOCLING_NUM_THREADS:-${default_docling_threads}}"
+workers="${CITATION_INGEST_WORKERS:-${default_workers}}"
+max_concurrent_pipelines="${CITATION_MAX_CONCURRENT_PIPELINES:-${default_max_pipelines}}"
+max_concurrent_readonly_jobs="${CITATION_MAX_CONCURRENT_READONLY_JOBS:-5}"
+max_queued_jobs_per_user="${CITATION_MAX_QUEUED_JOBS_PER_USER:-3}"
 
-export OLLAMA_NUM_PARALLEL="${OLLAMA_NUM_PARALLEL:-${workers}}"
+export OLLAMA_NUM_PARALLEL="${OLLAMA_NUM_PARALLEL:-${default_ollama_parallel}}"
 export OLLAMA_KEEP_ALIVE="${OLLAMA_KEEP_ALIVE:--1}"
 
 # 6. Write root-only (0600) container env file (never contains GEMINI_API_KEY).
@@ -152,6 +164,9 @@ export OLLAMA_KEEP_ALIVE="${OLLAMA_KEEP_ALIVE:--1}"
     printf 'CITATION_DOCLING_NUM_THREADS=%s\n' "${docling_threads}"
     printf 'CITATION_DOCLING_BATCH_SIZE=1\n'
     printf 'CITATION_INGEST_WORKERS=%s\n' "${workers}"
+    printf 'CITATION_MAX_CONCURRENT_PIPELINES=%s\n' "${max_concurrent_pipelines}"
+    printf 'CITATION_MAX_CONCURRENT_READONLY_JOBS=%s\n' "${max_concurrent_readonly_jobs}"
+    printf 'CITATION_MAX_QUEUED_JOBS_PER_USER=%s\n' "${max_queued_jobs_per_user}"
     printf 'APP_PASSWORD=%s\n' "${APP_PASSWORD}"
     [[ -n "${OPENALEX_API_KEY}" ]] && printf 'OPENALEX_API_KEY=%s\n' "${OPENALEX_API_KEY}"
     [[ -n "${S2_API_KEY}" ]] && printf 'S2_API_KEY=%s\n' "${S2_API_KEY}"

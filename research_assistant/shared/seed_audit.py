@@ -2195,17 +2195,10 @@ def save_and_register_reference_pdf(
 
     os.makedirs(pulled_pdfs_dir, exist_ok=True)
     dest = os.path.join(pulled_pdfs_dir, clean_base)
-    with open(dest, "wb") as fh:
+    from research_assistant.shared.atomic import atomic_write
+    with atomic_write(dest, binary=True) as fh:
         fh.write(pdf_bytes)
     logger.info("Saved reference PDF to %s (%d bytes)", dest, len(pdf_bytes))
-
-    manifest = {}
-    if os.path.exists(downloaded_manifest_path):
-        try:
-            with open(downloaded_manifest_path, "r", encoding="utf-8") as fh:
-                manifest = json.load(fh)
-        except Exception as exc:
-            logger.warning("Could not read manifest at %s: %s", downloaded_manifest_path, exc)
 
     if doi:
         key = f"doi:{doi}"
@@ -2227,10 +2220,24 @@ def save_and_register_reference_pdf(
         "xml_id": xml_id,
         "cited_by": seed_pdf_name,
     }
-    manifest[key] = entry
 
-    os.makedirs(os.path.dirname(os.path.abspath(downloaded_manifest_path)), exist_ok=True)
-    atomic_write_json(downloaded_manifest_path, manifest, ensure_ascii=False)
+    from research_assistant.shared.paper_index import download_manifests_lock
+
+    with download_manifests_lock():
+        manifest = {}
+        if os.path.exists(downloaded_manifest_path):
+            try:
+                with open(downloaded_manifest_path, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                    if isinstance(loaded, dict):
+                        manifest = loaded
+            except Exception as exc:
+                logger.warning("Could not read manifest at %s: %s", downloaded_manifest_path, exc)
+
+        manifest[key] = entry
+
+        os.makedirs(os.path.dirname(os.path.abspath(downloaded_manifest_path)), exist_ok=True)
+        atomic_write_json(downloaded_manifest_path, manifest, ensure_ascii=False)
     logger.info("Registered %s in manifest %s", key, downloaded_manifest_path)
 
     if ingest:
