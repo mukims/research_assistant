@@ -318,7 +318,7 @@ if ! resource_exists gcloud compute instances describe "${VM_NAME}" --zone="${ZO
     --machine-type="${MACHINE_TYPE}" \
     --image-family=debian-12 \
     --image-project=debian-cloud \
-    --boot-disk-size=30GB \
+    --boot-disk-size=60GB \
     --boot-disk-type=pd-balanced \
     --disk="name=${DISK_NAME},device-name=marvin-data,mode=rw,auto-delete=no" \
     --address="${ADDRESS_NAME}" \
