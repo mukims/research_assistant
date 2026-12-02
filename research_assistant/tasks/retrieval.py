@@ -12,6 +12,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from research_assistant import config
 from research_assistant.config import DATA_DIR, PULLED_PDFS_DIR, RAW_DIR
 from research_assistant.shared.db import load_search_resources
 from research_assistant.shared.ingestion import (
@@ -91,7 +92,7 @@ def check_or_ingest_paper(
         try:
             ingest_res = ingest_pdfs(
                 {path_str: title or ""},
-                workers=1,
+                workers=config.INGEST_WORKERS,
                 skip_ingested=True,
                 rebuild_index=True,
                 log_prefix="[TaskAutoIngest] ",
@@ -563,7 +564,7 @@ def _ensure_references_built_for_pdf(pdf_path: str) -> None:
         if newly_downloaded:
             ingest_pdfs(
                 newly_downloaded,
-                workers=1,
+                workers=config.INGEST_WORKERS,
                 skip_ingested=True,
                 rebuild_index=True,
                 log_prefix="[TaskRefBuild] ",

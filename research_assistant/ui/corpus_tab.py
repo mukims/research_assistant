@@ -242,8 +242,8 @@ def render_corpus_tab(chunks: int, papers: int):
         workers = c_work.slider(
             "Worker processes (concurrency)",
             min_value=1,
-            max_value=4,
-            value=1,
+            max_value=max(4, config.INGEST_WORKERS),
+            value=config.INGEST_WORKERS,
             help="Number of parallel worker processes for PDF parsing and chunk extraction.",
         )
         force = c_force.toggle(

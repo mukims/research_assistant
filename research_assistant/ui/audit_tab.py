@@ -284,7 +284,7 @@ def render_audit_tab():
                         try:
                             ingest_res = ingest_pdfs(
                                 candidates,
-                                workers=1,
+                                workers=config.INGEST_WORKERS,
                                 skip_ingested=not force,
                                 enable_ocr=enable_ocr,
                             )

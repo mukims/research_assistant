@@ -113,7 +113,7 @@ def _start_pipeline_job(
     cfg = {"configurable": {"thread_id": job_id}}
     inputs = {
         "query": query,
-        "workers": 1,
+        "workers": config.INGEST_WORKERS,
         "force": force,
         "ask": ask,
         "seed_url": seed_url_val,

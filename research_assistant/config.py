@@ -511,6 +511,7 @@ PDF_COOLDOWN_SECONDS     = 30
 DRAFT_COOLDOWN_SECONDS   = 2
 MANUAL_COOLDOWN_SECONDS  = 5
 DEFAULT_WORKERS          = 1
+INGEST_WORKERS           = max(1, _env_int("CITATION_INGEST_WORKERS", 1))
 
 # ─── Contact Address and User-Agent ──────────────────────────────────────────
 # Unpaywall requires a contact email on every request; OpenAlex and Crossref
@@ -612,6 +613,7 @@ _REFRESHABLE_ATTRS = (
     "EMBED_IMAGES",
     "CHAT_WINDOW_TOKENS",
     "JUDGEMENT_MODEL",
+    "INGEST_WORKERS",
     "UNPAYWALL_EMAIL",
     "USER_AGENT",
     "OPENALEX_MAILTO",
@@ -625,7 +627,7 @@ def _apply_env_settings() -> None:
     global GEMINI_API_KEY, LLM_BACKEND, VERTEX_PROJECT, VERTEX_LOCATION
     global EMBED_BACKEND, OPENAI_BASE_URL, OPENAI_API_KEY
     global HF_TOKEN, LLM_MODEL, CHAT_MODEL, EMBED_MODEL, EMBED_IMAGES, CHAT_WINDOW_TOKENS
-    global JUDGEMENT_MODEL, UNPAYWALL_EMAIL, USER_AGENT, OPENALEX_MAILTO, OPENALEX_API_KEY, S2_API_KEY
+    global JUDGEMENT_MODEL, INGEST_WORKERS, UNPAYWALL_EMAIL, USER_AGENT, OPENALEX_MAILTO, OPENALEX_API_KEY, S2_API_KEY
 
     GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     VERTEX_PROJECT = (os.environ.get("VERTEX_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip() or None
@@ -688,6 +690,7 @@ def _apply_env_settings() -> None:
     else:
         default_judgement = None
     JUDGEMENT_MODEL = os.environ.get("CITATION_JUDGEMENT_MODEL") or default_judgement or None
+    INGEST_WORKERS = max(1, _env_int("CITATION_INGEST_WORKERS", 1))
 
     UNPAYWALL_EMAIL = os.environ.get("UNPAYWALL_EMAIL") or None
     USER_AGENT = "research_assistant/0.2 (+" + PROJECT_URL + (
