@@ -242,10 +242,15 @@ def upsert_summaries(per_doc_text: dict, per_doc_citation: dict) -> int:
             return doc, summary, None
         except Exception as e:
             # Fall back to the local Ollama model if the primary summary model fails
+            # (never in vertex mode or when CITATION_DISABLE_OLLAMA_FALLBACK=1).
+            fb_disabled = (
+                getattr(config, "LLM_BACKEND", "") == "vertex"
+                or os.environ.get("CITATION_DISABLE_OLLAMA_FALLBACK") == "1"
+            )
             fb_model = getattr(config, "SUMMARY_FALLBACK_MODEL", config.DEFAULT_OLLAMA_MODEL)
             fb_backend = getattr(config, "SUMMARY_FALLBACK_BACKEND", "ollama")
             is_same = (SUMMARY_MODEL or LLM_MODEL) == fb_model and (config.LLM_BACKEND == fb_backend)
-            if not is_same and not pipeline_status.is_cancel_requested():
+            if not fb_disabled and not is_same and not pipeline_status.is_cancel_requested():
                 logger.warning(
                     "Primary summary model (%s) failed on %s: %s. Falling back to %s (%s)...",
                     model_name, doc, e, fb_backend, fb_model,

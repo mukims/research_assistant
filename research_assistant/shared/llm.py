@@ -184,6 +184,32 @@ def _resolve_ollama_fallback_model() -> str:
 
 
 
+def _infer_backend(model: str | None, backend: str | None) -> str:
+    if backend:
+        return backend.lower()
+    if model:
+        m_lower = model.lower()
+        if "-maas" in m_lower or m_lower.startswith("google/"):
+            return "vertex"
+        if m_lower.startswith(("gemini", "gpt-", "o1", "o3", "text-embedding")):
+            return "openai"
+        if ":" in m_lower or m_lower.startswith(("gemma", "llama", "mistral", "qwen", "deepseek", "phi")):
+            return "ollama"
+    return LLM_BACKEND.lower()
+
+
+def _evict_cached_openai_client(base_url: str, api_key: str) -> None:
+    for k in [k for k in list(_CLIENT_CACHE.keys()) if len(k) >= 2 and k[0] == base_url and k[1] == api_key]:
+        _CLIENT_CACHE.pop(k, None)
+
+
+def _is_vertex_auth_error(exc: Exception) -> bool:
+    import openai
+
+    auth_cls = getattr(openai, "AuthenticationError", None)
+    return isinstance(auth_cls, type) and isinstance(exc, auth_cls)
+
+
 # ─── Chat ────────────────────────────────────────────────────────────────────
 
 
@@ -208,23 +234,12 @@ def chat(
                   default in place, so existing callers are unaffected.
         options:  ollama runtime options (e.g. JUDGEMENT_OLLAMA_OPTIONS).
                   The openai backend has no equivalent and ignores it.
-        backend:  explicit backend ("ollama" or "openai"). None falls back
-                  to config.LLM_BACKEND.
+        backend:  explicit backend ("ollama", "openai" or "vertex"). None
+                  falls back to config.LLM_BACKEND.
         response_format: optional format dict, e.g. {"type": "json_object"}
         schema:   optional Pydantic model or JSON schema dict for structured output.
     """
-    if backend:
-        eff_backend = backend.lower()
-    elif model:
-        m_lower = model.lower()
-        if m_lower.startswith(("gemini", "gpt-", "o1", "o3", "text-embedding")):
-            eff_backend = "openai"
-        elif ":" in m_lower or m_lower.startswith(("gemma", "llama", "mistral", "qwen", "deepseek", "phi")):
-            eff_backend = "ollama"
-        else:
-            eff_backend = LLM_BACKEND.lower()
-    else:
-        eff_backend = LLM_BACKEND.lower()
+    eff_backend = _infer_backend(model, backend)
 
     model = model or LLM_MODEL
     opts = dict(options) if options is not None else {}
@@ -235,6 +250,11 @@ def chat(
     from research_assistant.shared.metrics import track_tool
 
     with track_tool("llm", "llm_chat", {"backend": eff_backend, "model": model}):
+        if eff_backend == "vertex":
+            return _vertex_chat(
+                messages, model, images, temperature=temperature,
+                response_format=response_format, schema=schema,
+            )
         if eff_backend == "openai":
             fallback_allowed = _ollama_fallback_allowed(backend)
             base_url, api_key = _cloud_endpoint_and_key(model)
@@ -273,7 +293,7 @@ def chat(
                     raise exc
         if eff_backend == "ollama":
             return _ollama_chat(messages, model, images, temperature, opts, response_format=response_format, schema=schema)
-        raise ValueError(f"Unknown LLM_BACKEND {eff_backend!r} (expected 'ollama' or 'openai')")
+        raise ValueError(f"Unknown LLM_BACKEND {eff_backend!r} (expected 'ollama', 'openai' or 'vertex')")
 
 
 def _ollama_chat(
@@ -335,7 +355,7 @@ def _b64_data_url(path):
         return f"data:{mime};base64,{base64.b64encode(fh.read()).decode()}"
 
 
-def _openai_chat(
+def _vertex_chat(
     messages,
     model,
     images,
@@ -344,8 +364,48 @@ def _openai_chat(
     schema=None,
 ) -> ChatResult:
     from research_assistant import config
+    from research_assistant.shared import vertex_auth
 
-    base_url, api_key = _cloud_endpoint_and_key(model)
+    base_url = vertex_auth.vertex_base_url(config.VERTEX_PROJECT, config.VERTEX_LOCATION)
+    token = vertex_auth.get_access_token()
+    try:
+        return _openai_chat(
+            messages,
+            model,
+            images,
+            temperature=temperature,
+            response_format=response_format,
+            schema=schema,
+            endpoint=(base_url, token),
+        )
+    except Exception as exc:
+        if not _is_vertex_auth_error(exc):
+            raise
+        _evict_cached_openai_client(base_url, token)
+        fresh_token = vertex_auth.get_access_token(force_refresh=True)
+        return _openai_chat(
+            messages,
+            model,
+            images,
+            temperature=temperature,
+            response_format=response_format,
+            schema=schema,
+            endpoint=(base_url, fresh_token),
+        )
+
+
+def _openai_chat(
+    messages,
+    model,
+    images,
+    temperature=None,
+    response_format=None,
+    schema=None,
+    endpoint: tuple[str, str] | None = None,
+) -> ChatResult:
+    from research_assistant import config
+
+    base_url, api_key = endpoint if endpoint is not None else _cloud_endpoint_and_key(model)
 
     timeout_val = float(getattr(config, "LLM_REQUEST_TIMEOUT", 60.0))
     client = _get_openai_client(base_url=base_url, api_key=api_key, timeout=timeout_val)
@@ -405,24 +465,13 @@ def chat_stream(messages, model=None, options=None, temperature=None, backend=No
         options:  ollama runtime options (e.g. CHAT_OLLAMA_OPTIONS). The
                   OpenAI-compatible backend has no equivalent and ignores it.
         temperature: sampling temperature; None leaves the provider default.
-        backend:  explicit backend ("ollama" or "openai"). None falls back
-                  to config.LLM_BACKEND.
+        backend:  explicit backend ("ollama", "openai" or "vertex"). None
+                  falls back to config.LLM_BACKEND.
 
     Deliberately not a generator itself, so an unknown backend raises at the
     call rather than on the first ``next()``.
     """
-    if backend:
-        eff_backend = backend.lower()
-    elif model:
-        m_lower = model.lower()
-        if m_lower.startswith(("gemini", "gpt-", "o1", "o3", "text-embedding")):
-            eff_backend = "openai"
-        elif ":" in m_lower or m_lower.startswith(("gemma", "llama", "mistral", "qwen", "deepseek", "phi")):
-            eff_backend = "ollama"
-        else:
-            eff_backend = LLM_BACKEND.lower()
-    else:
-        eff_backend = LLM_BACKEND.lower()
+    eff_backend = _infer_backend(model, backend)
 
     model = model or CHAT_MODEL
     opts = dict(options) if options is not None else {}
@@ -430,6 +479,8 @@ def chat_stream(messages, model=None, options=None, temperature=None, backend=No
     if opts.get("num_thread", 0) > 2:
         logger.warning("Clamping excessive num_thread %d to CPU-safe bound (1)", opts["num_thread"])
         opts["num_thread"] = 1
+    if eff_backend == "vertex":
+        return _vertex_stream(messages, model, temperature=temperature)
     if eff_backend == "openai":
         fallback_allowed = _ollama_fallback_allowed(backend)
         if not fallback_allowed:
@@ -438,7 +489,31 @@ def chat_stream(messages, model=None, options=None, temperature=None, backend=No
     if eff_backend == "ollama":
         return _ollama_stream(messages, model, opts, temperature=temperature)
     raise ValueError(
-        f"Unknown LLM_BACKEND {eff_backend!r} (expected 'ollama' or 'openai')"
+        f"Unknown LLM_BACKEND {eff_backend!r} (expected 'ollama', 'openai' or 'vertex')"
+    )
+
+
+def _vertex_stream(messages, model, temperature=None):
+    from research_assistant import config
+    from research_assistant.shared import vertex_auth
+
+    base_url = vertex_auth.vertex_base_url(config.VERTEX_PROJECT, config.VERTEX_LOCATION)
+    token = vertex_auth.get_access_token()
+    yielded_any = False
+    try:
+        for chunk in _openai_stream(
+            messages, model, temperature=temperature, endpoint=(base_url, token)
+        ):
+            yielded_any = True
+            yield chunk
+        return
+    except Exception as exc:
+        if yielded_any or not _is_vertex_auth_error(exc):
+            raise
+    _evict_cached_openai_client(base_url, token)
+    fresh_token = vertex_auth.get_access_token(force_refresh=True)
+    yield from _openai_stream(
+        messages, model, temperature=temperature, endpoint=(base_url, fresh_token)
     )
 
 
@@ -489,10 +564,10 @@ def _ollama_stream(messages, model, options=None, temperature=None):
             yield content
 
 
-def _openai_stream(messages, model, temperature=None):
+def _openai_stream(messages, model, temperature=None, endpoint: tuple[str, str] | None = None):
     from research_assistant import config
 
-    base_url, api_key = _cloud_endpoint_and_key(model)
+    base_url, api_key = endpoint if endpoint is not None else _cloud_endpoint_and_key(model)
 
     timeout_val = float(getattr(config, "LLM_REQUEST_TIMEOUT", 60.0))
     client = _get_openai_client(base_url=base_url, api_key=api_key, timeout=timeout_val)
