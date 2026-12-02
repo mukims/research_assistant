@@ -166,7 +166,7 @@ LLM_REQUEST_TIMEOUT = _env_int("LLM_REQUEST_TIMEOUT", 60)
 # model plus a long judgement prompt on CPU legitimately takes minutes.
 OLLAMA_REQUEST_TIMEOUT = _env_int("CITATION_OLLAMA_TIMEOUT", 600)
 
-if (LLM_BACKEND == "openai" or GEMINI_API_KEY) and GEMINI_API_KEY:
+if LLM_BACKEND == "openai" and GEMINI_API_KEY:
     _default_base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
     _default_llm_model = DEFAULT_GEMINI_MODEL
     if IS_CLOUD_RUN and not os.environ.get("OLLAMA_HOST"):
@@ -327,7 +327,7 @@ CITATION_CHECK_BATCH_SIZE = 20
 
 # ─── Agent 8 — Verifier (judgement) ──────────────────────────────────────────
 # Default citation check model: gemini-3.5-flash-lite when GEMINI_API_KEY is present
-_default_judgement_model = DEFAULT_GEMINI_MODEL if GEMINI_API_KEY else None
+_default_judgement_model = DEFAULT_GEMINI_MODEL if (LLM_BACKEND == "openai" and GEMINI_API_KEY) else None
 JUDGEMENT_MODEL       = os.environ.get("CITATION_JUDGEMENT_MODEL") or _default_judgement_model or None
 # The judgement prompt is a rubric, not a generation task, and its regression
 # cases assert exact verdicts — sampling makes both meaningless.
@@ -604,7 +604,7 @@ def _apply_env_settings() -> None:
         llm_backend = "openai" if GEMINI_API_KEY else "ollama"
     LLM_BACKEND = llm_backend.lower()
 
-    if (LLM_BACKEND == "openai" or GEMINI_API_KEY) and GEMINI_API_KEY:
+    if LLM_BACKEND == "openai" and GEMINI_API_KEY:
         default_base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
         default_llm_model = DEFAULT_GEMINI_MODEL
         default_embed_backend = "ollama"
@@ -635,7 +635,7 @@ def _apply_env_settings() -> None:
         "CITATION_CHAT_WINDOW_TOKENS",
         32768 if LLM_BACKEND == "openai" else CHAT_OLLAMA_OPTIONS.get("num_ctx", 4096),
     )
-    default_judgement = DEFAULT_GEMINI_MODEL if GEMINI_API_KEY else None
+    default_judgement = DEFAULT_GEMINI_MODEL if (LLM_BACKEND == "openai" and GEMINI_API_KEY) else None
     JUDGEMENT_MODEL = os.environ.get("CITATION_JUDGEMENT_MODEL") or default_judgement or None
 
     UNPAYWALL_EMAIL = os.environ.get("UNPAYWALL_EMAIL") or None

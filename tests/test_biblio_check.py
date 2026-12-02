@@ -296,6 +296,42 @@ class TestUpgradeRegressions(unittest.TestCase):
             self.assertEqual(mock_arxiv.call_count, 2)
             self.assertEqual(mock_arxiv.call_args_list[1].args[0]["arxiv_id"], "2401.99999")
 
+    def test_load_search_resources_does_not_deadlock_on_embedder_build_check(self):
+        from research_assistant.shared import db
+
+        db.clear_search_cache()
+        db._build_cache.clear()
+        self.addCleanup(db.clear_search_cache)
+        self.addCleanup(db._build_cache.clear)
+
+        fake_table = MagicMock()
+        fake_table.name = "test_table"
+        fake_table.metadata = {"embedder": config.EMBED_MODEL, "embedder_build": "abc123"}
+        fake_client = MagicMock()
+        fake_client.get_collection.return_value = fake_table
+        fake_emb = MagicMock()
+        fake_emb.build_id.return_value = "abc123"
+
+        with patch.object(db, "open_store", return_value=fake_client), \
+             patch("research_assistant.shared.llm.get_embeddings", return_value=fake_emb):
+            sr = db.load_search_resources()
+        self.assertIs(sr[0], fake_table)
+
+    def test_parse_judgement_recovers_unescaped_latex_backslashes(self):
+        from research_assistant.judgement.judge import parse_judgement
+
+        raw = (
+            '{"slots": {"finding": {"assertion": "gives E_c = -2 \\cos(\\pi\\chi)", "verdict": "Supports"}, '
+            '"scope": {"assertion": "weak disorder W/t \\ll 1", "verdict": "Supports"}, '
+            '"strength": {"assertion": "perturbation theory", "verdict": "Supports"}}, '
+            '"judgement": "Supports", "evidence_sufficiency": "sufficient", "confidence": "High", '
+            '"supporting_span": "For \\Gamma_L and \\underline{k}, E_c = -2 \\cos(\\pi\\chi).", '
+            '"reason": "Matches \\chi relation."}'
+        )
+        parsed = parse_judgement(raw)
+        self.assertEqual(parsed["judgement"], "Supports")
+        self.assertIn(r"\cos(\pi\chi)", parsed["supporting_span"])
+
 
 if __name__ == "__main__":
     unittest.main()

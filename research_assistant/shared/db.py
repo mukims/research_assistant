@@ -30,7 +30,7 @@ logger = get_logger("db")
 # One process, one copy of the corpus handle in memory.
 # Keyed on LanceDB table version mtime so a rebuild (ingest) invalidates it.
 _cache: dict = {}
-_cache_lock = threading.Lock()
+_cache_lock = threading.RLock()
 
 
 def open_lance_store(path=None):
