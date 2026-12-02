@@ -190,7 +190,7 @@ if ! resource_exists gcloud iam service-accounts describe "${SA_EMAIL}" --projec
     --project="${PROJECT_ID}"
 fi
 
-for role in roles/aiplatform.user roles/artifactregistry.reader; do
+for role in roles/aiplatform.user roles/artifactregistry.reader roles/logging.logWriter; do
   run_cmd gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
     --member="serviceAccount:${SA_EMAIL}" \
     --role="${role}" \

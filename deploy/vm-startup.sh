@@ -81,12 +81,19 @@ mkdir -p \
   "${RUNTIME_DIR}" \
   "$(dirname "${ENV_FILE}")"
 
-# 3. Install Docker Engine + Compose v2 plugin on first boot if missing.
+# 3. Install Docker Engine + Compose v2 plugin from Docker's official Debian/Ubuntu repo on first boot.
 if ! command -v docker >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -y
-  apt-get install -y ca-certificates curl gnupg docker.io docker-compose-plugin || \
-    apt-get install -y ca-certificates curl gnupg docker.io docker-compose-v2
+  apt-get install -y ca-certificates curl gnupg
+  install -m 0755 -d /etc/apt/keyrings
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  curl -fsSL "https://download.docker.com/linux/${ID}/gpg" | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
+  chmod a+r /etc/apt/keyrings/docker.gpg
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${ID} ${VERSION_CODENAME} stable" > /etc/apt/sources.list.d/docker.list
+  apt-get update -y
+  apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
   systemctl enable --now docker
 fi
 
