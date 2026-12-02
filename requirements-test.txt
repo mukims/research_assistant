@@ -56,6 +56,7 @@ lancedb==0.41.0
 pyarrow==25.0.1
 ollama==0.6.3
 openai==3.31.0
+google-auth==2.56.2
 grobid-client-python==0.2.0
 pytest~=9.1
 numpy~=2.2.6
