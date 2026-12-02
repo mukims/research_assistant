@@ -83,6 +83,8 @@ class _Record:
         try:
             if "authors" in kwargs:
                 kwargs["authors"] = tuple(kwargs["authors"])
+            if "citation_contexts" in kwargs:
+                kwargs["citation_contexts"] = tuple(kwargs["citation_contexts"])
             return cls(**kwargs)
         except (TypeError, ValueError) as exc:
             raise SchemaError(f"{cls.__name__}: {exc}") from exc
@@ -104,6 +106,7 @@ class Reference(_Record):
     pmid: str | None = None
     xml_id: str | None = None             # GROBID biblStruct id; None for regex
     extraction_method: str = "grobid"     # grobid | regex
+    citation_contexts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -14,10 +14,9 @@ Provides:
 """
 
 import contextlib
+import errno
 import json
 import os
-import re
-import pickle
 import threading
 import time
 import warnings
@@ -27,6 +26,18 @@ try:
     import fcntl
 except ImportError:      # non-POSIX: fall back to the in-process lock alone
     fcntl = None
+
+# Errnos returned by network/FUSE filesystems (notably Cloud Run GCS FUSE)
+# when advisory POSIX file locking (flock) is unsupported.
+_FLOCK_UNSUPPORTED_ERRNOS = frozenset(
+    e for e in (
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOSYS", None),
+        getattr(errno, "EINVAL", None),
+    )
+    if e is not None
+)
 
 warnings.filterwarnings("ignore", message=".*torch.meshgrid.*")
 
@@ -49,8 +60,6 @@ from research_assistant.config import (
     EMBED_BATCH_SIZE,
     EMBED_MAX_CHARS,
     SUMMARY_MODEL,
-    SUMMARY_FALLBACK_MODEL,
-    SUMMARY_FALLBACK_BACKEND,
     LLM_MODEL,
     SUMMARY_MAX_CHARS,
     PULLED_PDFS_DIR,
@@ -60,11 +69,9 @@ from research_assistant.config import (
 )
 from research_assistant import config
 from research_assistant.prompts import DOCUMENT_SUMMARY
-from research_assistant.shared.atomic import atomic_write
 from research_assistant.shared.log import get_logger
 from research_assistant.shared.db import check_embedder, embedder_record, get_max_chunk_index, open_store
 from research_assistant.shared import manifest
-from research_assistant.shared.tokenize import tokenize, TOKENIZER_VERSION
 from research_assistant.shared import pipeline_status
 from research_assistant.shared.paper_header import read_header, PaperHeader
 from research_assistant.shared.dedupe_sweep import run_sweep
@@ -113,20 +120,36 @@ def _ingest_lock():
             return
         os.makedirs(os.path.dirname(INGEST_LOCK_PATH) or ".", exist_ok=True)
         with open(INGEST_LOCK_PATH, "w") as handle:
+            flock_acquired = False
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                # Parsing a batch takes minutes, so say why we are stopped
-                # rather than letting the caller sit on a silent block.
-                logger.info(
-                    "Another ingest holds %s — waiting for it to finish.",
-                    INGEST_LOCK_PATH,
-                )
-                fcntl.flock(handle, fcntl.LOCK_EX)
+                flock_acquired = True
+            except OSError as exc:
+                if exc.errno in _FLOCK_UNSUPPORTED_ERRNOS:
+                    # GCS FUSE / network mounts do not support POSIX flock; fall
+                    # back cleanly to the in-process _ingest_thread_lock.
+                    logger.debug(
+                        "flock unsupported on %s (%s); using in-process ingest lock only.",
+                        INGEST_LOCK_PATH,
+                        exc,
+                    )
+                else:
+                    # Parsing a batch takes minutes, so say why we are stopped
+                    # rather than letting the caller sit on a silent block.
+                    logger.info(
+                        "Another ingest holds %s — waiting for it to finish.",
+                        INGEST_LOCK_PATH,
+                    )
+                    fcntl.flock(handle, fcntl.LOCK_EX)
+                    flock_acquired = True
             try:
                 yield
             finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+                if flock_acquired:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
 
 
 # ─── Core PDF processing ─────────────────────────────────────────────────────
@@ -242,7 +265,8 @@ def upsert_summaries(per_doc_text: dict, per_doc_citation: dict) -> int:
                     return doc, None, f"primary ({model_name}): {e} | fallback ({fb_model}): {fb_err}"
             return doc, None, str(e)
 
-    workers = min(4, total_to_sum) if total_to_sum else 1
+    # Local Ollama serializes inference on one GPU/CPU — avoid 4-way contention
+    workers = 1 if getattr(config, "LLM_BACKEND", "ollama") == "ollama" else (min(4, total_to_sum) if total_to_sum else 1)
     summaries = []
     if workers <= 1:
         for idx, doc in enumerate(to_summarize, 1):
@@ -283,6 +307,11 @@ def upsert_summaries(per_doc_text: dict, per_doc_citation: dict) -> int:
                     last_error = err
                 else:
                     summaries.append((doc_id, summary_text))
+                if pipeline_status.is_cancel_requested():
+                    for pending_fut, pending_doc in fut_to_doc.items():
+                        if not pending_fut.done() and pending_fut.cancel():
+                            failed_docs.add(pending_doc)
+                    break
 
     if summaries:
         try:
@@ -462,6 +491,7 @@ def upsert_corpus(corpus: list[dict]):
             ids.append(f"chunk_{current_index}")
             current_index += 1
 
+    inserted_count = 0
     if documents:
         db_name = "LanceDB" if is_lance else "ChromaDB"
         logger.info("Embedding and ingesting %d chunks into %s…", len(documents), db_name)
@@ -482,12 +512,14 @@ def upsert_corpus(corpus: list[dict]):
             todo = [t for t, v in zip(batch_embed_texts, batch_ready) if v is None]
             fresh = iter(_embed_documents_safe(embeddings, todo))
             batch_embs = [v if v is not None else next(fresh) for v in batch_ready]
+            batch_docs = documents[i : i + EMBED_BATCH_SIZE]
             collection.add(
                 embeddings=batch_embs,
-                documents=documents[i : i + EMBED_BATCH_SIZE],
+                documents=batch_docs,
                 metadatas=metadatas[i : i + EMBED_BATCH_SIZE],
                 ids=ids[i : i + EMBED_BATCH_SIZE],
             )
+            inserted_count += len(batch_docs)
             batch_end = min(i + EMBED_BATCH_SIZE, len(documents))
             pipeline_status.update_progress(
                 item_current=batch_end,
@@ -496,10 +528,10 @@ def upsert_corpus(corpus: list[dict]):
             )
         elapsed = time.perf_counter() - t0
         embed_elapsed = time.perf_counter() - embed_t0
-        pipeline_status.add_event(f"✅ Embedded and indexed {len(documents)} chunks")
+        pipeline_status.add_event(f"✅ Embedded and indexed {inserted_count} chunks")
         logger.info(
             "✓ Ingested %d chunks into %s in %.1fs (embed: %.1fs, total: %.1fs)",
-            len(documents), db_name, elapsed, embed_elapsed, elapsed,
+            inserted_count, db_name, elapsed, embed_elapsed, elapsed,
         )
         if hasattr(collection, "compact_if_fragmented"):
             try:
@@ -524,7 +556,7 @@ def upsert_corpus(corpus: list[dict]):
             failed_docs=list(failed_doc_ids),
         )
 
-    return len(documents)
+    return inserted_count
 
 
 # ─── Already-ingested check ──────────────────────────────────────────────────
@@ -633,22 +665,30 @@ def ingest_pdfs(
         dict: ``{"processed", "skipped", "inserted", "failed"}`` — ``failed``
         is the list of paths that could not be read.
     """
-    with _ingest_lock():
-        res = _ingest_pdfs_locked(
-            pdfs,
-            workers,
-            skip_ingested,
-            rebuild_index,
-            log_prefix,
-            require_grobid,
-            enable_ocr=enable_ocr,
-            ocr_engine=ocr_engine,
-        )
-    try:
-        run_sweep()
-    except Exception as exc:
-        logger.warning("%sEnd-of-ingest dedupe sweep failed: %s", log_prefix, exc)
-    return res
+    from research_assistant.shared.metrics import track_tool
+
+    with track_tool("ingestion", "ingest_pdfs") as _metric_meta:
+        with _ingest_lock():
+            res = _ingest_pdfs_locked(
+                pdfs,
+                workers,
+                skip_ingested,
+                rebuild_index,
+                log_prefix,
+                require_grobid,
+                enable_ocr=enable_ocr,
+                ocr_engine=ocr_engine,
+            )
+        try:
+            run_sweep()
+        except Exception as exc:
+            logger.warning("%sEnd-of-ingest dedupe sweep failed: %s", log_prefix, exc)
+        if isinstance(res, dict):
+            _metric_meta["papers"] = int(res.get("processed", 0) or 0)
+            _metric_meta["chunks"] = int(res.get("inserted", 0) or 0)
+            _metric_meta["skipped"] = int(res.get("skipped", 0) or 0)
+            _metric_meta["failed"] = len(res.get("failed") or [])
+        return res
 
 
 def _read_header_for_dedupe(path: str) -> PaperHeader | None:
@@ -892,14 +932,35 @@ def _add_ingested_to_paper_index(
                 if header.arxiv_id:
                     arxiv_ids.add(header.arxiv_id)
 
-            if rec.get("doi"):
-                norm_d = normalise_doi(rec["doi"])
-                if norm_d:
-                    dois.add(norm_d)
-            if rec.get("arxiv_id"):
-                norm_a = normalise_arxiv(rec["arxiv_id"])
-                if norm_a:
-                    arxiv_ids.add(norm_a)
+            merge_manifest_ids = True
+            if header and rec and (rec.get("title") or rec.get("doi")):
+                from research_assistant.shared.pdf_metadata import verify_pdf_identity
+
+                header_ident = {
+                    "title": header.title,
+                    "first_authors": list(header.first_authors or ()),
+                    "doi": header.doi,
+                    "arxiv_id": header.arxiv_id,
+                    "from_pdf_bytes": True,
+                }
+                ok_id, reason_id = verify_pdf_identity(rec, header_ident)
+                if not ok_id:
+                    merge_manifest_ids = False
+                    logger.warning(
+                        "Skipping manifest DOI/arXiv merge for %s: header disagrees with manifest (%s)",
+                        doc_key,
+                        reason_id,
+                    )
+
+            if merge_manifest_ids:
+                if rec.get("doi"):
+                    norm_d = normalise_doi(rec["doi"])
+                    if norm_d:
+                        dois.add(norm_d)
+                if rec.get("arxiv_id"):
+                    norm_a = normalise_arxiv(rec["arxiv_id"])
+                    if norm_a:
+                        arxiv_ids.add(norm_a)
 
             entry = PaperEntry(
                 document=doc_key,

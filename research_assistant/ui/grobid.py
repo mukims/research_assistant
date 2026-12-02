@@ -1,5 +1,7 @@
 """The sidebar's GROBID status and Start/Stop controls."""
 
+import os
+
 import streamlit as st
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -26,11 +28,23 @@ def _check_docker_and_grobid():
 
 
 def _render_docker_fallback_notice():
-    """Display a notification on the main window if Docker/GROBID is down and the agent is using fallback."""
+    """Display a notification on the main window if GROBID is unavailable and fallback is active."""
     docker_ok, grobid_alive = _check_docker_and_grobid()
-    if not grobid_alive or not docker_ok:
+    if grobid_alive:
+        return
+    if os.environ.get("K_SERVICE"):
+        st.info(
+            "ℹ️ **GROBID sidecar is not running**: reference extraction is using the built-in regex fallback.",
+            icon="ℹ️",
+        )
+    elif not docker_ok:
         st.warning(
             "⚠️ **Docker is down**: GROBID is unavailable and the agent is using the fallback option for reference extraction.",
+            icon="⚠️",
+        )
+    else:
+        st.warning(
+            "⚠️ **GROBID is stopped**: the agent is using the fallback option for reference extraction.",
             icon="⚠️",
         )
 
@@ -87,7 +101,22 @@ def _render_grobid_controls():
                 "Reference extraction falls back to regex without metadata (authors, years, DOIs)."
             )
 
-        if status.is_alive:
+        managed_sidecar = bool(os.environ.get("K_SERVICE")) and not status.docker_available
+
+        if managed_sidecar:
+            if st.button("🩺 Check GROBID Status", key="btn_check_grobid_cloud", use_container_width=True, help="Probe managed GROBID sidecar health"):
+                _clear_grobid_cache()
+                new_status = agent.check_status()
+                st.session_state["grobid_server_state"] = new_status.state
+                if new_status.is_alive:
+                    st.session_state["grobid_feedback"] = ("success", f"GROBID is active at {new_status.server_url}.")
+                else:
+                    st.session_state["grobid_feedback"] = (
+                        "warning" if new_status.state == "STARTING" else "info",
+                        new_status.message or "GROBID sidecar is unavailable; using regex fallback.",
+                    )
+                st.rerun()
+        elif status.is_alive:
             c_stop, c_restart, c_chk = st.columns([3, 3, 2])
             if c_stop.button("⏹️ Stop", key="btn_stop_grobid", use_container_width=True, help="Stop GROBID server"):
                 with st.spinner("Stopping GROBID server..."):

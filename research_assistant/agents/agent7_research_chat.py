@@ -52,6 +52,7 @@ from research_assistant.prompts import (
     CHAT_TURN_USER,
     RESEARCH_CHAT_SYSTEM,
 )
+from research_assistant.shared.atomic import atomic_write
 from research_assistant.shared.chat_context import (
     cap_per_document,
     cited_keys,
@@ -143,6 +144,27 @@ class ResearchChat:
         logger.info("Search resources refreshed. %d chunks in database.", len(self.texts))
         return True
 
+    # ── Helpers ──────────────────────────────────────────────────────────
+
+    _MAX_MEMORY_CHARS = 4000
+
+    @staticmethod
+    def _window_tokens() -> int:
+        num_ctx = CHAT_WINDOW_TOKENS
+        if CHAT_OLLAMA_OPTIONS.get("num_ctx", 4096) != 4096:
+            num_ctx = CHAT_OLLAMA_OPTIONS["num_ctx"]
+        return num_ctx
+
+    def _llm_kwargs(self, *, temperature: float) -> dict[str, Any]:
+        kw: dict[str, Any] = {
+            "model": getattr(self, "model", CHAT_MODEL),
+            "temperature": temperature,
+            "options": CHAT_OLLAMA_OPTIONS,
+        }
+        if getattr(self, "backend", None) is not None:
+            kw["backend"] = self.backend
+        return kw
+
     # ── Retrieval ────────────────────────────────────────────────────────
 
     @staticmethod
@@ -159,16 +181,9 @@ class ResearchChat:
         try:
             recent = self._transcript(self.history[-4:], 600)
             prompt = CHAT_CONDENSE_USER.format(history=recent, question=question)
-            kw = {
-                "model": getattr(self, "model", CHAT_MODEL),
-                "temperature": 0.0,
-                "options": CHAT_OLLAMA_OPTIONS,
-            }
-            if getattr(self, "backend", None) is not None:
-                kw["backend"] = self.backend
             out = chat(
                 [{"role": "user", "content": prompt}],
-                **kw,
+                **self._llm_kwargs(temperature=0.0),
             ).content.strip().strip('"')
         except Exception as exc:  # noqa: BLE001
             logger.warning("Condense call failed (%s) — searching question as typed.", exc)
@@ -182,21 +197,31 @@ class ResearchChat:
     def _search(self, query: str) -> list[dict]:
         """Perform diverse global search plus targeted focus search on cited papers."""
         common = dict(top_k=self.top_k * 2, exclude_types=EXCLUDED_FROM_EVIDENCE)
-        global_hits = hybrid_search(query, self.collection, self.bm25, self.texts, self.metadatas, **common)
+        try:
+            global_hits = hybrid_search(query, self.collection, self.bm25, self.texts, self.metadatas, **common)
+        except Exception as exc:
+            if self.collection is None and self.bm25 is None:
+                logger.warning("Search unavailable (no index loaded): %s", exc)
+                return []
+            raise
         global_hits = cap_per_document(global_hits, CHAT_PER_DOC_CAP)[: self.top_k]
 
         focus_hits = []
         if self.focus_documents and CHAT_FOCUS_TOP_K > 0:
-            focus_hits = hybrid_search(
-                query,
-                self.collection,
-                self.bm25,
-                self.texts,
-                self.metadatas,
-                top_k=CHAT_FOCUS_TOP_K,
-                doc_filter=set(self.focus_documents),
-                exclude_types=EXCLUDED_FROM_EVIDENCE,
-            )
+            try:
+                focus_hits = hybrid_search(
+                    query,
+                    self.collection,
+                    self.bm25,
+                    self.texts,
+                    self.metadatas,
+                    top_k=CHAT_FOCUS_TOP_K,
+                    doc_filter=set(self.focus_documents),
+                    exclude_types=EXCLUDED_FROM_EVIDENCE,
+                )
+            except Exception as exc:
+                logger.warning("Focus search failed (%s) — using global hits only.", exc)
+                focus_hits = []
         return merge_results(focus_hits, global_hits)
 
     # ── Window budget ────────────────────────────────────────────────────
@@ -215,19 +240,14 @@ class ResearchChat:
         """Summarize older turns that leave the window into rolling memory."""
         try:
             turns_text = self._transcript(dropped, 800)
-            kw = {
-                "model": getattr(self, "model", CHAT_MODEL),
-                "temperature": 0.0,
-                "options": CHAT_OLLAMA_OPTIONS,
-            }
-            if getattr(self, "backend", None) is not None:
-                kw["backend"] = self.backend
             out = chat(
                 [{"role": "user", "content": CHAT_MEMORY_USER.format(
                     memory=self.memory or "(none)", turns=turns_text)}],
-                **kw,
+                **self._llm_kwargs(temperature=0.0),
             ).content.strip()
             if out:
+                if len(out) > self._MAX_MEMORY_CHARS:
+                    out = out[:self._MAX_MEMORY_CHARS].rsplit(" ", 1)[0].rstrip() + "…"
                 self.memory = out
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -237,9 +257,7 @@ class ResearchChat:
 
     def _fit(self, user_content: str, mode: str | None = None) -> tuple[list[dict], int]:
         """Fit history within window, folding older turns into memory if needed."""
-        num_ctx = CHAT_WINDOW_TOKENS
-        if CHAT_OLLAMA_OPTIONS.get("num_ctx", 4096) != 4096:
-            num_ctx = CHAT_OLLAMA_OPTIONS["num_ctx"]
+        num_ctx = self._window_tokens()
         folded = 0
         for _ in range(2):
             fixed = (
@@ -258,13 +276,19 @@ class ResearchChat:
 
     # ── Public API ───────────────────────────────────────────────────────
 
-    def stream_turn(self, user_message: str, mode: str | None = None):
+    def stream_turn(
+        self,
+        user_message: str,
+        mode: str | None = None,
+        *,
+        condensed_query: str | None = None,
+    ):
         """Process one user turn: condense, search, fit window, stream response, and update history."""
         self.turn_count += 1
         active_mode = mode or self.mode
         self.mode = active_mode
 
-        query = self._condense(user_message)
+        query = condensed_query if condensed_query is not None else self._condense(user_message)
         self.last_query = query
 
         results = self._search(query)
@@ -278,9 +302,7 @@ class ResearchChat:
         messages = [{"role": "system", "content": self._system_prompt(active_mode)}] + kept + [
             {"role": "user", "content": user_content}
         ]
-        num_ctx = CHAT_WINDOW_TOKENS
-        if CHAT_OLLAMA_OPTIONS.get("num_ctx", 4096) != 4096:
-            num_ctx = CHAT_OLLAMA_OPTIONS["num_ctx"]
+        num_ctx = self._window_tokens()
         self.last_budget = {
             "num_ctx": num_ctx,
             "window": num_ctx,
@@ -291,20 +313,14 @@ class ResearchChat:
             "folded": folded,
         }
 
-        full_answer = ""
-        kw = {
-            "model": getattr(self, "model", CHAT_MODEL),
-            "options": CHAT_OLLAMA_OPTIONS,
-            "temperature": CHAT_TEMPERATURE,
-        }
-        if getattr(self, "backend", None) is not None:
-            kw["backend"] = self.backend
+        answer_chunks: list[str] = []
         for content in chat_stream(
             messages,
-            **kw,
+            **self._llm_kwargs(temperature=CHAT_TEMPERATURE),
         ):
-            full_answer += content
+            answer_chunks.append(content)
             yield content
+        full_answer = "".join(answer_chunks)
 
         used = cited_keys(full_answer)
         valid = {s["key"] for s in sources}
@@ -418,7 +434,7 @@ class ResearchChat:
             filepath = os.path.join(DRAFTS_DIR, f"research_chat_{timestamp}.md")
 
         content = self.format_conversation_markdown(scratchpad_notes=scratchpad_notes)
-        with open(filepath, "w", encoding="utf-8") as f:
+        with atomic_write(filepath) as f:
             f.write(content)
 
         return filepath
@@ -511,13 +527,14 @@ def run_repl(agent: ResearchChat, banner: str | None = None):
             continue
 
         try:
+            condensed = None
             if agent.history and CHAT_CONDENSE:
                 condensed = agent._condense(user_input)
                 if condensed != user_input:
                     print(f"🔍 Searching: {condensed}")
 
             print("\nAssistant: ", end="", flush=True)
-            for chunk in agent.stream_turn(user_input):
+            for chunk in agent.stream_turn(user_input, condensed_query=condensed):
                 print(chunk, end="", flush=True)
             print("\n")
 

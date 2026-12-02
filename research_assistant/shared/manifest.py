@@ -12,6 +12,7 @@ the pipeline re-parse an entire corpus — never reaches disk.
 """
 
 import json
+import threading
 import time
 from typing import Iterable
 
@@ -25,6 +26,7 @@ from research_assistant.shared.log import get_logger
 logger = get_logger("manifest")
 
 MANIFEST_PATH = INGESTED_MANIFEST_PATH
+_MANIFEST_LOCK = threading.Lock()
 
 
 def _get_path() -> str:
@@ -78,15 +80,17 @@ def contains(pdf_key: str) -> bool:
 
 def clear() -> None:
     """Clear all records from the manifest."""
-    _write({})
+    with _MANIFEST_LOCK:
+        _write({})
 
 
 def add(pdf_key: str) -> None:
-    data = load()
-    if pdf_key in data:
-        return
-    data[pdf_key] = _now()
-    _write(data)
+    with _MANIFEST_LOCK:
+        data = load()
+        if pdf_key in data:
+            return
+        data[pdf_key] = _now()
+        _write(data)
 
 
 def add_many(pdf_keys: Iterable[str]) -> None:
@@ -95,27 +99,29 @@ def add_many(pdf_keys: Iterable[str]) -> None:
     ingest_pdfs() marks every candidate at the end of a batch; doing that one
     at a time would re-read and rewrite the whole manifest per PDF.
     """
-    data = load()
-    now = _now()
-    added = False
-    for key in pdf_keys:
-        if key not in data:
-            data[key] = now
-            added = True
-    if added:
-        _write(data)
+    with _MANIFEST_LOCK:
+        data = load()
+        now = _now()
+        added = False
+        for key in pdf_keys:
+            if key not in data:
+                data[key] = now
+                added = True
+        if added:
+            _write(data)
 
 
 def discard_many(keys: Iterable[str]) -> int:
     """One read-modify-write; returns number removed. On no match, does not rewrite file."""
-    data = load()
-    to_remove = set(keys) & set(data.keys())
-    if not to_remove:
-        return 0
-    for key in to_remove:
-        del data[key]
-    _write(data)
-    return len(to_remove)
+    with _MANIFEST_LOCK:
+        data = load()
+        to_remove = set(keys) & set(data.keys())
+        if not to_remove:
+            return 0
+        for key in to_remove:
+            del data[key]
+        _write(data)
+        return len(to_remove)
 
 
 def rebuild_from_collection() -> int:

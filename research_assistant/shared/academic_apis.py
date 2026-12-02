@@ -14,7 +14,9 @@ import html
 import json
 import os
 import re
+import threading
 import time
+import unicodedata
 from typing import Any, Dict, List, Optional
 import urllib.parse
 
@@ -22,6 +24,9 @@ import requests
 
 from research_assistant.config import (
     ARXIV_RATE_LIMIT,
+    OPENALEX_API_KEY,
+    OPENALEX_CONTENT_URL,
+    OPENALEX_MAILTO,
     UNPAYWALL_EMAIL,
     UNPAYWALL_SLEEP,
     USER_AGENT,
@@ -34,16 +39,24 @@ DEFAULT_TIMEOUT = 15
 DEFAULT_HEADERS = {"User-Agent": USER_AGENT}
 
 _LAST_CALL_TIMESTAMPS: Dict[str, float] = {}
+_RATE_LIMIT_GUARD = threading.Lock()
+_RATE_LIMIT_LOCKS: Dict[str, threading.Lock] = {}
 
 
 def _rate_limit(api_name: str, min_interval_seconds: float) -> None:
-    """Enforces minimum interval between calls to an API domain."""
-    now = time.time()
-    last = _LAST_CALL_TIMESTAMPS.get(api_name, 0.0)
-    elapsed = now - last
-    if elapsed < min_interval_seconds:
-        time.sleep(min_interval_seconds - elapsed)
-    _LAST_CALL_TIMESTAMPS[api_name] = time.time()
+    """Enforces minimum interval between calls to an API domain (thread-safe per domain)."""
+    with _RATE_LIMIT_GUARD:
+        lock = _RATE_LIMIT_LOCKS.get(api_name)
+        if lock is None:
+            lock = threading.Lock()
+            _RATE_LIMIT_LOCKS[api_name] = lock
+    with lock:
+        now = time.time()
+        last = _LAST_CALL_TIMESTAMPS.get(api_name, 0.0)
+        elapsed = now - last
+        if elapsed < min_interval_seconds:
+            time.sleep(min_interval_seconds - elapsed)
+        _LAST_CALL_TIMESTAMPS[api_name] = time.time()
 
 
 ROMAN_NUMERALS = {"i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii"}
@@ -87,6 +100,19 @@ def title_variants(title: Optional[str]) -> List[str]:
     return out
 
 
+_ACCENT_FOLD_MAP = str.maketrans({
+    "ł": "l", "Ł": "L", "ø": "o", "Ø": "O", "ß": "ss",
+    "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE", "đ": "d", "Đ": "D",
+})
+
+
+def _fold_diacritics(text: str) -> str:
+    if not text:
+        return ""
+    norm = unicodedata.normalize("NFKD", text.translate(_ACCENT_FOLD_MAP))
+    return "".join(c for c in norm if not unicodedata.combining(c))
+
+
 def _extract_author_surname(author: Optional[str]) -> str:
     """Extract normalized surname from an author string.
     Handles formats:
@@ -97,7 +123,7 @@ def _extract_author_surname(author: Optional[str]) -> str:
     """
     if not author:
         return ""
-    cleaned = author.strip()
+    cleaned = _fold_diacritics(author.strip())
     if not cleaned:
         return ""
     if "," in cleaned:
@@ -298,41 +324,98 @@ def call_crossref_api(
     return None
 
 
+_UNSET: Any = object()
+_OPENALEX_WORK_ID_RE = re.compile(r"\b(W\d{4,})\b", re.IGNORECASE)
+
+
+def extract_openalex_work_id(val: Any) -> Optional[str]:
+    """Extract short OpenAlex work ID (e.g. ``'W2741809807'``) from an ID or URL."""
+    if not val:
+        return None
+    m = _OPENALEX_WORK_ID_RE.search(str(val).strip())
+    return m.group(1).upper() if m else None
+
+
+def openalex_content_pdf_url(work_id: Optional[str]) -> Optional[str]:
+    """Return the ``content.openalex.org`` PDF URL for an OpenAlex work ID (without API key)."""
+    wid = extract_openalex_work_id(work_id)
+    if not wid:
+        return None
+    base = (OPENALEX_CONTENT_URL or "https://content.openalex.org").rstrip("/")
+    return f"{base}/works/{wid}.pdf"
+
+
 def call_openalex_api(
     query_or_doi: str,
-    mailto: Optional[str] = UNPAYWALL_EMAIL,
+    mailto: Any = _UNSET,
     timeout: int = DEFAULT_TIMEOUT,
+    *,
+    api_key: Any = _UNSET,
 ) -> Optional[Dict[str, Any]]:
-    """Queries OpenAlex API by DOI or search string.
+    """Queries OpenAlex API by DOI, OpenAlex work ID, or search string.
 
-    With no contact address the request carries no mailto and uses the shared pool.
+    Sends ``mailto`` (polite pool) and ``api_key`` (authenticated tier: 30 req/s and
+    dedicated daily budget) whenever configured, while keeping ``api_key`` out of logs.
     """
-    _rate_limit("openalex", 0.1)
+    from research_assistant.shared.fetch import redact_api_key
+
+    eff_mailto = (OPENALEX_MAILTO or UNPAYWALL_EMAIL) if mailto is _UNSET else mailto
+    eff_key = OPENALEX_API_KEY if api_key is _UNSET else api_key
+
+    _rate_limit("openalex", 0.035 if eff_key else 0.1)
     clean_target = query_or_doi.strip()
     headers = dict(DEFAULT_HEADERS)
-    contact = f"mailto={urllib.parse.quote(mailto)}" if mailto else ""
 
-    if clean_target.startswith("10."):
+    extra_params: List[tuple[str, str]] = []
+    if eff_mailto:
+        extra_params.append(("mailto", str(eff_mailto)))
+    if eff_key:
+        extra_params.append(("api_key", str(eff_key)))
+    extra_qs = urllib.parse.urlencode(extra_params)
+
+    wid = extract_openalex_work_id(clean_target) if re.match(r"^(?:https?://(?:api\.)?openalex\.org/(?:works/)?)?W\d+$", clean_target, re.IGNORECASE) else None
+    if wid:
+        url = f"https://api.openalex.org/works/{wid}"
+        if extra_qs:
+            url += f"?{extra_qs}"
+    elif clean_target.startswith("10."):
         url = f"https://api.openalex.org/works/https://doi.org/{clean_target}"
-        if contact:
-            url += f"?{contact}"
+        if extra_qs:
+            url += f"?{extra_qs}"
     elif "doi.org" in clean_target:
         url = f"https://api.openalex.org/works/{clean_target}"
-        if contact:
-            url += f"?{contact}"
+        if extra_qs:
+            url += f"?{extra_qs}"
     else:
         encoded = urllib.parse.quote(clean_target)
         url = f"https://api.openalex.org/works?search={encoded}"
-        if contact:
-            url += f"&{contact}"
+        if extra_qs:
+            url += f"&{extra_qs}"
 
-    try:
-        resp = requests.get(url, headers=headers, timeout=timeout)
-        if resp.status_code == 200:
-            return resp.json()
-        logger.debug("OpenAlex returned HTTP %d for %s", resp.status_code, query_or_doi[:40])
-    except Exception as exc:
-        logger.debug("OpenAlex request failed for %s: %s", query_or_doi[:40], exc)
+    for attempt in range(2):
+        try:
+            resp = requests.get(url, headers=headers, timeout=timeout)
+            if resp.status_code == 200:
+                return resp.json()
+            if resp.status_code == 429:
+                body_preview = (resp.text or "")[:300]
+                if "plan upgrade required" in body_preview.lower():
+                    logger.warning("OpenAlex returned HTTP 429 (Plan upgrade required) for %s", query_or_doi[:40])
+                    return None
+                if attempt == 0:
+                    try:
+                        wait = min(5.0, max(0.5, float(resp.headers.get("Retry-After", 1.5))))
+                    except (ValueError, TypeError):
+                        wait = 1.5
+                    time.sleep(wait)
+                    continue
+            logger.debug("OpenAlex returned HTTP %d for %s", resp.status_code, query_or_doi[:40])
+            return None
+        except Exception as exc:
+            if attempt == 0:
+                time.sleep(0.5)
+                continue
+            logger.debug("OpenAlex request failed for %s: %s", query_or_doi[:40], redact_api_key(str(exc)))
     return None
 
 
@@ -409,17 +492,35 @@ def reconstruct_openalex_abstract(inverted_index: Optional[Dict[str, List[int]]]
     return " ".join(w for _, w in pos_word)
 
 
-def _collect_openalex_oa_urls(work: Dict[str, Any]) -> List[str]:
-    """Collect ordered open-access PDF URLs from an OpenAlex work record (repositories first)."""
+def _collect_openalex_oa_urls(work: Dict[str, Any], *, api_key: Any = _UNSET) -> List[str]:
+    """Collect ordered open-access PDF URLs from an OpenAlex work record (repositories first).
+
+    When ``OPENALEX_API_KEY`` is configured and the work has an OpenAlex ID, includes
+    the ``content.openalex.org/works/<W_ID>.pdf`` URL (placed right after free open
+    repositories when ``has_content.pdf`` is True, or as a trailing fallback when
+    ``has_content`` metadata was omitted; skipped when ``has_content.pdf`` is explicitly False).
+    """
     from research_assistant.shared.fetch import candidate_pdf_urls
 
+    eff_key = OPENALEX_API_KEY if api_key is _UNSET else api_key
     repo_urls: List[str] = []
+    content_urls: List[str] = []
     pub_urls: List[str] = []
     landing_rewrites: List[str] = []
+    fallback_content_urls: List[str] = []
+
+    def _seen(cand: str) -> bool:
+        return (
+            cand in repo_urls
+            or cand in content_urls
+            or cand in pub_urls
+            or cand in landing_rewrites
+            or cand in fallback_content_urls
+        )
 
     def _add(lst: List[str], url: Optional[str]):
         for cand in candidate_pdf_urls(url):
-            if cand not in repo_urls and cand not in pub_urls and cand not in landing_rewrites:
+            if cand and not _seen(cand):
                 lst.append(cand)
 
     all_locs: List[Dict[str, Any]] = []
@@ -454,10 +555,27 @@ def _collect_openalex_oa_urls(work: Dict[str, Any]) -> List[str]:
     if m_pmc:
         _add(repo_urls, f"https://www.ebi.ac.uk/europepmc/webservices/rest/{m_pmc.group(1).upper()}/fullTextPdf")
 
-    return repo_urls + landing_rewrites + pub_urls
+    if eff_key:
+        wid = extract_openalex_work_id(work.get("id") or ids.get("openalex"))
+        content_pdf = openalex_content_pdf_url(wid)
+        if content_pdf:
+            has_content = work.get("has_content")
+            if isinstance(has_content, dict):
+                if has_content.get("pdf") is True:
+                    _add(content_urls, content_pdf)
+            else:
+                _add(fallback_content_urls, content_pdf)
+
+    return repo_urls + content_urls + landing_rewrites + pub_urls + fallback_content_urls
 
 
-def fetch_bibliometrics_and_abstract(target: str, timeout: int = DEFAULT_TIMEOUT) -> Dict[str, Any]:
+def fetch_bibliometrics_and_abstract(
+    target: str,
+    timeout: int = DEFAULT_TIMEOUT,
+    *,
+    author: Optional[str] = None,
+    year: Optional[int] = None,
+) -> Dict[str, Any]:
     """
     Fetch bibliometrics, open-access PDF URLs, identifiers, and abstract from OpenAlex and Semantic Scholar.
     """
@@ -475,6 +593,8 @@ def fetch_bibliometrics_and_abstract(target: str, timeout: int = DEFAULT_TIMEOUT
         "arxiv_id": None,
         "pmcid": None,
         "pmid": None,
+        "openalex_id": None,
+        "has_openalex_pdf": False,
         "oa_pdf_url": None,
         "oa_pdf_urls": [],
     }
@@ -506,7 +626,21 @@ def fetch_bibliometrics_and_abstract(target: str, timeout: int = DEFAULT_TIMEOUT
                 for cand_w in oa_data["results"][:5]:
                     if not isinstance(cand_w, dict):
                         continue
-                    if is_id_lookup or verify_candidate_match(clean_t, str(cand_w.get("title") or "")):
+                    oa_auths = [
+                        ((a or {}).get("author") or {}).get("display_name")
+                        for a in (cand_w.get("authorships") or [])
+                        if isinstance(a, dict) and ((a.get("author") or {}).get("display_name"))
+                    ]
+                    if is_id_lookup or verify_candidate_match(
+                        clean_t,
+                        str(cand_w.get("title") or ""),
+                        target_author=author,
+                        candidate_author=oa_auths[0] if oa_auths else None,
+                        target_year=year,
+                        candidate_year=cand_w.get("publication_year"),
+                        candidate_authors=oa_auths,
+                        max_year_diff=2,
+                    ):
                         work = cand_w
                         break
             elif isinstance(oa_data, dict) and ("title" in oa_data or "id" in oa_data):
@@ -524,6 +658,10 @@ def fetch_bibliometrics_and_abstract(target: str, timeout: int = DEFAULT_TIMEOUT
                 res["doi"] = normalise_doi(work.get("doi")) or work.get("doi")
 
                 ids = work.get("ids") or {}
+                res["openalex_id"] = extract_openalex_work_id(work.get("id") or ids.get("openalex"))
+                has_content = work.get("has_content")
+                if isinstance(has_content, dict):
+                    res["has_openalex_pdf"] = bool(has_content.get("pdf"))
                 if ids.get("pmcid"):
                     m_pmc = re.search(r"(PMC\d+)", str(ids["pmcid"]), re.IGNORECASE)
                     if m_pmc:
@@ -554,7 +692,21 @@ def fetch_bibliometrics_and_abstract(target: str, timeout: int = DEFAULT_TIMEOUT
                     for cand_p in s2_data["data"][:5]:
                         if not isinstance(cand_p, dict):
                             continue
-                        if is_id_lookup or verify_candidate_match(clean_t, str(cand_p.get("title") or "")):
+                        s2_auths = [
+                            a.get("name")
+                            for a in (cand_p.get("authors") or [])
+                            if isinstance(a, dict) and a.get("name")
+                        ]
+                        if is_id_lookup or verify_candidate_match(
+                            clean_t,
+                            str(cand_p.get("title") or ""),
+                            target_author=author,
+                            candidate_author=s2_auths[0] if s2_auths else None,
+                            target_year=year,
+                            candidate_year=cand_p.get("year"),
+                            candidate_authors=s2_auths,
+                            max_year_diff=2,
+                        ):
                             paper = cand_p
                             break
                 elif isinstance(s2_data, dict) and ("title" in s2_data or "paperId" in s2_data):

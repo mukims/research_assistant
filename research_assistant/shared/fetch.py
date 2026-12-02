@@ -10,9 +10,12 @@ this pipeline.
 
 import os
 import re
+import tempfile
+import urllib.parse
 
 import requests
 
+from research_assistant import config
 from research_assistant.config import USER_AGENT
 from research_assistant.shared.log import get_logger
 
@@ -33,6 +36,49 @@ _BIORXIV_MEDRXIV_RE = re.compile(
     r"^(https?://(?:www\.)?(?:bio|med)rxiv\.org/content/10\.1101/[0-9.\-v]+)(?:v\d+)?(?:\.abstract|\.full)?/?$",
     re.IGNORECASE,
 )
+_OPENALEX_WORK_URL_RE = re.compile(
+    r"^https?://(?:api\.)?openalex\.org/(?:works/)?(W\d+)/?$",
+    re.IGNORECASE,
+)
+_API_KEY_PARAM_RE = re.compile(r"([?&]api_key=)[^&\s\"']+", re.IGNORECASE)
+
+
+def redact_api_key(text: str | None) -> str:
+    """Strip any ``api_key=...`` query value from *text* before logging or persisting."""
+    if not text:
+        return ""
+    return _API_KEY_PARAM_RE.sub(r"\1REDACTED", str(text))
+
+
+def _active_openalex_api_key() -> str | None:
+    key = getattr(config, "OPENALEX_API_KEY", None)
+    if key:
+        return key
+    import sys
+
+    for mod_name in (
+        "research_assistant.agents.agent2_fetcher",
+        "research_assistant.agents.agent0_discoverer",
+        "research_assistant.shared.academic_apis",
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            k = getattr(mod, "OPENALEX_API_KEY", None)
+            if k:
+                return k
+    return None
+
+
+def _is_openalex_content_url(url: str) -> bool:
+    base = getattr(config, "OPENALEX_CONTENT_URL", "https://content.openalex.org").rstrip("/").lower()
+    return url.lower().startswith(base + "/")
+
+
+def _attach_openalex_api_key(url: str, api_key: str | None) -> str:
+    if not api_key or "api_key=" in url.lower():
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}{urllib.parse.urlencode({'api_key': api_key})}"
 
 
 def candidate_pdf_urls(url: str | None) -> list[str]:
@@ -62,12 +108,18 @@ def candidate_pdf_urls(url: str | None) -> list[str]:
 
     m_bio = _BIORXIV_MEDRXIV_RE.match(u)
     if m_bio:
-        _add(f"{u.rstrip('/')}.full.pdf" if not u.lower().endswith(".full") else f"{u}.pdf")
+        base_bio = m_bio.group(1).rstrip("/")
+        _add(f"{base_bio}.full.pdf")
 
     m_pmc = _PMC_URL_RE.search(u)
     if m_pmc and ("ncbi.nlm.nih.gov/pmc" in u.lower() or "pmc.ncbi.nlm.nih.gov" in u.lower() or "europepmc.org" in u.lower()):
         pmcid = m_pmc.group(1).upper()
         _add(f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextPdf")
+
+    m_oa_work = _OPENALEX_WORK_URL_RE.match(u)
+    if m_oa_work and _active_openalex_api_key():
+        content_base = getattr(config, "OPENALEX_CONTENT_URL", "https://content.openalex.org").rstrip("/")
+        _add(f"{content_base}/works/{m_oa_work.group(1).upper()}.pdf")
 
     _add(u)
     return out
@@ -139,29 +191,65 @@ def download_pdf(url: str, dest_path: str) -> tuple[bool, str | None]:
     raised, so a caller trying several sources in turn moves on to the next one
     instead of aborting the whole fetch.
     """
-    tmp_path = dest_path + ".part"
+    dest_dir = os.path.dirname(dest_path) or "."
+    os.makedirs(dest_dir, exist_ok=True)
+
+    request_url = url
+    req_timeout = 30
+    if _is_openalex_content_url(url):
+        oa_key = _active_openalex_api_key()
+        if not oa_key and "api_key=" not in url.lower():
+            return False, "OpenAlex content server requires OPENALEX_API_KEY"
+        request_url = _attach_openalex_api_key(url, oa_key)
+        req_timeout = 60
+
+    tmp_path = None
     try:
-        with requests.get(url, headers=HEADERS, stream=True, timeout=30) as res:
+        with requests.get(request_url, headers=HEADERS, stream=True, timeout=req_timeout) as res:
             if res.status_code != 200:
+                if res.status_code == 429 and _is_openalex_content_url(url):
+                    try:
+                        body_txt = (res.text or "")[:300]
+                    except Exception:
+                        body_txt = ""
+                    if "plan upgrade required" in body_txt.lower():
+                        return False, "HTTP 429 (OpenAlex plan upgrade required)"
                 return False, f"HTTP {res.status_code}"
 
             chunks = res.iter_content(chunk_size=8192)
-            try:
-                first = next(chunks)
-            except StopIteration:
+            # Buffer up to 5 bytes across initial packets before checking the PDF magic header
+            head_chunks: list[bytes] = []
+            head_len = 0
+            while head_len < 5:
+                try:
+                    piece = next(chunks)
+                except StopIteration:
+                    break
+                if piece:
+                    head_chunks.append(piece)
+                    head_len += len(piece)
+
+            if head_len == 0:
                 return False, "empty response"
 
+            first = b"".join(head_chunks)
             if not _is_pdf(first):
                 ctype = res.headers.get("Content-Type", "unknown")
                 return False, f"not a PDF (content-type {ctype})"
 
+            fd, tmp_path = tempfile.mkstemp(
+                dir=dest_dir,
+                prefix=f".{os.path.basename(dest_path)}.",
+                suffix=".part",
+            )
             written = 0
-            with open(tmp_path, "wb") as fh:
+            with os.fdopen(fd, "wb") as fh:
                 fh.write(first)
                 written += len(first)
                 for chunk in chunks:
-                    fh.write(chunk)
-                    written += len(chunk)
+                    if chunk:
+                        fh.write(chunk)
+                        written += len(chunk)
 
             expected = _expected_length(res.headers)
             if expected is not None and written < expected:
@@ -170,10 +258,12 @@ def download_pdf(url: str, dest_path: str) -> tuple[bool, str | None]:
                     f"incomplete download ({written} of {expected} bytes)"
                 )
     except requests.RequestException as exc:
-        _discard(tmp_path)
-        return False, f"download error: {exc}"
+        if tmp_path:
+            _discard(tmp_path)
+        return False, f"download error: {redact_api_key(str(exc))}"
     except BaseException:
-        _discard(tmp_path)
+        if tmp_path:
+            _discard(tmp_path)
         raise
 
     os.replace(tmp_path, dest_path)

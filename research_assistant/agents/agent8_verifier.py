@@ -32,16 +32,19 @@ from research_assistant.shared.claim_text import (
 from research_assistant.config import (
     CITATION_JUDGEMENT_SECOND_PASS,
     EXCLUDED_FROM_EVIDENCE,
+    JUDGEMENT_ESCALATE_MAX_CHARS,
     JUDGEMENT_ESCALATE_TOP_K,
     JUDGEMENT_EVIDENCE_MAX_CHARS,
     JUDGEMENT_MODEL,
     JUDGEMENT_NEIGHBOUR_WINDOW,
+    JUDGEMENT_PASS1_MAX_CHARS,
     JUDGEMENT_TOP_K,
-    LLM_BACKEND,
     LLM_MODEL,
 )
 from research_assistant.judgement.evidence import (
     assemble_evidence,
+    effective_evidence_max_chars,
+    load_short_paper_evidence,
     needs_escalation,
     _warn_if_context_is_tight,
 )
@@ -82,7 +85,6 @@ logger = get_logger("agent8")
 # " \cite{x}." must become "." and not " .", and the gap the removal leaves
 # behind must collapse — the claim is handed to a model as prose.
 _CITE_RE = re.compile(r"\\cite[pt]?(?:\[[^\]]*\])?\{[^}]*\}")
-_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([.,;:!?])")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 
 
@@ -255,6 +257,8 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
     Returns:
         dict: the same record written to the JSON file.
     """
+    import time as _time
+    _t_verify_start = _time.perf_counter()
     if citations_path is None:
         citations_path = sidecar_path(draft_path, "_citations.json")
 
@@ -286,11 +290,6 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
         except Exception as exc:
             logger.warning("Could not load evidence from %s: %s", evidence_path, exc)
 
-    if search_resources is None:
-        from research_assistant.shared.db import load_search_resources
-        search_resources = load_search_resources()
-    collection, bm25, texts, metadatas = search_resources
-
     top_k = top_k or JUDGEMENT_TOP_K
     escalate_k = JUDGEMENT_ESCALATE_TOP_K if JUDGEMENT_ESCALATE_TOP_K > top_k else 0
     retrieve_k = max(top_k, escalate_k)
@@ -298,6 +297,24 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
     paras = split_paragraphs(draft_text)
     sentences = [s for p in paras for s in p]
     pairs = citation_pairs(sentences, invert_citation_mapping(mapping))
+
+    def _replayed_for(pair: dict):
+        s_idx = pair.get("sentence_index")
+        c_key = pair.get("cite_key")
+        return evidence_registry.get(f"{s_idx}:{c_key}") or evidence_registry.get(c_key)
+
+    needs_corpus_search = any(
+        p.get("outcome") != "orphaned"
+        and not ((_replayed_for(p) or {}).get("evidence"))
+        for p in pairs
+    )
+    if search_resources is None:
+        if needs_corpus_search:
+            from research_assistant.shared.db import load_search_resources
+            search_resources = load_search_resources()
+        else:
+            search_resources = (None, None, [], [])
+    collection, bm25, texts, metadatas = search_resources
 
     if pairs:
         logger.info(
@@ -307,11 +324,11 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
         _warn_if_context_is_tight()
 
     doc_cache = {}
-    # Pre-resolve unique cited sources if collection exists so doc_cache is read-only
-    if collection is not None:
+    # Pre-resolve unique cited sources only for pairs that will hit corpus search
+    if collection is not None and needs_corpus_search:
         for p in pairs:
             src = p.get("citation_source")
-            if src and src not in doc_cache:
+            if src and src not in doc_cache and not ((_replayed_for(p) or {}).get("evidence")):
                 resolve_documents(collection, src, doc_cache)
 
     def _verify_pair(i: int, pair: dict) -> dict:
@@ -323,13 +340,7 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
             return entry
 
         # 1. Replayed evidence path (ground truth from citation acceptance)
-        s_idx = entry.get("sentence_index")
-        c_key = entry.get("cite_key")
-        replayed = (
-            evidence_registry.get(f"{s_idx}:{c_key}")
-            or evidence_registry.get((s_idx, c_key))
-            or evidence_registry.get(c_key)
-        )
+        replayed = _replayed_for(entry)
         if replayed and replayed.get("evidence"):
             entry["evidence"] = replayed["evidence"]
             entry["evidence_source"] = "replayed"
@@ -453,16 +464,55 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
             if isinstance(h.get("metadata"), dict):
                 enrich_item_bibliometrics(entry, hit_meta=h["metadata"])
         entry["evidence_tier"] = infer_evidence_tier(hits[:top_k], prior_tier=entry.get("evidence_tier"))
-        entry["evidence"] = assemble_evidence(hits[:top_k], JUDGEMENT_EVIDENCE_MAX_CHARS)
-        entry["evidence_hits"] = min(top_k, len(hits))
+
+        full_paper_used = False
+        if (
+            top_k >= 2
+            and len(documents) == 1
+            and entry.get("evidence_tier") != "abstract_only"
+            and entry.get("document")
+        ):
+            short_paper = load_short_paper_evidence(
+                entry["document"],
+                collection,
+                texts,
+                metadatas,
+                exclude_types=EXCLUDED_FROM_EVIDENCE,
+            )
+            if short_paper is not None and short_paper["chunk_count"] > top_k:
+                for ch in short_paper["chunks"]:
+                    if isinstance(ch.get("metadata"), dict):
+                        enrich_item_bibliometrics(entry, hit_meta=ch["metadata"])
+                entry["evidence_tier"] = infer_evidence_tier(
+                    short_paper["chunks"], prior_tier=entry.get("evidence_tier")
+                )
+                entry["evidence"] = short_paper["evidence"]
+                entry["evidence_hits"] = short_paper["chunk_count"]
+                entry["evidence_scope"] = "full_paper"
+                full_paper_used = True
+
+        if not full_paper_used:
+            pass1_max_chars = (
+                effective_evidence_max_chars(JUDGEMENT_PASS1_MAX_CHARS)
+                if top_k >= 2
+                else JUDGEMENT_EVIDENCE_MAX_CHARS
+            )
+            entry["evidence"] = assemble_evidence(hits[:top_k], pass1_max_chars)
+            entry["evidence_hits"] = min(top_k, len(hits))
+            entry["evidence_scope"] = "retrieved_chunks"
         entry["escalated"] = False
         try:
             verdict = _judge_once(entry["claim"], entry["evidence"], context=entry.get("context"))
             # Escalation
-            if escalate_k and len(hits) > top_k and needs_escalation(verdict):
+            if not full_paper_used and escalate_k and len(hits) > top_k and needs_escalation(verdict):
                 entry["first_judgement"] = verdict["judgement"]
                 entry["first_sufficiency"] = verdict["evidence_sufficiency"]
-                entry["evidence"] = assemble_evidence(hits[:escalate_k], JUDGEMENT_EVIDENCE_MAX_CHARS)
+                esc_max_chars = (
+                    effective_evidence_max_chars(JUDGEMENT_ESCALATE_MAX_CHARS)
+                    if top_k >= 2
+                    else JUDGEMENT_EVIDENCE_MAX_CHARS
+                )
+                entry["evidence"] = assemble_evidence(hits[:escalate_k], esc_max_chars)
                 entry["evidence_hits"] = min(escalate_k, len(hits))
                 entry["escalated"] = True
                 logger.info(" -> %s on %d hit(s), sufficiency %s — judging again with %d hit(s).",
@@ -474,9 +524,16 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
                 verdict.get("judgement") == "Unclear / insufficient evidence"
                 or verdict.get("confidence") == "Low"
             ):
-                if len(hits) > top_k and not entry.get("escalated"):
+                if not full_paper_used and len(hits) > top_k and not entry.get("escalated"):
+                    entry["first_judgement"] = verdict.get("judgement", "Unclear / insufficient evidence")
+                    entry["first_sufficiency"] = verdict.get("evidence_sufficiency", "unknown")
                     expanded_k = escalate_k if escalate_k else min(len(hits), top_k + 2)
-                    entry["evidence"] = assemble_evidence(hits[:expanded_k], JUDGEMENT_EVIDENCE_MAX_CHARS)
+                    esc_max_chars = (
+                        effective_evidence_max_chars(JUDGEMENT_ESCALATE_MAX_CHARS)
+                        if top_k >= 2
+                        else JUDGEMENT_EVIDENCE_MAX_CHARS
+                    )
+                    entry["evidence"] = assemble_evidence(hits[:expanded_k], esc_max_chars)
                     entry["evidence_hits"] = min(expanded_k, len(hits))
                     entry["escalated"] = True
 
@@ -514,7 +571,10 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
         logger.info(" -> %s (%s confidence)", verdict["judgement"], verdict["confidence"])
         return entry
 
-    default_concurrency = int(os.environ.get("CITATION_VERIFY_CONCURRENCY", "1"))
+    try:
+        default_concurrency = max(1, int(os.environ.get("CITATION_VERIFY_CONCURRENCY", "1")))
+    except (ValueError, TypeError):
+        default_concurrency = 1
     workers = concurrency if concurrency is not None else default_concurrency
     workers = max(1, min(workers, len(pairs))) if pairs else 1
 
@@ -536,8 +596,16 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
     except Exception:
         downloaded_manifest = {}
 
+    source_eval_cache: dict[tuple, dict] = {}
+    manifest_match_cache: dict[tuple, dict | None] = {}
     for entry in results:
-        dl_match = match_manifest_for_verifier(entry, downloaded_manifest) if downloaded_manifest else None
+        dl_cache_key = (entry.get("document"), entry.get("citation_source"))
+        if downloaded_manifest:
+            if dl_cache_key not in manifest_match_cache:
+                manifest_match_cache[dl_cache_key] = match_manifest_for_verifier(entry, downloaded_manifest)
+            dl_match = manifest_match_cache[dl_cache_key]
+        else:
+            dl_match = None
         if dl_match:
             enrich_item_bibliometrics(entry, dl_entry=dl_match)
         paper_meta = dict(entry.get("metadata") or {})
@@ -554,7 +622,21 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
             paper_meta["venue"] = actual_venue
         if not paper_meta.get("title"):
             paper_meta["title"] = (entry.get("ref") or {}).get("title") or entry.get("citation_source") or ""
-        source_eval = assess_source(metadata=paper_meta, ref_info=entry.get("ref"))
+
+        eval_cache_key = (
+            paper_meta.get("title"),
+            paper_meta.get("venue"),
+            paper_meta.get("doi"),
+            paper_meta.get("arxiv_id"),
+            paper_meta.get("is_retracted"),
+            paper_meta.get("citation_count"),
+            bool(entry.get("ref")),
+        )
+        if eval_cache_key in source_eval_cache:
+            source_eval = dict(source_eval_cache[eval_cache_key])
+        else:
+            source_eval = assess_source(metadata=paper_meta, ref_info=entry.get("ref"))
+            source_eval_cache[eval_cache_key] = source_eval
         entry["source_grade"] = source_eval["grade"]
         entry["source_assessment"] = source_eval
         # A rating is a statement about a verdict; an orphaned, unresolved or
@@ -594,6 +676,22 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
     md_path = sidecar_path(draft_path, "_verification.md")
     _write_markdown(md_path, report)
     logger.info("Saved verification report to %s", md_path)
+
+    from research_assistant.shared.metrics import record_metric
+
+    totals = report.get("totals") or {}
+    record_metric(
+        "validation",
+        "verify_draft",
+        (_time.perf_counter() - _t_verify_start) * 1000.0,
+        ok=True,
+        meta={
+            "total_claims": int(totals.get("total", 0) or 0),
+            "judged": int(totals.get("judged", 0) or 0),
+            "unresolved": int(totals.get("unresolved", 0) or 0),
+            "no_evidence": int(totals.get("no_evidence", 0) or 0),
+        },
+    )
 
     return report
 
@@ -750,9 +848,11 @@ def _entry_block(entry) -> list:
     if entry.get("evidence_source") == "replayed":
         block.append("📌 **Evidence source:** Ground truth accepted during citation.\n")
     if entry.get("escalated"):
-        block.append(f"↻ **Escalated:** first verdict {entry['first_judgement']} "
-                     f"(sufficiency {entry['first_sufficiency']}) on the top hit; "
-                     f"re-judged on {entry['evidence_hits']} hits.\n")
+        first_j = entry.get("first_judgement") or entry.get("first_pass_verdict") or "unknown"
+        first_s = entry.get("first_sufficiency") or "unknown"
+        block.append(f"↻ **Escalated:** first verdict {first_j} "
+                     f"(sufficiency {first_s}) on the top hit; "
+                     f"re-judged on {entry.get('evidence_hits', '?')} hits.\n")
     if entry.get("compound_sentence"):
         block.append("⚠ **Compound sentence:** two or more citations in one long sentence — "
                      "a lost sentence boundary? This verdict is about the combined claim.\n")
@@ -782,7 +882,7 @@ def _entry_block(entry) -> list:
     if entry.get("supporting_span"):
         block.append("**Supporting span:**\n"
                      + _blockquote(entry["supporting_span"], _EVIDENCE_CHARS) + "\n")
-    block.append(f"**Reason:** {entry['reason']}\n")
+    block.append(f"**Reason:** {entry.get('reason', '')}\n")
     block.append("---\n")
     return block
 

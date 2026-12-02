@@ -1,0 +1,49 @@
+# Pre-baked Ollama GPU container image for Google Cloud Run (NVIDIA L4).
+#
+# Bakes the Gemma 4 chat model and embeddinggemma-2 into the image layers so
+# Cloud Run's image streaming boots the GPU inference sidecar in seconds with
+# zero cold-start model downloads.
+#
+# Build via Cloud Build:
+#   gcloud builds submit --config cloudbuild.ollama.yaml \
+#     --substitutions=_REGION=us-central1,_AR_REPO=marvin,_OLLAMA_MODEL=gemma4:e2b
+
+ARG OLLAMA_BASE_IMAGE=ollama/ollama:latest
+FROM ${OLLAMA_BASE_IMAGE}
+
+ARG OLLAMA_MODEL=gemma4:e2b
+ARG OLLAMA_EMBED_MODEL=embeddinggemma-2
+
+ENV HOME=/root \
+    OLLAMA_HOST=0.0.0.0:11434 \
+    OLLAMA_MODELS=/root/.ollama/models \
+    OLLAMA_KEEP_ALIVE=-1 \
+    OLLAMA_FLASH_ATTENTION=1 \
+    OLLAMA_NUM_PARALLEL=2 \
+    OLLAMA_MAX_LOADED_MODELS=2
+
+# Start ollama temporarily during image build, wait until ready, and pull models.
+RUN set -eu; \
+    ollama serve >/tmp/ollama-build.log 2>&1 & \
+    SERVER_PID=$!; \
+    READY=0; \
+    for _ in $(seq 1 30); do \
+      if ollama list >/dev/null 2>&1; then READY=1; break; fi; \
+      sleep 1; \
+    done; \
+    if [ "${READY}" -ne 1 ]; then \
+      echo "Ollama daemon failed to start during image build:" >&2; \
+      cat /tmp/ollama-build.log >&2 || true; \
+      exit 1; \
+    fi; \
+    ollama pull "${OLLAMA_MODEL}"; \
+    if [ -n "${OLLAMA_EMBED_MODEL}" ] && [ "${OLLAMA_EMBED_MODEL}" != "${OLLAMA_MODEL}" ]; then \
+      ollama pull "${OLLAMA_EMBED_MODEL}"; \
+    fi; \
+    kill "${SERVER_PID}" || true; \
+    wait "${SERVER_PID}" 2>/dev/null || true; \
+    rm -f /tmp/ollama-build.log
+
+EXPOSE 11434
+
+ENTRYPOINT ["ollama", "serve"]

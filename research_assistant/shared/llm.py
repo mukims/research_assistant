@@ -18,9 +18,11 @@ only one of them does not need the others installed.
 """
 
 import os
+import threading
 from dataclasses import dataclass
 
 from research_assistant.config import (
+    DEFAULT_OLLAMA_MODEL,
     LLM_BACKEND,
     EMBED_BACKEND,
     LLM_MODEL,
@@ -107,8 +109,78 @@ def list_ollama_models() -> list[str]:
             if name and not any(k in name.lower() for k in ("embed", "bge")):
                 names.append(name)
         return names
-    except Exception:
+    except Exception as exc:
+        logger.debug("Could not list local Ollama models from %s: %s", _ollama_host(), exc)
         return []
+
+
+# Cache of (base_url, api_key) pairs that failed with permanent auth/billing errors
+# (missing API key, HTTP 401/402/403, depleted prepayment credits) so subsequent
+# calls in the same process route directly to local Ollama without wasted round-trips.
+_UNUSABLE_CLOUD_KEYS: set[tuple[str, str]] = set()
+
+
+def _cloud_endpoint_and_key(model: str | None) -> tuple[str, str | None]:
+    base_url = OPENAI_BASE_URL
+    api_key = OPENAI_API_KEY
+    m = str(model or "").lower()
+    if (m.startswith("gemini-") or m.startswith("models/gemini-")) and GEMINI_API_KEY:
+        base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+        api_key = GEMINI_API_KEY
+    return base_url, api_key
+
+
+def _ollama_fallback_allowed(backend) -> bool:
+    """Return True when a failed cloud call may fall back to local Ollama.
+
+    Disabled when the caller explicitly requested a backend, when
+    CITATION_DISABLE_OLLAMA_FALLBACK=1 is set, or inside Cloud Run containers
+    (K_SERVICE set) where no local Ollama daemon exists unless OLLAMA_HOST is
+    explicitly configured.
+    """
+    if backend is not None:
+        return False
+    if os.environ.get("CITATION_DISABLE_OLLAMA_FALLBACK") == "1":
+        return False
+    if os.environ.get("K_SERVICE") and not os.environ.get("OLLAMA_HOST"):
+        return False
+    return True
+
+
+def _is_hard_auth_or_billing_error(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status in (401, 402, 403):
+        return True
+    msg = str(exc).lower()
+    hard_markers = (
+        "error code: 401",
+        "error code: 402",
+        "error code: 403",
+        "credits are depleted",
+        "prepayment credits",
+        "api_key client option must be set",
+        "api key not valid",
+        "api_key_invalid",
+        "incorrect api key",
+    )
+    return any(m in msg for m in hard_markers)
+
+
+def _resolve_ollama_fallback_model() -> str:
+    env_override = os.environ.get("CITATION_OLLAMA_FALLBACK_MODEL", "").strip()
+    if env_override:
+        return env_override
+    available = list_ollama_models()
+    if available:
+        for name in available:
+            if name == DEFAULT_OLLAMA_MODEL or name.split(":")[0] == DEFAULT_OLLAMA_MODEL.split(":")[0]:
+                if name == DEFAULT_OLLAMA_MODEL:
+                    return name
+        for name in available:
+            if name.startswith(DEFAULT_OLLAMA_MODEL):
+                return name
+        return available[0]
+    return DEFAULT_OLLAMA_MODEL
 
 
 
@@ -160,11 +232,48 @@ def chat(
     if opts.get("num_thread", 0) > 2:
         logger.warning("Clamping excessive num_thread %d to CPU-safe bound (1)", opts["num_thread"])
         opts["num_thread"] = 1
-    if eff_backend == "openai":
-        return _openai_chat(messages, model, images, temperature, response_format=response_format, schema=schema)
-    if eff_backend == "ollama":
-        return _ollama_chat(messages, model, images, temperature, opts, response_format=response_format, schema=schema)
-    raise ValueError(f"Unknown LLM_BACKEND {eff_backend!r} (expected 'ollama' or 'openai')")
+    from research_assistant.shared.metrics import track_tool
+
+    with track_tool("llm", "llm_chat", {"backend": eff_backend, "model": model}):
+        if eff_backend == "openai":
+            fallback_allowed = _ollama_fallback_allowed(backend)
+            base_url, api_key = _cloud_endpoint_and_key(model)
+            if fallback_allowed and api_key and (base_url, str(api_key)) in _UNUSABLE_CLOUD_KEYS:
+                fb_model = _resolve_ollama_fallback_model()
+                logger.info(
+                    "Cloud LLM key previously marked unusable; routing directly to local Ollama (%s).",
+                    fb_model,
+                )
+                return _ollama_chat(
+                    messages, fb_model, images, temperature, opts,
+                    response_format=response_format, schema=schema,
+                )
+            try:
+                return _openai_chat(
+                    messages, model, images, temperature,
+                    response_format=response_format, schema=schema,
+                )
+            except Exception as exc:
+                if api_key and _is_hard_auth_or_billing_error(exc):
+                    _UNUSABLE_CLOUD_KEYS.add((base_url, str(api_key)))
+                if not fallback_allowed:
+                    raise
+                fb_model = _resolve_ollama_fallback_model()
+                logger.warning(
+                    "Cloud LLM (%s) unavailable (%s); falling back to local Ollama (%s).",
+                    model, exc, fb_model,
+                )
+                try:
+                    return _ollama_chat(
+                        messages, fb_model, images, temperature, opts,
+                        response_format=response_format, schema=schema,
+                    )
+                except Exception as ollama_exc:
+                    logger.warning("Local Ollama fallback (%s) also failed: %s", fb_model, ollama_exc)
+                    raise exc
+        if eff_backend == "ollama":
+            return _ollama_chat(messages, model, images, temperature, opts, response_format=response_format, schema=schema)
+        raise ValueError(f"Unknown LLM_BACKEND {eff_backend!r} (expected 'ollama' or 'openai')")
 
 
 def _ollama_chat(
@@ -236,11 +345,7 @@ def _openai_chat(
 ) -> ChatResult:
     from research_assistant import config
 
-    base_url = OPENAI_BASE_URL
-    api_key = OPENAI_API_KEY
-    if model and str(model).startswith("gemini-") and GEMINI_API_KEY:
-        base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
-        api_key = GEMINI_API_KEY
+    base_url, api_key = _cloud_endpoint_and_key(model)
 
     timeout_val = float(getattr(config, "LLM_REQUEST_TIMEOUT", 60.0))
     client = _get_openai_client(base_url=base_url, api_key=api_key, timeout=timeout_val)
@@ -326,12 +431,43 @@ def chat_stream(messages, model=None, options=None, temperature=None, backend=No
         logger.warning("Clamping excessive num_thread %d to CPU-safe bound (1)", opts["num_thread"])
         opts["num_thread"] = 1
     if eff_backend == "openai":
-        return _openai_stream(messages, model, temperature=temperature)
+        fallback_allowed = _ollama_fallback_allowed(backend)
+        if not fallback_allowed:
+            return _openai_stream(messages, model, temperature=temperature)
+        return _openai_stream_with_fallback(messages, model, opts, temperature=temperature)
     if eff_backend == "ollama":
         return _ollama_stream(messages, model, opts, temperature=temperature)
     raise ValueError(
         f"Unknown LLM_BACKEND {eff_backend!r} (expected 'ollama' or 'openai')"
     )
+
+
+def _openai_stream_with_fallback(messages, model, opts, temperature=None):
+    base_url, api_key = _cloud_endpoint_and_key(model)
+    if api_key and (base_url, str(api_key)) in _UNUSABLE_CLOUD_KEYS:
+        fb_model = _resolve_ollama_fallback_model()
+        yield from _ollama_stream(messages, fb_model, opts, temperature=temperature)
+        return
+
+    yielded_any = False
+    try:
+        for chunk in _openai_stream(messages, model, temperature=temperature):
+            yielded_any = True
+            yield chunk
+    except Exception as exc:
+        if yielded_any:
+            raise
+        if api_key and _is_hard_auth_or_billing_error(exc):
+            _UNUSABLE_CLOUD_KEYS.add((base_url, str(api_key)))
+        fb_model = _resolve_ollama_fallback_model()
+        logger.warning(
+            "Cloud LLM stream (%s) unavailable (%s); falling back to local Ollama (%s).",
+            model, exc, fb_model,
+        )
+        try:
+            yield from _ollama_stream(messages, fb_model, opts, temperature=temperature)
+        except Exception:
+            raise exc
 
 
 def _ollama_stream(messages, model, options=None, temperature=None):
@@ -356,11 +492,7 @@ def _ollama_stream(messages, model, options=None, temperature=None):
 def _openai_stream(messages, model, temperature=None):
     from research_assistant import config
 
-    base_url = OPENAI_BASE_URL
-    api_key = OPENAI_API_KEY
-    if model and str(model).startswith("gemini-") and GEMINI_API_KEY:
-        base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
-        api_key = GEMINI_API_KEY
+    base_url, api_key = _cloud_endpoint_and_key(model)
 
     timeout_val = float(getattr(config, "LLM_REQUEST_TIMEOUT", 60.0))
     client = _get_openai_client(base_url=base_url, api_key=api_key, timeout=timeout_val)
@@ -406,12 +538,17 @@ class _OpenAIEmbeddings:
         from research_assistant import config
 
         self._model = model
+        base_url, api_key = _cloud_endpoint_and_key(model)
         timeout_val = float(getattr(config, "LLM_REQUEST_TIMEOUT", 60.0))
-        self._client = _get_openai_client(base_url=OPENAI_BASE_URL, api_key=OPENAI_API_KEY, timeout=timeout_val)
+        self._client = _get_openai_client(base_url=base_url, api_key=api_key, timeout=timeout_val)
 
     def embed_documents(self, texts):
-        resp = self._client.embeddings.create(model=self._model, input=list(texts))
-        return [d.embedding for d in resp.data]
+        items = list(texts)
+        if not items:
+            return []
+        resp = self._client.embeddings.create(model=self._model, input=items)
+        data = sorted(resp.data, key=lambda d: getattr(d, "index", 0))
+        return [d.embedding for d in data]
 
     def embed_query(self, text):
         return self.embed_documents([text])[0]
@@ -448,7 +585,7 @@ _MIN_IMAGE_TOKENS = 20
 
 
 def _ollama_host():
-    host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").strip().rstrip("/")
+    host = os.environ.get("OLLAMA_HOST", "http://localhost:11434").strip().rstrip("/")
     return host if "://" in host else f"http://{host}"
 
 
@@ -523,49 +660,59 @@ class _GemmaEmbeddings:
 _embeddings_singleton = None
 # (embeddings object, width) keyed by id(); the object is kept so its id is never reused.
 _dim_cache: dict = {}
+_embeddings_lock = threading.Lock()
 
 
 def embedding_dim(embeddings) -> int:
-    """The vector width of an embeddings object, probed once per object.
+    """The vector width of an embeddings object, probed once per object (thread-safe).
 
     LanceDB tables are created at a fixed width, so the width must come from the
     embedder that will fill them rather than a constant.
     """
     key = id(embeddings)
-    if key not in _dim_cache:
-        _dim_cache[key] = (embeddings, len(embeddings.embed_query("dimension probe")))
-    return _dim_cache[key][1]
+    with _embeddings_lock:
+        cached = _dim_cache.get(key)
+        if cached is not None and cached[0] is embeddings:
+            return cached[1]
+    width = len(embeddings.embed_query("dimension probe"))
+    with _embeddings_lock:
+        _dim_cache[key] = (embeddings, width)
+    return width
 
 
 def get_embeddings(model=None):
-    """Return a process-wide singleton embeddings object for EMBED_BACKEND."""
+    """Return a process-wide singleton embeddings object for EMBED_BACKEND (thread-safe)."""
     global _embeddings_singleton
-    if _embeddings_singleton is None:
-        model = model or EMBED_MODEL
-        if EMBED_BACKEND == "huggingface":
-            logger.info("Embeddings: huggingface InferenceClient (%s)", model)
-            _embeddings_singleton = _InferenceClientEmbeddings(model)
-        elif EMBED_BACKEND == "openai":
-            logger.info("Embeddings: OpenAI-compatible endpoint (%s)", model)
-            _embeddings_singleton = _OpenAIEmbeddings(model)
-        elif EMBED_BACKEND == "ollama" and model.startswith("embeddinggemma"):
-            logger.info("Embeddings: %s (text and images) via Ollama", model)
-            _embeddings_singleton = _GemmaEmbeddings(model)
-        elif EMBED_BACKEND == "ollama":
-            from langchain_ollama import OllamaEmbeddings
+    if _embeddings_singleton is not None:
+        return _embeddings_singleton
+    with _embeddings_lock:
+        if _embeddings_singleton is None:
+            model = model or EMBED_MODEL
+            if EMBED_BACKEND == "huggingface":
+                logger.info("Embeddings: huggingface InferenceClient (%s)", model)
+                instance = _InferenceClientEmbeddings(model)
+            elif EMBED_BACKEND == "openai":
+                logger.info("Embeddings: OpenAI-compatible endpoint (%s)", model)
+                instance = _OpenAIEmbeddings(model)
+            elif EMBED_BACKEND == "ollama" and model.startswith("embeddinggemma"):
+                logger.info("Embeddings: %s (text and images) via Ollama", model)
+                instance = _GemmaEmbeddings(model)
+            elif EMBED_BACKEND == "ollama":
+                from langchain_ollama import OllamaEmbeddings
 
-            try:
-                _embeddings_singleton = OllamaEmbeddings(model=model, num_ctx=4096)
-            except TypeError:
-                _embeddings_singleton = OllamaEmbeddings(model=model)
-        else:
-            raise ValueError(
-                f"Unknown EMBED_BACKEND {EMBED_BACKEND!r} "
-                "(expected 'ollama', 'openai' or 'huggingface')"
-            )
-        if INDEX_VERSION >= 2 and model.startswith("nomic-embed"):
-            logger.info("Embeddings: nomic task prefixes on (index v%d)", INDEX_VERSION)
-            _embeddings_singleton = _PrefixedEmbeddings(
-                _embeddings_singleton, NOMIC_DOC_PREFIX, NOMIC_QUERY_PREFIX
-            )
+                try:
+                    instance = OllamaEmbeddings(model=model, num_ctx=4096)
+                except TypeError:
+                    instance = OllamaEmbeddings(model=model)
+            else:
+                raise ValueError(
+                    f"Unknown EMBED_BACKEND {EMBED_BACKEND!r} "
+                    "(expected 'ollama', 'openai' or 'huggingface')"
+                )
+            if INDEX_VERSION >= 2 and model.startswith("nomic-embed"):
+                logger.info("Embeddings: nomic task prefixes on (index v%d)", INDEX_VERSION)
+                instance = _PrefixedEmbeddings(
+                    instance, NOMIC_DOC_PREFIX, NOMIC_QUERY_PREFIX
+                )
+            _embeddings_singleton = instance
     return _embeddings_singleton

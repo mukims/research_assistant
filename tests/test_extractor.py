@@ -669,3 +669,152 @@ class TestRunExtractorConcurrentRawDir(RunExtractorTestCase):
         self.assertEqual(refs[0]["raw_reference"], "Test Reference 2024")
         self.assertTrue(os.path.exists(pdf_path), "Single-PDF extraction must not move or delete the input file")
 
+
+class TestAgent1ExtractorOptimizations(unittest.TestCase):
+    """Tests for TEI/regex citation contexts, author-year bibliography fallback,
+    structured raw-reference field parsing, TOC-safe headings, and cached-TEI fast-path."""
+
+    def test_tei_in_text_citation_contexts_extracted_and_round_tripped(self):
+        tei = """<?xml version="1.0" encoding="UTF-8"?>
+<TEI xmlns="http://www.tei-c.org/ns/1.0">
+  <text>
+    <body>
+      <div>
+        <p><s>We extend flow matching <ref type="bibr" target="#b0">[1]</ref> to non-equilibrium quantum transport in mesoscopic junctions.</s></p>
+        <p>Earlier transport models <ref type="bibr" target="#b0 #b1">[1, 2]</ref> required equilibrium assumptions.</p>
+      </div>
+    </body>
+    <back>
+      <div type="references">
+        <listBibl>
+          <biblStruct xml:id="b0">
+            <analytic>
+              <title level="a" type="main">Flow Matching for Generative Modeling</title>
+              <author><persName><forename>Yaron</forename><surname>Lipman</surname></persName></author>
+            </analytic>
+            <monogr><imprint><date when="2023">2023</date></imprint></monogr>
+            <note type="raw_reference">Y. Lipman et al., Flow Matching for Generative Modeling, ICLR 2023.</note>
+          </biblStruct>
+          <biblStruct xml:id="b1">
+            <analytic>
+              <title level="a" type="main">Landauer Transport Theory</title>
+              <author><persName><forename>Rolf</forename><surname>Landauer</surname></persName></author>
+            </analytic>
+            <monogr><imprint><date when="1957">1957</date></imprint></monogr>
+            <note type="raw_reference">R. Landauer, Landauer Transport Theory, 1957.</note>
+          </biblStruct>
+        </listBibl>
+      </div>
+    </back>
+  </text>
+</TEI>"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tei_path = os.path.join(tmp, "seed.grobid.tei.xml")
+            with open(tei_path, "w", encoding="utf-8") as fh:
+                fh.write(tei)
+            ex._parse_tei_file_cached.cache_clear()
+            with patch.object(ex, "_tei_path_for", return_value=tei_path):
+                refs = ex._references_from_grobid("seed.pdf")
+
+        self.assertEqual(len(refs), 2)
+        self.assertEqual(len(refs[0].citation_contexts), 2)
+        self.assertIn("non-equilibrium quantum transport", refs[0].citation_contexts[0])
+        self.assertEqual(len(refs[1].citation_contexts), 1)
+        # Verify Reference schema round-trip preserves citation_contexts as tuple
+        reloaded = Reference.from_dict(refs[0].to_dict())
+        self.assertEqual(reloaded.citation_contexts, refs[0].citation_contexts)
+
+    def test_author_year_bibliography_and_hyphen_healing(self):
+        text = (
+            "1. Introduction\n"
+            "Recent advances in quantum trans-\nport use generative flows.\n"
+            "References\n"
+            "Lipman, Y., Chen, R. T. Q., and Le, M. (2023). Flow matching for genera-\n"
+            "tive modeling. In ICLR, 2023. arXiv:2210.02747.\n"
+            "Vaswani, A., Shazeer, N., and Parmar, N. (2017). Attention is all you need.\n"
+            "Advances in Neural Information Processing Systems, 2017.\n"
+            "Appendix\n"
+            "Proofs omitted here.\n"
+        )
+        with patch.object(ex, "_pdftotext", return_value=text):
+            refs = ex._references_from_regex("neurips.pdf")
+
+        self.assertEqual(len(refs), 2)
+        self.assertEqual(refs[0].title, "Flow matching for generative modeling")
+        self.assertEqual(refs[0].year, 2023)
+        self.assertEqual(refs[0].arxiv_id, "2210.02747")
+        self.assertIn("Lipman, Y", refs[0].authors)
+        self.assertEqual(refs[1].title, "Attention is all you need")
+        self.assertEqual(refs[1].year, 2017)
+
+    def test_toc_references_heading_does_not_shadow_actual_bibliography(self):
+        text = (
+            "Table of Contents\n"
+            "1. Introduction\n"
+            "References\n"
+            "1. Introduction\n"
+            "Our method builds directly on quantum flow matching [1] and prior bounds [2].\n"
+            "References\n"
+            "[1] Yaron Lipman and Matt Le. Flow matching for generative modeling. ICLR, 2023.\n"
+            "[2] R. Landauer, \"Spatial variation of currents and fields,\" IBM J. Res. Dev., 1957. PMID: 12345678.\n"
+        )
+        with patch.object(ex, "_pdftotext", return_value=text):
+            refs = ex._references_from_regex("toc_paper.pdf")
+
+        self.assertEqual(len(refs), 2)
+        self.assertEqual(refs[0].title, "Flow matching for generative modeling")
+        self.assertEqual(refs[0].year, 2023)
+        self.assertEqual(refs[0].authors, ("Yaron Lipman", "Matt Le"))
+        self.assertEqual(len(refs[0].citation_contexts), 1)
+        self.assertIn("quantum flow matching [1]", refs[0].citation_contexts[0])
+        self.assertEqual(refs[1].title, "Spatial variation of currents and fields")
+        self.assertEqual(refs[1].year, 1957)
+        self.assertEqual(refs[1].pmid, "12345678")
+        self.assertIsNone(refs[1].doi)
+
+    def test_springer_and_aps_structured_field_parsing(self):
+        sp = ex._parse_raw_reference_fields(
+            "Abbas, A., Sutter, D., Woerner, S.: The power of quantum neural networks. "
+            "Nature Computational Science 1(6), 403-409 (2021) https://doi.org/10.1038/s43588-021-00084-1"
+        )
+        self.assertEqual(sp["title"], "The power of quantum neural networks")
+        self.assertEqual(sp["year"], 2021)
+        self.assertEqual(sp["authors"][:2], ("Abbas, A", "Sutter, D"))
+
+        aps = ex._parse_raw_reference_fields(
+            "S. Yip, Molecular Mechanisms in Materials: Insights from Atomistic Modeling and Simulation (MIT Press, 2023)."
+        )
+        self.assertEqual(
+            aps["title"],
+            "Molecular Mechanisms in Materials: Insights from Atomistic Modeling and Simulation",
+        )
+        self.assertEqual(aps["year"], 2023)
+        self.assertEqual(aps["authors"], ("S. Yip",))
+
+    def test_cached_tei_fast_path_skips_grobid_network_probe_and_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_dir = os.path.join(tmp, "raw")
+            xml_dir = os.path.join(raw_dir, "grobid_output")
+            cites_path = os.path.join(tmp, "extracted_citations.json")
+            os.makedirs(xml_dir)
+            pdf_path = os.path.join(raw_dir, "cached_seed.pdf")
+            open(pdf_path, "wb").close()
+            tei_path = os.path.join(xml_dir, "cached_seed.grobid.tei.xml")
+            open(tei_path, "w").close()
+
+            fake_ref = Reference(raw_reference="Cached Ref 2025", source_file="cached_seed.pdf", extraction_method="grobid")
+            with patch.object(ex, "RAW_DIR", raw_dir), \
+                 patch.object(ex, "XML_OUTPUT_DIR", xml_dir), \
+                 patch.object(ex, "EXTRACTED_CITATIONS_PATH", cites_path), \
+                 patch.object(ex, "grobid_alive") as mock_alive, \
+                 patch.object(ex, "run_grobid_batch") as mock_batch, \
+                 patch.object(ex, "extract_references", return_value=([fake_ref], "grobid")), \
+                 patch.object(ex, "_article_from_grobid", return_value=None):
+                res = ex.run_extractor()
+
+            mock_alive.assert_not_called()
+            mock_batch.assert_not_called()
+            self.assertEqual(res["reference_count"], 1)
+            self.assertEqual(res["processed"], 1)
+
+

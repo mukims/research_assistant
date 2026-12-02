@@ -73,6 +73,9 @@ class PipelineState(_Inputs, total=False):
     # Filled in as the graph runs.
     seed_path: Optional[str]
     seed_label: Optional[str]
+    seed_paths: Optional[dict[str, str]]
+    seed_top_k: Optional[int]
+    fetch_max_papers: Optional[int]
     references_ok: bool
     extraction: Optional[dict]
     answer: Optional[dict]
@@ -120,7 +123,11 @@ def discover(state: PipelineState) -> dict:
         else:
             _banner("discover — finding a seed paper")
             pipeline_status.update_progress(detail=f"Searching literature for: {query[:50]}", current_item_name=query)
-            path = agent0_discoverer.discover(query, force=force)
+            seed_top_k = state.get("seed_top_k")
+            if seed_top_k is not None:
+                path = agent0_discoverer.discover(query, force=force, top_k=seed_top_k)
+            else:
+                path = agent0_discoverer.discover(query, force=force)
             fail = (
                 "no open-access PDF found for that query — supply an arXiv or "
                 "open-access PDF link or upload a PDF to seed from directly"
@@ -139,9 +146,16 @@ def discover(state: PipelineState) -> dict:
                 seed = {}
 
         label = seed.get("title") or seed.get("key") or os.path.basename(path)
-        pipeline_status.add_event(f"✅ Found seed paper: {label[:60]}")
-        pipeline_status.update_progress(current_item_name=label, detail=f"Seed paper identified: {label[:60]}")
-        result = {"seed_path": path, "seed_label": label}
+        seed_paths = {path: label}
+        for extra in seed.get("additional_seeds") or []:
+            if isinstance(extra, dict) and extra.get("path") and os.path.exists(extra["path"]):
+                extra_label = extra.get("title") or extra.get("key") or os.path.basename(extra["path"])
+                seed_paths[extra["path"]] = extra_label
+
+        extra_note = f" (+{len(seed_paths) - 1} more)" if len(seed_paths) > 1 else ""
+        pipeline_status.add_event(f"✅ Found seed paper: {label[:60]}{extra_note}")
+        pipeline_status.update_progress(current_item_name=label, detail=f"Seed paper identified: {label[:60]}{extra_note}")
+        result = {"seed_path": path, "seed_label": label, "seed_paths": seed_paths}
         trace = agent0_discoverer.get_discovery_trace(query)
         if trace:
             result["discovery_trace"] = trace
@@ -157,15 +171,16 @@ def ingest_seed(state: PipelineState) -> dict:
         return {"stopped": "Pipeline stopped by user via UI"}
     _banner("ingest_seed — indexing the seed paper itself")
     label = state.get("seed_label") or os.path.basename(state.get("seed_path", "seed"))
+    seed_map = state.get("seed_paths") or {state["seed_path"]: label}
     with pipeline_status.track_stage("ingest_seed", "Indexing seed paper", current_step=2, total_steps=5):
-        pipeline_status.update_progress(current_item_name=label, detail=f"Indexing seed paper: {label[:60]}")
-        pipeline_status.add_event(f"📥 Indexing seed paper: {label[:60]}")
+        pipeline_status.update_progress(current_item_name=label, detail=f"Indexing {len(seed_map)} seed paper(s): {label[:55]}")
+        pipeline_status.add_event(f"📥 Indexing {len(seed_map)} seed paper(s): {label[:55]}")
         ingest_pdfs(
-            {state["seed_path"]: state["seed_label"]},
+            seed_map,
             workers=state.get("workers", 1),
             skip_ingested=not state.get("force", False),
         )
-        pipeline_status.add_event(f"✅ Seed paper indexed: {label[:60]}")
+        pipeline_status.add_event(f"✅ Seed paper(s) indexed: {label[:60]}")
         return {}
 
 
@@ -194,10 +209,21 @@ def fetch(state: PipelineState) -> dict:
     if pipeline_status.is_cancel_requested():
         return {"stopped": "Pipeline stopped by user via UI"}
     _banner("fetch — downloading the referenced papers (Agent 2)")
-    seed_name = os.path.basename(state["seed_path"]) if state.get("seed_path") else None
+    seed_paths_map = state.get("seed_paths") or {}
+    seed_names = [os.path.basename(p) for p in seed_paths_map.keys() if p]
+    if not seed_names and state.get("seed_path"):
+        seed_names = [os.path.basename(state["seed_path"])]
+    seed_name = seed_names[0] if seed_names else None
+    # When citation auditing is requested, never truncate the seed's bibliography
+    effective_max_papers = 0 if state.get("audit_citations") else state.get("fetch_max_papers")
     with pipeline_status.track_stage("fetch", "Fetching referenced papers", current_step=4, total_steps=5, detail="Downloading open-access reference PDFs"):
         try:
-            agent2_fetcher.fetch_papers(source_file=seed_name)
+            agent2_fetcher.fetch_papers(
+                source_file=seed_name if len(seed_names) <= 1 else None,
+                source_files=seed_names if len(seed_names) > 1 else None,
+                context_profile=state.get("context_profile"),
+                max_papers=effective_max_papers,
+            )
         except TypeError:
             agent2_fetcher.fetch_papers()
         return {}
@@ -337,6 +363,8 @@ def run(
     seed_url: str | None = None,
     seed_file: str | None = None,
     audit_citations: bool = False,
+    seed_top_k: int | None = None,
+    fetch_max_papers: int | None = None,
 ) -> int:
     # A CLI invocation starts a fresh run. A sidebar Stop that outlived the run it was
     # meant for would otherwise end this one at its first checkpoint.
@@ -368,6 +396,8 @@ def run(
                 "seed_url": seed_url,
                 "seed_file": seed_file,
                 "audit_citations": audit_citations,
+                "seed_top_k": seed_top_k,
+                "fetch_max_papers": fetch_max_papers,
             },
             config=config,
             stream_mode="values",
@@ -467,6 +497,14 @@ def main():
         "--audit-citations", action="store_true", default=False,
         help="Audit in-text citations from the seed paper against fetched references.",
     )
+    parser.add_argument(
+        "--top-k", type=int, default=None,
+        help="Number of top-ranked open-access seed papers to download during discovery.",
+    )
+    parser.add_argument(
+        "--max-papers", type=int, default=None,
+        help="Max top-ranked cited references Agent 2 should fetch (0 = unlimited; ignored under --audit-citations).",
+    )
     args = parser.parse_args()
 
     if not args.query and not args.seed_file and not args.seed_url:
@@ -475,7 +513,8 @@ def main():
     raise SystemExit(run(
         args.query, workers=args.workers, force=args.force, ask=args.ask,
         seed_url=args.seed_url, seed_file=args.seed_file,
-        audit_citations=args.audit_citations,
+        audit_citations=args.audit_citations, seed_top_k=args.top_k,
+        fetch_max_papers=args.max_papers,
     )
     )
 

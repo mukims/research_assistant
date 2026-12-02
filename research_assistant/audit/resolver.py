@@ -279,8 +279,8 @@ def _load_downloaded_manifest(manifest_path: str | None = None, pulled_dir: str 
     idx_path = os.path.join(os.path.dirname(os.path.abspath(path)), "paper_index.json")
     if os.path.exists(idx_path):
         try:
-            from research_assistant.shared.academic_apis import verify_candidate_match
             from research_assistant.shared.paper_index import PaperIndex
+            from research_assistant.shared.pdf_metadata import verify_pdf_identity
             from research_assistant.shared.source_key import pdf_key
 
             idx = PaperIndex.load(idx_path)
@@ -292,9 +292,19 @@ def _load_downloaded_manifest(manifest_path: str | None = None, pulled_dir: str 
                 resolved = idx.resolve(doc_cand)
                 if resolved is not None:
                     known_docs.add(resolved.document)
-                    # Guard against legacy pre-verification PDFs in paper_index whose title disagrees
+                    pdf_ident = {
+                        "title": resolved.title,
+                        "first_authors": list(resolved.first_authors or ()),
+                        "dois": list(resolved.dois or ()),
+                        "arxiv_ids": list(resolved.arxiv_ids or ()),
+                        "from_pdf_bytes": False,
+                    }
+                    entry["_pdf_identity"] = pdf_ident
+                    # Guard against legacy pre-verification PDFs in paper_index whose title/author disagrees
                     if entry.get("title") and resolved.title:
-                        if not verify_candidate_match(entry["title"], resolved.title, max_year_diff=4):
+                        id_ok, id_reason = verify_pdf_identity(entry, pdf_ident)
+                        if not id_ok:
+                            entry["_identity_warning"] = id_reason
                             continue
                     if resolved.document != doc_cand:
                         entry["canonical_document"] = resolved.document
@@ -324,6 +334,13 @@ def _load_downloaded_manifest(manifest_path: str | None = None, pulled_dir: str 
                         "title": p_entry.title,
                         "doi": p_entry.dois[0] if p_entry.dois else None,
                         "arxiv_id": p_entry.arxiv_ids[0] if p_entry.arxiv_ids else None,
+                        "_pdf_identity": {
+                            "title": p_entry.title,
+                            "first_authors": list(p_entry.first_authors or ()),
+                            "dois": list(p_entry.dois or ()),
+                            "arxiv_ids": list(p_entry.arxiv_ids or ()),
+                            "from_pdf_bytes": False,
+                        },
                     }
         except Exception as exc:
             logger.debug("Could not enrich manifest from %s: %s", idx_path, exc)
@@ -359,6 +376,67 @@ def _title_key(title) -> str:
     return " ".join(re.sub(r"[^a-z0-9]+", " ", re.sub(r"<[^>]+>", " ", (title or "").lower())).split())
 
 
+def _entry_matches_ref_identity(ref: dict, entry: dict) -> bool:
+    """Verify that *entry*'s underlying PDF (via paper_index metadata or on-disk header)
+    actually matches the cited reference *ref*.
+
+    Prevents judging a claim against a mis-downloaded or legacy-mismatched PDF
+    (e.g. a different paper sharing a few title words or carrying a polluted DOI).
+    """
+    if not ref or not isinstance(entry, dict):
+        return True
+
+    from research_assistant.shared.pdf_metadata import (
+        inspect_pdf_identity_cached,
+        verify_pdf_identity,
+    )
+
+    pdf_ident = entry.get("_pdf_identity")
+    path = entry.get("path")
+    if isinstance(pdf_ident, dict):
+        ok, reason = verify_pdf_identity(ref, pdf_ident)
+        if not ok and str(reason).startswith("title_mismatch") and path and os.path.isfile(path):
+            try:
+                if os.path.getsize(path) >= 200:
+                    live_ident = inspect_pdf_identity_cached(path)
+                    # Preserve cached paper_index authors if live header extraction found none
+                    if not live_ident.get("first_authors") and pdf_ident.get("first_authors"):
+                        live_ident = dict(live_ident, first_authors=list(pdf_ident["first_authors"]))
+                    ok_live, reason_live = verify_pdf_identity(ref, live_ident)
+                    if ok_live:
+                        return True
+                    reason = reason_live
+            except OSError:
+                pass
+        if not ok:
+            logger.warning(
+                "Rejected mismatched PDF %s for reference %r: %s",
+                entry.get("canonical_document") or os.path.basename(str(entry.get("path") or entry.get("key") or "")),
+                (ref.get("title") or ref.get("doi") or "")[:60],
+                reason,
+            )
+            return False
+        return True
+
+    if path and os.path.isfile(path):
+        try:
+            if os.path.getsize(path) >= 200:
+                live_ident = inspect_pdf_identity_cached(path)
+                ok, reason = verify_pdf_identity(ref, live_ident)
+                if not ok:
+                    logger.warning(
+                        "Rejected mismatched PDF %s for reference %r: %s",
+                        os.path.basename(path),
+                        (ref.get("title") or ref.get("doi") or "")[:60],
+                        reason,
+                    )
+                    return False
+        except OSError:
+            pass
+
+    return True
+
+
 def _match_downloaded_paper(ref: Optional[dict], seed_pdf_name: str, downloaded_manifest: dict) -> Optional[dict]:
     """Find downloaded paper entry matching a cited reference.
 
@@ -378,6 +456,17 @@ def _match_downloaded_paper(ref: Optional[dict], seed_pdf_name: str, downloaded_
     )
     ref_title = _title_key(ref.get("title"))
 
+    rejected_ids: set[int] = set()
+
+    def _ok_entry(entry: dict) -> bool:
+        eid = id(entry)
+        if eid in rejected_ids:
+            return False
+        if not _entry_matches_ref_identity(ref, entry):
+            rejected_ids.add(eid)
+            return False
+        return True
+
     # 1. Match by xml_id and cited_by (including multi-paper cited_refs registry)
     if ref_xml_id and seed_pdf_name:
         cref_tag = f"{seed_pdf_name}:{ref_xml_id}"
@@ -385,22 +474,27 @@ def _match_downloaded_paper(ref: Optional[dict], seed_pdf_name: str, downloaded_
             if not isinstance(entry, dict):
                 continue
             if entry.get("xml_id") == ref_xml_id and entry.get("cited_by") == seed_pdf_name:
-                return entry
+                if _ok_entry(entry):
+                    return entry
+                continue
             cited_refs = entry.get("cited_refs")
             if isinstance(cited_refs, list) and cref_tag in cited_refs:
-                return entry
+                if _ok_entry(entry):
+                    return entry
 
     # 2. Match by DOI
     if ref_doi:
         for entry in downloaded_manifest.values():
             if isinstance(entry, dict) and normalise_doi(entry.get("doi")) == ref_doi:
-                return entry
+                if _ok_entry(entry):
+                    return entry
 
     # 2b. Match by arXiv ID
     if ref_arxiv:
         arxiv_key = f"arxiv:{ref_arxiv}"
-        if isinstance(downloaded_manifest.get(arxiv_key), dict):
-            return downloaded_manifest[arxiv_key]
+        cand_arx = downloaded_manifest.get(arxiv_key)
+        if isinstance(cand_arx, dict) and _ok_entry(cand_arx):
+            return cand_arx
         for entry in downloaded_manifest.values():
             if not isinstance(entry, dict):
                 continue
@@ -410,7 +504,8 @@ def _match_downloaded_paper(ref: Optional[dict], seed_pdf_name: str, downloaded_
                 or extract_arxiv_from_text(entry.get("key"))
             )
             if ent_arxiv and ent_arxiv == ref_arxiv:
-                return entry
+                if _ok_entry(entry):
+                    return entry
 
     # 2c. Match by deterministic source_key(ref)
     s_key = source_key(ref)
@@ -419,7 +514,8 @@ def _match_downloaded_paper(ref: Optional[dict], seed_pdf_name: str, downloaded_
         cand_entry = downloaded_manifest[s_key]
         cand_doi = normalise_doi(cand_entry.get("doi"))
         if not (ref_doi and cand_doi and ref_doi != cand_doi):
-            return cand_entry
+            if _ok_entry(cand_entry):
+                return cand_entry
 
     # 3. Match by title. Exactly equal wins. Otherwise only near-equal: one title
     # inside the other with the shorter at least 80% of the longer (a subtitle, an
@@ -446,11 +542,13 @@ def _match_downloaded_paper(ref: Optional[dict], seed_pdf_name: str, downloaded_
             if not entry_title:
                 continue
             if entry_title == r_title:
-                exact.append((entry_title, entry))
+                if _ok_entry(entry):
+                    exact.append((entry_title, entry))
                 continue
             shorter, longer = sorted((entry_title, r_title), key=len)
             if len(shorter) > 10 and shorter in longer and len(shorter) >= 0.8 * len(longer):
-                near.append((entry_title, entry))
+                if _ok_entry(entry):
+                    near.append((entry_title, entry))
         for group in (exact, near):
             if group:
                 if len({t for t, _ in group}) == 1:      # one title, however many copies

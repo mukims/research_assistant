@@ -132,7 +132,8 @@ def get_lance_connection(path: Optional[str] = None):
     if lancedb is None:
         raise RuntimeError("lancedb is not installed. Please install lancedb and pyarrow.")
     target_path = path or LANCEDB_PATH
-    os.makedirs(target_path, exist_ok=True)
+    if "://" not in str(target_path):
+        os.makedirs(target_path, exist_ok=True)
     return lancedb.connect(target_path)
 
 

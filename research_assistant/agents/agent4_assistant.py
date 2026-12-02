@@ -12,15 +12,28 @@ logger = get_logger("agent4")
 
 
 @retry(max_retries=3, backoff=2.0)
-def _generate_suggestion(system_prompt, user_prompt):
+def _generate_suggestion(system_prompt, user_prompt, *, model=None, backend=None):
     """Call the LLM to generate a citation suggestion (with retry)."""
+    kw = {}
+    if model is not None:
+        kw["model"] = model
+    if backend is not None:
+        kw["backend"] = backend
     return chat([
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
-    ])
+    ], **kw)
 
 
-def suggest_citation(text, top_k=DEFAULT_TOP_K, search_resources=None, verify: bool = False):
+def suggest_citation(
+    text,
+    top_k=DEFAULT_TOP_K,
+    search_resources=None,
+    verify: bool = False,
+    *,
+    model=None,
+    backend=None,
+):
     """Retrieve context for *text* and ask the LLM to cite it.
 
     Args:
@@ -35,13 +48,17 @@ def suggest_citation(text, top_k=DEFAULT_TOP_K, search_resources=None, verify: b
     Returns:
         dict with ``suggestion`` (str), ``citations`` (list[str]), ``passages``
         (the retrieved hybrid-search hits) and ``response`` (the ChatResult or CiteResult),
-        or None when retrieval found nothing.
+        or None when *text* is empty or retrieval found nothing.
     """
+    clean_text = (text or "").strip()
+    if not clean_text:
+        return None
+
     collection, bm25, texts, metadatas = search_resources or load_search_resources()
 
-    logger.info("Searching DB for relevant context for query: '%s'", text)
+    logger.info("Searching DB for relevant context for query: '%s'", clean_text)
     results = hybrid_search(
-        text, collection, bm25, texts, metadatas, top_k=top_k, exclude_types=EXCLUDED_FROM_EVIDENCE
+        clean_text, collection, bm25, texts, metadatas, top_k=top_k, exclude_types=EXCLUDED_FROM_EVIDENCE
     )
     if not results:
         logger.info("No related passages found in the database.")
@@ -52,10 +69,11 @@ def suggest_citation(text, top_k=DEFAULT_TOP_K, search_resources=None, verify: b
 
         key_registry = {}
         res = cite_sentence(
-            text,
+            clean_text,
             (collection, bm25, texts, metadatas),
             key_registry,
             judge_gate=True,
+            prefetched_hits=results,
         )
         return {
             "suggestion": res.cited_text,
@@ -66,20 +84,25 @@ def suggest_citation(text, top_k=DEFAULT_TOP_K, search_resources=None, verify: b
             "verdicts": res.verdicts,
         }
 
-    context = ""
+    context_parts = []
     citations_pool = []
+    seen_cits = set()
     for i, r in enumerate(results):
-        meta = r["metadata"]
+        meta = r.get("metadata") or {}
         cit = meta.get("citation_source", "Unknown Citation")
         doc_name = meta.get("document", "Unknown Document")
-        if cit not in citations_pool:
+        if cit not in seen_cits:
+            seen_cits.add(cit)
             citations_pool.append(cit)
-        context += f"--- Source {i+1} : Document '{doc_name}' corresponding to citation {cit} ---\n"
-        context += r["text"] + "\n\n"
+        context_parts.append(
+            f"--- Source {i+1} : Document '{doc_name}' corresponding to citation {cit} ---\n"
+            f"{r['text']}\n\n"
+        )
+    context = "".join(context_parts)
 
     logger.info("Drafting citation suggestion…")
-    user_prompt = CITATION_SUGGESTION_USER.format(query=text, context=context)
-    result = _generate_suggestion(CITATION_SUGGESTION_SYSTEM, user_prompt)
+    user_prompt = CITATION_SUGGESTION_USER.format(query=clean_text, context=context)
+    result = _generate_suggestion(CITATION_SUGGESTION_SYSTEM, user_prompt, model=model, backend=backend)
 
     return {
         "suggestion": result.content,

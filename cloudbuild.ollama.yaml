@@ -1,0 +1,66 @@
+# Google Cloud Build configuration for Marvin's pre-baked Ollama GPU sidecar image.
+#
+# Pre-pulls Gemma 4 + embeddinggemma-2 into Artifact Registry so Cloud Run GPU
+# instances boot quickly via container image streaming without downloading
+# weights on every cold start.
+#
+# Usage (from repository root):
+#   gcloud builds submit --config cloudbuild.ollama.yaml \
+#     --substitutions=_REGION=us-central1,_AR_REPO=marvin,_OLLAMA_MODEL=gemma4:e2b
+
+substitutions:
+  _REGION: us-central1
+  _AR_REPO: marvin
+  _OLLAMA_IMAGE_NAME: marvin-ollama
+  _OLLAMA_MODEL: gemma4:e2b
+  _OLLAMA_EMBED_MODEL: embeddinggemma-2
+  _TAG: latest
+
+steps:
+  - name: gcr.io/cloud-builders/docker
+    id: pull-cache
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        docker pull "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_OLLAMA_IMAGE_NAME}:latest" || true
+
+  - name: gcr.io/cloud-builders/docker
+    id: build-ollama
+    args:
+      - build
+      - -f
+      - deploy/Dockerfile.ollama
+      - --build-arg
+      - "OLLAMA_MODEL=${_OLLAMA_MODEL}"
+      - --build-arg
+      - "OLLAMA_EMBED_MODEL=${_OLLAMA_EMBED_MODEL}"
+      - --cache-from
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_OLLAMA_IMAGE_NAME}:latest"
+      - -t
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_OLLAMA_IMAGE_NAME}:${_TAG}"
+      - -t
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_OLLAMA_IMAGE_NAME}:latest"
+      - deploy
+
+  - name: gcr.io/cloud-builders/docker
+    id: push-ollama-tag
+    args:
+      - push
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_OLLAMA_IMAGE_NAME}:${_TAG}"
+
+  - name: gcr.io/cloud-builders/docker
+    id: push-ollama-latest
+    args:
+      - push
+      - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_OLLAMA_IMAGE_NAME}:latest"
+
+images:
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_OLLAMA_IMAGE_NAME}:${_TAG}"
+  - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/${_OLLAMA_IMAGE_NAME}:latest"
+
+timeout: 2400s
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_8

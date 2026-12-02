@@ -16,6 +16,7 @@ seed paper itself is indexed, not only the papers it cites.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -57,8 +58,11 @@ from research_assistant.config import (
     SEED_PAPERS_PATH,
     SEARCH_PROVIDERS,
     SEARCH_LIMIT,
+    SEED_TOP_K,
     OPENALEX_URL,
+    OPENALEX_CONTENT_URL,
     OPENALEX_MAILTO,
+    OPENALEX_API_KEY,
     S2_API_KEY,
     S2_SEARCH_URL,
     CHAT_OLLAMA_OPTIONS,
@@ -78,7 +82,7 @@ from research_assistant.prompts import (
 from research_assistant.schemas import SeedPaper
 from research_assistant.shared import pipeline_status
 from research_assistant.shared.atomic import atomic_write_json
-from research_assistant.shared.fetch import HEADERS, download_pdf, filename_for, _is_pdf
+from research_assistant.shared.fetch import HEADERS, download_pdf, filename_for, _is_pdf, redact_api_key
 from research_assistant.shared.paper_index import PaperIndex
 import research_assistant.shared.llm as llm
 from research_assistant.shared.log import get_logger
@@ -98,43 +102,161 @@ DISCOVERY_TRACES_PATH = os.path.join(DATA_DIR, "discovery_traces.json")
 # pdf_url may be None; pick_best() skips those.
 
 
-def _search_openalex(query, limit):
-    params = {"search": query, "per_page": limit}
-    if OPENALEX_MAILTO:
-        params["mailto"] = OPENALEX_MAILTO
-    res = requests.get(
-        OPENALEX_URL,
-        params=params,
-        headers=HEADERS,
-        timeout=20,
-    )
-    res.raise_for_status()
+_DATACITE_ARXIV_DOI_RE = re.compile(
+    r"(?i)10\.48550/arxiv\.([0-9]{4}\.[0-9]{4,5}(?:v[0-9]+)?|[a-z-]+/[0-9]{7})"
+)
+
+
+def _extract_arxiv_id_from_doi(doi: str | None) -> str | None:
+    """Extract a canonical (version-stripped) arXiv ID from a DataCite arXiv DOI."""
+    if not doi:
+        return None
+    m = _DATACITE_ARXIV_DOI_RE.search(str(doi))
+    if not m:
+        return None
+    return re.sub(r"(?i)v\d+$", "", m.group(1)).lower()
+
+
+def _clean_abstract_snippet(text: str | None, max_chars: int = 450) -> str | None:
+    """Normalize whitespace and trim an abstract cleanly at a word boundary."""
+    if not text or not isinstance(text, str):
+        return None
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    cleaned = re.sub(r"(?i)^abstract\s*[:\-]\s*", "", cleaned).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= max_chars:
+        return cleaned
+    cut = cleaned[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return (cut or cleaned[:max_chars]).rstrip() + "…"
+
+
+def _reconstruct_openalex_abstract(inv_idx: dict[str, Any] | None, max_chars: int = 450) -> str | None:
+    """Reconstruct plain-text abstract from OpenAlex's abstract_inverted_index."""
+    if not isinstance(inv_idx, dict) or not inv_idx:
+        return None
+    pairs: list[tuple[int, str]] = []
+    for word, positions in inv_idx.items():
+        if not isinstance(word, str) or not isinstance(positions, list):
+            continue
+        for pos in positions:
+            if isinstance(pos, int) and pos >= 0:
+                pairs.append((pos, word))
+    if not pairs:
+        return None
+    pairs.sort(key=lambda item: item[0])
+    # Only need enough leading tokens to satisfy max_chars cleanly
+    words: list[str] = []
+    char_budget = max_chars + 80
+    total_len = 0
+    for _, w in pairs:
+        words.append(w)
+        total_len += len(w) + 1
+        if total_len >= char_budget:
+            break
+    return _clean_abstract_snippet(" ".join(words), max_chars=max_chars)
+
+
+def _parse_openalex_works(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    from research_assistant.shared.academic_apis import extract_openalex_work_id
+
+    content_base = (OPENALEX_CONTENT_URL or "https://content.openalex.org").rstrip("/")
     out = []
-    for w in res.json().get("results") or []:
+    for w in (payload or {}).get("results") or []:
         loc = w.get("best_oa_location") or w.get("primary_location") or {}
         ids = w.get("ids") or {}
-        out.append({
+        raw_doi = w.get("doi")
+        arxiv_id = _extract_arxiv_id_from_doi(raw_doi)
+        abstract = _reconstruct_openalex_abstract(w.get("abstract_inverted_index"))
+        oa_work_id = extract_openalex_work_id(w.get("id") or ids.get("openalex"))
+        has_content = w.get("has_content")
+        content_pdf_url = None
+        if OPENALEX_API_KEY and oa_work_id:
+            if not (isinstance(has_content, dict) and has_content.get("pdf") is False):
+                content_pdf_url = f"{content_base}/works/{oa_work_id}.pdf"
+
+        primary_pdf = loc.get("pdf_url") or (w.get("open_access") or {}).get("oa_url")
+        if not primary_pdf and content_pdf_url and isinstance(has_content, dict) and has_content.get("pdf") is True:
+            primary_pdf = content_pdf_url
+
+        all_pdf_urls: list[str] = []
+        for u in (loc.get("pdf_url"), content_pdf_url, (w.get("open_access") or {}).get("oa_url")):
+            if u and u not in all_pdf_urls:
+                all_pdf_urls.append(u)
+
+        rec: dict[str, Any] = {
             "title": w.get("display_name") or w.get("title"),
-            "doi": w.get("doi"),
-            "arxiv_id": None,
+            "doi": raw_doi,
+            "arxiv_id": arxiv_id,
             "pmid": (ids.get("pmid") or "").rsplit("/", 1)[-1] or None,
+            "openalex_id": oa_work_id,
             "authors": [
                 a["author"]["display_name"]
                 for a in w.get("authorships") or []
                 if a.get("author", {}).get("display_name")
             ],
             "year": w.get("publication_year"),
-            "pdf_url": loc.get("pdf_url") or (w.get("open_access") or {}).get("oa_url"),
-        })
+            "citation_count": w.get("cited_by_count"),
+            "abstract": abstract,
+            "pdf_url": primary_pdf,
+        }
+        if all_pdf_urls:
+            rec["all_pdf_urls"] = all_pdf_urls
+        out.append(rec)
     return out
 
 
-def _search_semanticscholar(query, limit, retries=4):
+def _search_openalex(query, limit, retries=3):
+    def _fetch(q_str: str) -> list[dict[str, Any]]:
+        params = {"search": q_str, "per_page": limit}
+        if OPENALEX_MAILTO:
+            params["mailto"] = OPENALEX_MAILTO
+        if OPENALEX_API_KEY:
+            params["api_key"] = OPENALEX_API_KEY
+        for attempt in range(retries):
+            try:
+                res = requests.get(
+                    OPENALEX_URL,
+                    params=params,
+                    headers=HEADERS,
+                    timeout=20,
+                )
+            except requests.RequestException as exc:
+                raise RuntimeError(f"OpenAlex request failed: {redact_api_key(str(exc))}") from None
+            if res.status_code == 429:
+                body_txt = (getattr(res, "text", "") or "")[:300]
+                if "plan upgrade required" in body_txt.lower():
+                    raise RuntimeError("OpenAlex returned HTTP 429 (Plan upgrade required)")
+                if attempt < retries - 1:
+                    wait = float(res.headers.get("Retry-After", 2 ** (attempt + 1)))
+                    logger.warning("OpenAlex rate limited; retrying in %.0fs…", wait)
+                    time.sleep(wait)
+                    continue
+            try:
+                res.raise_for_status()
+            except requests.HTTPError as exc:
+                raise RuntimeError(f"OpenAlex HTTP {res.status_code}: {redact_api_key(str(exc))}") from None
+            return _parse_openalex_works(res.json())
+        return []
+
+    out = _fetch(query)
+    if not out:
+        words = (query or "").split()
+        if len(words) >= 5:
+            shorter = " ".join(words[:3])
+            out = _fetch(shorter)
+    return out
+
+
+def _search_semanticscholar(query, limit, retries=None):
     headers = dict(HEADERS)
     if S2_API_KEY:
         headers["x-api-key"] = S2_API_KEY
+    if retries is None:
+        retries = 3 if S2_API_KEY else 2
+    max_wait = 10.0 if S2_API_KEY else 2.0
 
-    fields = "title,year,authors,externalIds,openAccessPdf"
+    fields = "title,year,authors,externalIds,openAccessPdf,citationCount,abstract"
     for attempt in range(retries):
         res = requests.get(
             S2_SEARCH_URL,
@@ -142,44 +264,49 @@ def _search_semanticscholar(query, limit, retries=4):
             headers=headers,
             timeout=20,
         )
-        # The keyless pool 429s constantly; back off on those, but not on any
-        # other HTTP error.
+        # The keyless pool 429s constantly; cap unauthenticated sleeps so discovery
+        # doesn't stall for 15s+ per iteration while arXiv & OpenAlex finish in ~1s.
         if res.status_code == 429 and attempt < retries - 1:
-            wait = float(res.headers.get("Retry-After", 2 ** (attempt + 1)))
-            logger.warning("Semantic Scholar rate limited; retrying in %.0fs…", wait)
+            try:
+                raw_wait = float(res.headers.get("Retry-After", 2 ** (attempt + 1)))
+            except (ValueError, TypeError):
+                raw_wait = float(2 ** (attempt + 1))
+            wait = min(max(0.0, raw_wait), max_wait)
+            logger.warning("Semantic Scholar rate limited; retrying in %.1fs…", wait)
             time.sleep(wait)
             continue
         res.raise_for_status()
         out = []
         for p in res.json().get("data") or []:
             ext = p.get("externalIds") or {}
+            doi_val = ext.get("DOI")
+            arx_val = ext.get("ArXiv") or _extract_arxiv_id_from_doi(doi_val)
             out.append({
                 "title": p.get("title"),
-                "doi": ext.get("DOI"),
-                "arxiv_id": ext.get("ArXiv"),
+                "doi": doi_val,
+                "arxiv_id": arx_val,
                 "pmid": str(ext["PubMed"]) if ext.get("PubMed") else None,
                 "authors": [a["name"] for a in p.get("authors") or [] if a.get("name")],
                 "year": p.get("year"),
+                "citation_count": p.get("citationCount"),
+                "abstract": _clean_abstract_snippet(p.get("abstract")),
                 "pdf_url": (p.get("openAccessPdf") or {}).get("url"),
             })
         return out
     return []
 
 
-def _search_arxiv(query, limit):
+def _parse_arxiv_entries(xml_bytes: bytes) -> list[dict[str, Any]]:
     import xml.etree.ElementTree as ET
 
-    res = requests.get(
-        "http://export.arxiv.org/api/query",
-        params={"search_query": f"all:{query}", "max_results": limit,
-                "sortBy": "relevance"},
-        headers=HEADERS,
-        timeout=20,
-    )
-    res.raise_for_status()
-    ns = {"a": "http://www.w3.org/2005/Atom"}
-    root = ET.fromstring(res.content)
+    if not xml_bytes:
+        return []
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return []
 
+    ns = {"a": "http://www.w3.org/2005/Atom"}
     out = []
     for e in root.findall("a:entry", ns):
         raw_id = (e.findtext("a:id", "", ns) or "").rsplit("/abs/", 1)[-1]
@@ -199,8 +326,45 @@ def _search_arxiv(query, limit):
             "pmid": None,
             "authors": [a.findtext("a:name", "", ns) for a in e.findall("a:author", ns)],
             "year": (e.findtext("a:published", "", ns) or "")[:4] or None,
+            "abstract": _clean_abstract_snippet(e.findtext("a:summary", "", ns)),
             "pdf_url": pdf,
         })
+    return out
+
+
+def _format_arxiv_search_query(query: str) -> tuple[str, str | None]:
+    """Return (conjunctive_search_query, broad_fallback_search_query_or_None)."""
+    raw_tokens = re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", query or "")
+    terms = [t for t in raw_tokens if t.upper() not in {"AND", "OR", "ANDNOT"}]
+    if len(terms) >= 2:
+        conjunctive = " AND ".join(f"all:{t}" for t in terms)
+        broad = f"all:{' '.join(terms)}" if len(terms) >= 3 else None
+        return conjunctive, broad
+    return f"all:{query}", None
+
+
+def _search_arxiv(query, limit):
+    def _fetch(sq: str) -> list[dict[str, Any]]:
+        res = requests.get(
+            "http://export.arxiv.org/api/query",
+            params={"search_query": sq, "max_results": limit, "sortBy": "relevance"},
+            headers=HEADERS,
+            timeout=20,
+        )
+        res.raise_for_status()
+        return _parse_arxiv_entries(res.content)
+
+    primary_sq, broad_sq = _format_arxiv_search_query(query)
+    out = _fetch(primary_sq)
+    if len(out) < min(3, limit) and broad_sq:
+        seen = {c.get("arxiv_id") or c.get("title") for c in out}
+        for cand in _fetch(broad_sq):
+            ident = cand.get("arxiv_id") or cand.get("title")
+            if ident not in seen:
+                seen.add(ident)
+                out.append(cand)
+                if len(out) >= limit:
+                    break
     return out
 
 
@@ -281,20 +445,28 @@ DOMAINS_TAXONOMY: dict[str, list[str]] = {
 }
 DEFAULT_DOMAIN = "General Physics & Physical Sciences"
 
-_HEURISTIC_STOPWORDS = frozenset("""
-a about above after again against all also am an and any are aren't as at be because
-been before being below between both but by can cannot could couldn't did didn't do does
-doesn't doing don't down during each few for from further had hadn't has hasn't have
-haven't having he he'd he'll he's her here here's hers herself him himself his how
-how's i i'd i'll i'm i've if in into is isn't it it's its itself let's me more most
-mustn't my myself no nor not of off on once only or other ought our ours ourselves
-out over own same shan't she she'd she'll she's should shouldn't so some such than
-that that's the their theirs them themselves then there there's these they they'd
-they'll they're they've this those through to too under until up very was wasn't we
-we'd we'll we're we've were weren't what what's when when's where where's which while
-who who's whom why why's with won't would wouldn't you you'd you'll you're you've
-investigation study analysis approach method research paper based using towards
+# Closed-class English grammar words ONLY (articles, prepositions, pronouns,
+# conjunctions, auxiliaries). Contains zero domain nouns, verbs, or adjectives,
+# and is used solely when synthesizing fallback tokens without an active LLM.
+_FUNCTION_WORDS = frozenset("""
+a about above across after again against all along also am among an and any are
+aren't around as at be because been before behind being below beneath beside
+between beyond both but by can cannot could couldn't did didn't do does doesn't
+doing don't down during each either except few for from further had hadn't has
+hasn't have haven't having he he'd he'll he's her here here's hers herself him
+himself his how how's i i'd i'll i'm i've if in inside into is isn't it it's
+its itself let's many may me might more most must mustn't my myself near
+neither no none nor not of off on once only onto or other ought our ours
+ourselves out outside over own same several shall shan't she she'd she'll she's
+should shouldn't since so some such than that that's the their theirs them
+themselves then there there's these they they'd they'll they're they've this
+those through throughout to too towards under until up upon us very via was
+wasn't we we'd we'll we're we've were weren't what whatever what's when when's
+where where's whether which while who whoever whom whose why why's will with
+within without won't would wouldn't you you'd you'll your you're yours yourself
+yourselves you've
 """.split())
+_HEURISTIC_STOPWORDS = _FUNCTION_WORDS
 
 VALID_PAPER_TYPES = {
     "foundational_theory",
@@ -306,6 +478,94 @@ VALID_PAPER_TYPES = {
     "breakthrough",
     "benchmark",
 }
+
+
+def _token_stem(word: str) -> str:
+    low = word.lower()
+    if low == "novelty":
+        return "novel"
+    if low.startswith("generat") and len(low) >= 8:
+        return "generat"
+    if len(low) >= 7 and low.endswith("icity"):
+        return low[:-3]
+    if len(low) >= 5 and low.endswith("ies"):
+        return low[:-3] + "y"
+    if len(low) >= 4 and low.endswith("s") and not low.endswith("ss"):
+        return low[:-1]
+    return low
+
+
+def _matches_contiguous_initials(candidate: str, tokens: list[str]) -> bool:
+    acr = candidate.lower().rstrip("s") if len(candidate) >= 3 else candidate.lower()
+    if not (2 <= len(acr) <= 6 and acr.isalpha()):
+        return False
+    n = len(acr)
+    if len(tokens) < n:
+        return False
+    for i in range(len(tokens) - n + 1):
+        initials = "".join(t[0].lower() for t in tokens[i : i + n] if t)
+        if initials == acr:
+            return True
+    return False
+
+
+def _token_matches_any(tok: str, existing: list[str]) -> bool:
+    stem = _token_stem(tok)
+    for ex in existing:
+        if _token_stem(ex) == stem:
+            return True
+    if _matches_contiguous_initials(tok, existing):
+        return True
+    return False
+
+
+def _sanitize_llm_query(text: str, max_words: int = 6) -> str:
+    """Lightly sanitize an LLM-authored search query without stripping any domain or
+    content words chosen by the agent."""
+    if not text or not str(text).strip():
+        return ""
+    s = str(text).strip()
+    s = re.sub(r"(?<=\w)\s+\([A-Za-z0-9\-]{2,12}\)", " ", s)
+    s = re.sub(r"([A-Za-z])'s\b", r"\1s", s)
+    raw_tokens = re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", s)
+    out: list[str] = []
+    for tok in raw_tokens:
+        if tok.lower() in {"and", "or", "the", "a", "an"}:
+            continue
+        if _token_matches_any(tok, out):
+            continue
+        out.append(tok)
+        if len(out) >= max_words:
+            break
+    return " ".join(out)
+
+
+def _extract_query_tokens(text: str) -> list[str]:
+    """Extract non-function-word tokens for offline fallback synthesis, preserving all
+    domain nouns, verbs, symbols, and >=2-char technical identifiers (e.g. pH, Fe, 3D)."""
+    if not text or not str(text).strip():
+        return []
+    s = str(text).strip()
+    s = re.sub(r"(?<=\w)\s+\([A-Za-z0-9\-]{2,12}\)", " ", s)
+    s = re.sub(r"([A-Za-z])'s\b", r"\1s", s)
+    raw_tokens = re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", s)
+
+    out: list[str] = []
+    for tok in raw_tokens:
+        if tok.lower() in _FUNCTION_WORDS:
+            continue
+        if len(tok) < 2:
+            continue
+        if _token_matches_any(tok, out):
+            continue
+        out.append(tok)
+    return out
+
+
+def _clean_search_query(text: str, max_words: int = 5) -> str:
+    """Clean a fallback search string removing only closed-class English function words."""
+    tokens = _extract_query_tokens(text)
+    return " ".join(tokens[:max_words])
 
 
 def _extract_json_text(text: str) -> str:
@@ -331,8 +591,56 @@ def _extract_json_text(text: str) -> str:
     return cleaned
 
 
+_FACET_SPLIT_RE = re.compile(
+    r"\b(?:applied\s+to|in|for|with|on|via|through|across|between|and|over|into|towards)\b",
+    re.IGNORECASE,
+)
+
+
+def _split_query_clauses(text: str) -> list[list[str]]:
+    """Emergency fallback splitter when no LLM is reachable: splits a concise query on
+    closed-class relational prepositions/conjunctions without touching domain nouns."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    parts = _FACET_SPLIT_RE.split(raw) if len(raw.split()) <= 12 else [raw]
+    clauses: list[list[str]] = []
+    seen_clause_stems: list[set[str]] = []
+    for part in parts:
+        toks = _extract_query_tokens(part)
+        if not toks:
+            continue
+        stems = {_token_stem(t) for t in toks}
+        if any(stems <= prev for prev in seen_clause_stems):
+            continue
+        clauses.append(toks)
+        seen_clause_stems.append(stems)
+    return clauses
+
+
+def _sanitize_required_facets(raw_facets: Any, fallback_facets: list[list[str]]) -> list[list[str]]:
+    """Normalize LLM-provided required_facets into a list of 1-3 non-empty string lists."""
+    if not isinstance(raw_facets, list) or not raw_facets:
+        return fallback_facets
+    pillars: list[list[str]] = []
+    if all(isinstance(x, str) for x in raw_facets):
+        for s in raw_facets[:3]:
+            val = s.strip()
+            if val:
+                pillars.append([val])
+    else:
+        for group in raw_facets[:4]:
+            if isinstance(group, list):
+                terms = [str(t).strip() for t in group if t and str(t).strip()]
+                if terms:
+                    pillars.append(terms[:5])
+            elif isinstance(group, str) and group.strip():
+                pillars.append([group.strip()])
+    return pillars if pillars else fallback_facets
+
+
 def _heuristic_context(query: str) -> dict[str, Any]:
-    """Deterministically synthesize a complete ContextProfile from query."""
+    """Deterministically synthesize a fallback ContextProfile when no LLM is reachable."""
     raw = (query or "").strip()
     clean = re.sub(r"\s+", " ", re.sub(r"[^\w\s\-]", " ", raw)).strip()
     if not clean:
@@ -348,37 +656,57 @@ def _heuristic_context(query: str) -> dict[str, Any]:
     best_domain = max(domain_scores.items(), key=lambda x: x[1])
     primary_domain = best_domain[0] if best_domain[1] > 0 else DEFAULT_DOMAIN
 
-    # 2. Extract content tokens and bigrams
+    # 2. Extract distinct query clauses, content tokens, and non-redundant bigrams
+    clauses = _split_query_clauses(clean)
+    clause_phrases = [" ".join(cl[:3]) for cl in clauses if cl]
+    required_facets = [[p] for p in clause_phrases] if clause_phrases else [[clean]]
+
     words = re.findall(r"[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*", clean)
-    content_words = [w for w in words if w.lower() not in _HEURISTIC_STOPWORDS and len(w) >= 3]
+    content_words = [
+        w for w in words
+        if w.lower() not in _FUNCTION_WORDS and len(w) >= 2
+    ]
 
     tokens = clean.split()
     bigrams = [
         f"{tokens[i]} {tokens[i+1]}"
         for i in range(len(tokens) - 1)
-        if tokens[i].lower() not in _HEURISTIC_STOPWORDS
-        and tokens[i+1].lower() not in _HEURISTIC_STOPWORDS
-        and len(tokens[i]) >= 3 and len(tokens[i+1]) >= 3
+        if tokens[i].lower() not in _FUNCTION_WORDS
+        and tokens[i+1].lower() not in _FUNCTION_WORDS
+        and len(tokens[i]) >= 2 and len(tokens[i+1]) >= 2
     ]
 
-    # 3. Key concepts
+    # 3. Key concepts (one balanced entry per clause first; avoid redundant single-word copies)
     key_concepts: list[str] = []
-    for b in bigrams:
-        if b.lower() not in [k.lower() for k in key_concepts]:
-            key_concepts.append(b)
+    covered_stems: set[str] = set()
+    for phrase in clause_phrases + bigrams:
+        p_stems = {_token_stem(w) for w in _extract_query_tokens(phrase)}
+        if not p_stems or (covered_stems and p_stems <= covered_stems):
+            continue
+        key_concepts.append(phrase)
+        covered_stems.update(p_stems)
     for w in content_words:
-        if w.lower() not in [k.lower() for k in key_concepts]:
+        st = _token_stem(w)
+        if st not in covered_stems:
             key_concepts.append(w)
+            covered_stems.add(st)
     if not key_concepts:
         key_concepts = [clean, "theoretical foundations", "experimental methodology"]
     key_concepts = key_concepts[:6]
+    fallback_pads = [f"{clean} principles", "theoretical foundations", "experimental methodology"]
+    pad_idx = 0
     while len(key_concepts) < 3:
-        key_concepts.append(f"{clean} principles")
+        key_concepts.append(fallback_pads[pad_idx % len(fallback_pads)])
+        pad_idx += 1
 
     # 4. Subtopics
-    subtopics = [b.title() for b in bigrams]
-    for w in content_words:
-        subtopics.append(f"{w.title()} Dynamics")
+    subtopics = [p.title() for p in clause_phrases]
+    for b in bigrams:
+        if b.title() not in subtopics:
+            subtopics.append(b.title())
+    if len(subtopics) < 2:
+        for w in content_words:
+            subtopics.append(f"{w.title()} Dynamics")
     subtopics = list(dict.fromkeys(subtopics))[:4]
     if len(subtopics) < 2:
         subtopics.extend([f"{clean.title()} Theory", f"{clean.title()} Applications"])
@@ -413,11 +741,14 @@ def _heuristic_context(query: str) -> dict[str, Any]:
     )
 
     return {
+        "raw_query": raw,
         "core_problem": core_problem,
         "primary_domain": primary_domain,
         "subtopics": subtopics,
         "key_concepts": key_concepts,
         "synonyms": synonyms,
+        "required_facets": required_facets,
+        "initial_query": "",
         "seed_criteria": seed_criteria,
         "ideal_paper_type": ideal_paper_type,
     }
@@ -467,6 +798,16 @@ def _sanitize_and_merge_context(raw_dict: Any, fallback: dict[str, Any]) -> dict
     else:
         synonyms = fallback["synonyms"]
 
+    rf_raw = norm.get("required_facets") or norm.get("facets") or norm.get("pillars")
+    required_facets = _sanitize_required_facets(rf_raw, fallback.get("required_facets", []))
+
+    iq_raw = norm.get("initial_query") or norm.get("search_query")
+    initial_query = (
+        _sanitize_llm_query(iq_raw, max_words=6)
+        if isinstance(iq_raw, str) and iq_raw.strip()
+        else fallback.get("initial_query", "")
+    )
+
     sc = norm.get("seed_criteria") or norm.get("criteria")
     seed_criteria = _as_str(sc, fallback["seed_criteria"])
 
@@ -475,11 +816,14 @@ def _sanitize_and_merge_context(raw_dict: Any, fallback: dict[str, Any]) -> dict
     ideal_paper_type = ipt_str if ipt_str in VALID_PAPER_TYPES else fallback["ideal_paper_type"]
 
     return {
+        "raw_query": fallback.get("raw_query", ""),
         "core_problem": core_problem,
         "primary_domain": primary_domain,
         "subtopics": subtopics,
         "key_concepts": key_concepts,
         "synonyms": synonyms,
+        "required_facets": required_facets,
+        "initial_query": initial_query,
         "seed_criteria": seed_criteria,
         "ideal_paper_type": ideal_paper_type,
     }
@@ -547,30 +891,47 @@ class CandidatePool:
         self._candidates: dict[str, dict[str, Any]] = {}
         self._aliases: dict[str, str] = {}
 
-    def _make_keys(self, cand: dict[str, Any]) -> tuple[str | None, list[str]]:
-        keys = []
+    @staticmethod
+    def _parse_year(val: Any) -> int | None:
+        if val is None:
+            return None
+        try:
+            y = int(str(val).strip()[:4])
+            return y if 1800 <= y <= 2100 else None
+        except (ValueError, TypeError):
+            return None
+
+    def _make_keys(self, cand: dict[str, Any]) -> tuple[str | None, list[str], list[str]]:
+        """Return (primary_key, strong_keys, fuzzy_title_keys).
+
+        *strong_keys* match unconditionally (DOI, arXiv ID, PMID, exact title+author+year).
+        *fuzzy_title_keys* merge preprint <-> published journal versions across a 0-3 year lag.
+        """
+        strong: list[str] = []
+        fuzzy: list[str] = []
         # 1. DOI
         doi = cand.get("doi")
+        inferred_arx = _extract_arxiv_id_from_doi(doi)
         if doi:
             clean_doi = normalise_doi(doi) or str(doi).strip().lower()
             if clean_doi:
-                keys.append(f"doi:{clean_doi}")
+                strong.append(f"doi:{clean_doi}")
 
-        # 2. arXiv ID
-        arx = cand.get("arxiv_id")
+        # 2. arXiv ID (explicit or extracted from DataCite 10.48550/arxiv.* DOI)
+        arx = cand.get("arxiv_id") or inferred_arx
         if arx:
             clean_arx = re.sub(r"(?i)^arxiv:\s*", "", str(arx).strip()).split("v")[0].lower()
             if clean_arx:
-                keys.append(f"arxiv:{clean_arx}")
+                strong.append(f"arxiv:{clean_arx}")
 
         # 3. PMID
         pmid = cand.get("pmid")
         if pmid:
             clean_pmid = str(pmid).strip()
             if clean_pmid:
-                keys.append(f"pmid:{clean_pmid}")
+                strong.append(f"pmid:{clean_pmid}")
 
-        # 4. Title Hash
+        # 4. Title Hashes (exact title+author+year, plus year-agnostic preprint/journal aliases)
         title = cand.get("title")
         if title:
             authors = cand.get("authors") or []
@@ -578,33 +939,60 @@ class CandidatePool:
             year = str(cand.get("year") or "")
             folded = _fold_title(title)
             if folded:
-                keys.append(_hash("title", f"{folded}|{auth.lower()}|{year}"))
+                strong.append(_hash("title", f"{folded}|{auth.lower()}|{year}"))
+                folded_words = folded.split()
+                if auth and len(folded) >= 12 and len(folded_words) >= 2:
+                    fuzzy.append(_hash("title_auth", f"{folded}|{auth.lower()}"))
+                if len(folded) >= 24 and len(folded_words) >= 4:
+                    fuzzy.append(_hash("title_only", folded))
 
-        if not keys:
+        if not strong:
             sk = source_key(cand)
             if sk:
-                keys.append(sk)
+                strong.append(sk)
 
-        primary = keys[0] if keys else None
-        return primary, keys
+        primary = strong[0] if strong else None
+        return primary, strong, fuzzy
 
     def add(self, cand: dict[str, Any], provider: str = "unknown", iteration: int = 1) -> bool:
-        primary, keys = self._make_keys(cand)
+        primary, strong_keys, fuzzy_keys = self._make_keys(cand)
         if not primary:
             return False
 
+        inferred_arx = _extract_arxiv_id_from_doi(cand.get("doi"))
+        cand_arx = cand.get("arxiv_id") or inferred_arx
+
         matched_canonical = None
-        for k in keys:
+        for k in strong_keys:
             if k in self._aliases:
                 matched_canonical = self._aliases[k]
                 break
 
+        if matched_canonical is None and fuzzy_keys:
+            cand_year = self._parse_year(cand.get("year"))
+            for k in fuzzy_keys:
+                canon = self._aliases.get(k)
+                if canon and canon in self._candidates:
+                    existing = self._candidates[canon]
+                    rec_year = self._parse_year(existing.get("year"))
+                    # Preprint -> journal lag is typically 0-3 years; avoid merging unrelated decades
+                    if cand_year is not None and rec_year is not None and abs(cand_year - rec_year) > 3:
+                        continue
+                    matched_canonical = canon
+                    break
+
+        all_keys = strong_keys + fuzzy_keys
         if matched_canonical and matched_canonical in self._candidates:
             rec = self._candidates[matched_canonical]
-            if cand.get("doi") and not rec.get("doi"):
-                rec["doi"] = cand["doi"]
-            if cand.get("arxiv_id") and not rec.get("arxiv_id"):
-                rec["arxiv_id"] = cand["arxiv_id"]
+            in_doi = cand.get("doi")
+            if in_doi:
+                # Prefer a publisher DOI over a DataCite arXiv DOI (10.48550/arxiv.*)
+                if not rec.get("doi") or (
+                    _extract_arxiv_id_from_doi(rec.get("doi")) and not _extract_arxiv_id_from_doi(in_doi)
+                ):
+                    rec["doi"] = in_doi
+            if cand_arx and not rec.get("arxiv_id"):
+                rec["arxiv_id"] = cand_arx
             if cand.get("pmid") and not rec.get("pmid"):
                 rec["pmid"] = cand["pmid"]
             if cand.get("pdf_url"):
@@ -613,30 +1001,50 @@ class CandidatePool:
                 rec.setdefault("all_pdf_urls", [])
                 if cand["pdf_url"] not in rec["all_pdf_urls"]:
                     rec["all_pdf_urls"].append(cand["pdf_url"])
+            for extra_u in (cand.get("all_pdf_urls") or []):
+                if extra_u:
+                    rec.setdefault("all_pdf_urls", [])
+                    if extra_u not in rec["all_pdf_urls"]:
+                        rec["all_pdf_urls"].append(extra_u)
             if cand.get("authors") and len(cand["authors"]) > len(rec.get("authors", [])):
                 rec["authors"] = cand["authors"]
             if cand.get("year") and not rec.get("year"):
                 rec["year"] = cand["year"]
+            if cand.get("abstract") and len(str(cand["abstract"])) > len(str(rec.get("abstract") or "")):
+                rec["abstract"] = cand["abstract"]
+            if cand.get("citation_count") is not None:
+                try:
+                    c_cites = int(cand["citation_count"])
+                    r_cites = int(rec["citation_count"]) if rec.get("citation_count") is not None else -1
+                    if c_cites > r_cites:
+                        rec["citation_count"] = c_cites
+                except (ValueError, TypeError):
+                    pass
 
             rec.setdefault("providers_seen", set()).add(provider)
             rec.setdefault("iterations_seen", set()).add(iteration)
             rec["hit_count"] = rec.get("hit_count", 1) + 1
             rec["occurrence_count"] = rec["hit_count"]
 
-            for k in keys:
+            for k in all_keys:
                 self._aliases[k] = matched_canonical
             return False
 
         rec = dict(cand)
+        if cand_arx and not rec.get("arxiv_id"):
+            rec["arxiv_id"] = cand_arx
         rec["canonical_key"] = primary
         rec["providers_seen"] = {provider}
         rec["iterations_seen"] = {iteration}
         rec["hit_count"] = 1
         rec["occurrence_count"] = 1
-        rec["all_pdf_urls"] = [cand["pdf_url"]] if cand.get("pdf_url") else []
+        base_urls = list(cand.get("all_pdf_urls") or [])
+        if cand.get("pdf_url") and cand["pdf_url"] not in base_urls:
+            base_urls.insert(0, cand["pdf_url"])
+        rec["all_pdf_urls"] = base_urls
 
         self._candidates[primary] = rec
-        for k in keys:
+        for k in all_keys:
             self._aliases[k] = primary
         return True
 
@@ -660,75 +1068,277 @@ def deduplicate_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, A
 # ─── Adaptive 3-Stage Iterative Search (Requirement R2) ─────────────────────
 
 def _construct_initial_query(context_profile: dict[str, Any]) -> str:
-    core = context_profile.get("core_problem") or ""
-    clean_core = re.sub(r"[^\w\s\-]", " ", core)
-    words = [w for w in clean_core.split() if w.lower() not in _HEURISTIC_STOPWORDS and len(w) >= 3]
-    if words:
-        return " ".join(words[:5])
-    concepts = context_profile.get("key_concepts") or []
-    if concepts:
-        c_words = [w for w in " ".join(concepts).split() if w.lower() not in _HEURISTIC_STOPWORDS and len(w) >= 3]
-        return " ".join(c_words[:5])
-    domain = context_profile.get("primary_domain") or "scientific research"
-    return domain
+    """Build Iteration 1's baseline query: trust the LLM's explicit initial_query first,
+    then synthesize from required_facets / key_concepts when offline."""
+    raw_q = str(context_profile.get("raw_query") or "").strip()
+    core = str(context_profile.get("core_problem") or "").strip()
+    concepts = [str(c) for c in (context_profile.get("key_concepts") or []) if c and str(c).strip()]
+    subtopics = [str(s) for s in (context_profile.get("subtopics") or []) if s and str(s).strip()]
+    req_facets = context_profile.get("required_facets") or []
+
+    # Priority 1: Trust the LLM's explicit initial_query without stripping content words
+    init_q = _sanitize_llm_query(str(context_profile.get("initial_query") or ""), max_words=6)
+    if init_q and len(init_q.split()) >= 2:
+        return init_q
+
+    # Priority 2: Span LLM-extracted required_facets if multiple pillars exist
+    if isinstance(req_facets, list) and len(req_facets) >= 2:
+        facet_tokens: list[str] = []
+        per_pillar = max(2, 5 // len(req_facets))
+        for pillar in req_facets:
+            first_term = pillar[0] if isinstance(pillar, list) and pillar else (pillar if isinstance(pillar, str) else "")
+            for tok in _extract_query_tokens(str(first_term))[:per_pillar]:
+                if not _token_matches_any(tok, facet_tokens):
+                    facet_tokens.append(tok)
+                    if len(facet_tokens) >= 5:
+                        break
+            if len(facet_tokens) >= 5:
+                break
+        if len(facet_tokens) >= 2:
+            return " ".join(facet_tokens[:5])
+
+    # Priority 3: Synthesize from key_concepts[0] + raw_query / core_problem tokens
+    anchor_tokens = _extract_query_tokens(raw_q) if raw_q else _extract_query_tokens(core)
+    c0_tokens = _extract_query_tokens(concepts[0]) if concepts else []
+    extra_anchor = [t for t in anchor_tokens if not _token_matches_any(t, c0_tokens)]
+
+    if c0_tokens and extra_anchor:
+        if len(c0_tokens) + len(extra_anchor[:3]) <= 5:
+            tokens = list(c0_tokens) + extra_anchor[:3]
+        else:
+            tokens = list(c0_tokens[:2]) + extra_anchor[:3]
+    elif c0_tokens:
+        tokens = list(c0_tokens[:5])
+    else:
+        tokens = list(anchor_tokens[:5])
+
+    if len(tokens) < 4:
+        for phrase in concepts[1:] + subtopics[:2]:
+            for tok in _extract_query_tokens(phrase):
+                if not _token_matches_any(tok, tokens):
+                    tokens.append(tok)
+                    if len(tokens) >= 5:
+                        break
+            if len(tokens) >= 4:
+                break
+
+    if tokens:
+        return " ".join(tokens[:5])
+
+    domain = _clean_search_query(str(context_profile.get("primary_domain") or ""), max_words=4)
+    return domain or "scientific research"
+
+
+def _flatten_synonyms(synonyms: Any) -> list[str]:
+    if isinstance(synonyms, dict):
+        return [str(item) for sub in synonyms.values() if isinstance(sub, (list, tuple, set)) for item in sub if item]
+    if isinstance(synonyms, list):
+        return [str(x) for x in synonyms if x]
+    if isinstance(synonyms, str) and synonyms.strip():
+        return [s.strip() for s in synonyms.split(",") if s.strip()]
+    return []
+
+
+def _multi_facet_anchor(context_profile: dict[str, Any], max_words: int = 4) -> str:
+    """Return a concise keyword string spanning all distinct pillars (from required_facets
+    when provided by the LLM, else emergency preposition-split clauses)."""
+    req_facets = context_profile.get("required_facets") or []
+    if isinstance(req_facets, list) and len(req_facets) >= 2:
+        per_pillar = max(1, max_words // len(req_facets))
+        picked: list[str] = []
+        for pillar in req_facets:
+            first_term = pillar[0] if isinstance(pillar, list) and pillar else (pillar if isinstance(pillar, str) else "")
+            for tok in _extract_query_tokens(str(first_term))[:per_pillar]:
+                if not _token_matches_any(tok, picked):
+                    picked.append(tok)
+                    if len(picked) >= max_words:
+                        break
+            if len(picked) >= max_words:
+                break
+        if picked:
+            return " ".join(picked[:max_words])
+
+    raw_q = str(context_profile.get("raw_query") or "").strip()
+    core_p = str(context_profile.get("core_problem") or "").strip()
+    clauses = _split_query_clauses(raw_q or core_p)
+    if len(clauses) >= 2:
+        per_clause = max(1, max_words // len(clauses))
+        picked = []
+        for cl in clauses:
+            for tok in cl[:per_clause]:
+                if not _token_matches_any(tok, picked):
+                    picked.append(tok)
+                    if len(picked) >= max_words:
+                        break
+            if len(picked) >= max_words:
+                break
+        if picked:
+            return " ".join(picked[:max_words])
+    return _clean_search_query(raw_q or core_p, max_words=max_words)
 
 
 def _fallback_query_iter2(context_profile: dict[str, Any]) -> str:
-    subtopics = context_profile.get("subtopics") or []
-    synonyms = context_profile.get("synonyms") or []
-    if isinstance(synonyms, dict):
-        syn_list = [item for sub in synonyms.values() for item in sub]
-    else:
-        syn_list = synonyms
-    if subtopics and syn_list:
+    subtopics = [str(s) for s in (context_profile.get("subtopics") or []) if s and str(s).strip()]
+    syn_list = _flatten_synonyms(context_profile.get("synonyms"))
+    domain = str(context_profile.get("primary_domain") or "physics").strip() or "physics"
+    facet_anchor = _multi_facet_anchor(context_profile, max_words=3)
+    if facet_anchor and syn_list:
+        cand = f"{facet_anchor} {syn_list[0]}"
+    elif facet_anchor and subtopics:
+        cand = f"{facet_anchor} {' '.join(subtopics[:2])}"
+    elif subtopics and syn_list:
         cand = f"{subtopics[0]} {syn_list[0]}"
     elif subtopics:
         cand = f"{subtopics[0]} mechanism"
     else:
-        cand = context_profile.get("primary_domain", "physics") + " review"
+        cand = f"{domain} review"
+    cleaned = _clean_search_query(cand, max_words=5)
+    if cleaned:
+        return cleaned
     clean = re.sub(r"[^\w\s\-]", " ", cand)
-    return " ".join(clean.split()[:5])
+    return " ".join(clean.split()[:5]) or "physics review"
 
 
 def _fallback_query_iter3(context_profile: dict[str, Any]) -> str:
-    ideal = (context_profile.get("ideal_paper_type") or "").lower()
-    concepts = context_profile.get("key_concepts") or []
-    core = concepts[0] if concepts else (context_profile.get("primary_domain") or "research")
+    ideal = str(context_profile.get("ideal_paper_type") or "").lower()
+    concepts = [str(c) for c in (context_profile.get("key_concepts") or []) if c and str(c).strip()]
+    domain = str(context_profile.get("primary_domain") or "research").strip() or "research"
+    facet_anchor = _multi_facet_anchor(context_profile, max_words=4)
+    core = facet_anchor or (concepts[0] if concepts else domain)
     if "survey" in ideal or "review" in ideal:
-        mod = "survey review progress"
+        mod = "survey review"
     elif "benchmark" in ideal or "dataset" in ideal:
-        mod = "benchmark comparative analysis"
+        mod = "benchmark"
     elif "experimental" in ideal or "breakthrough" in ideal:
-        mod = "experimental demonstration breakthrough"
+        mod = "experimental"
     else:
-        mod = "foundational theoretical principles"
+        mod = "foundational theory"
     cand = f"{core} {mod}"
+    cleaned = _clean_search_query(cand, max_words=5)
+    if cleaned:
+        return cleaned
     clean = re.sub(r"[^\w\s\-]", " ", cand)
-    return " ".join(clean.split()[:5])
+    return " ".join(clean.split()[:5]) or "foundational research"
+
+
+def _query_stem_set(query: str) -> set[str]:
+    tokens = re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", (query or "").lower())
+    return {_token_stem(t) for t in tokens if t and t not in _FUNCTION_WORDS}
+
+
+def _is_duplicate_query(candidate: str, prior_queries: list[str]) -> bool:
+    cand_stems = _query_stem_set(candidate)
+    if not cand_stems:
+        return True
+    for pq in prior_queries:
+        p_stems = _query_stem_set(pq)
+        if not p_stems:
+            continue
+        if cand_stems == p_stems:
+            return True
+        jaccard = len(cand_stems & p_stems) / len(cand_stems | p_stems)
+        if jaccard >= 0.80:
+            return True
+    return False
+
+
+def _diversify_query(context_profile: dict[str, Any], prior_queries: list[str], iter_idx: int) -> str:
+    """Synthesize a non-duplicate query from unused concepts, subtopics, and synonyms
+    while retaining multi-facet subject anchors."""
+    concepts = [str(c) for c in (context_profile.get("key_concepts") or []) if c and str(c).strip()]
+    subtopics = [str(s) for s in (context_profile.get("subtopics") or []) if s and str(s).strip()]
+    syn_list = _flatten_synonyms(context_profile.get("synonyms"))
+    anchor_str = _multi_facet_anchor(context_profile, max_words=3)
+
+    candidates_to_try = []
+    if iter_idx == 2:
+        candidates_to_try.append(_fallback_query_iter2(context_profile))
+        for item in syn_list + subtopics[1:] + concepts[1:]:
+            candidates_to_try.append(_clean_search_query(f"{anchor_str} {item}", max_words=5))
+    else:
+        candidates_to_try.append(_fallback_query_iter3(context_profile))
+        for item in concepts[1:] + syn_list[1:] + subtopics:
+            candidates_to_try.append(_clean_search_query(f"{anchor_str} {item} review", max_words=5))
+            candidates_to_try.append(_clean_search_query(f"{anchor_str} {item} benchmark", max_words=5))
+
+    for cand in candidates_to_try:
+        if cand and not _is_duplicate_query(cand, prior_queries):
+            return cand
+
+    base = anchor_str or _clean_search_query(str(context_profile.get("primary_domain") or "science"), max_words=3)
+    suffix = "mechanisms dynamics" if iter_idx == 2 else "review benchmark"
+    return _clean_search_query(f"{base} {suffix}", max_words=5) or f"{base} {suffix}"
+
+
+_PREAMBLE_QUERY_LABEL_RE = re.compile(
+    r"(?i)^(?:sure|certainly|of\s+course|okay|alright|hello|here|the|a|an|"
+    r"refined|final|targeted|academic|new|search|suggested|next|updated|\s|[!.,\-])*"
+    r"\bquery\s*:\s*(.*)$"
+)
+_CHATTER_LINE_RE = re.compile(
+    r"(?i)^(?:sure|certainly|of\s+course|here\s+is|here's|below\s+is|i\s+suggest|i\s+recommend)\b.*[:!.]\s*$"
+)
 
 
 def _parse_refined_query(content: str, fallback_query: str) -> tuple[str, str, str]:
     if not content or not content.strip():
         return fallback_query, "", "LLM empty response; used fallback."
-    cleaned = _extract_json_text(content)
+
+    raw_stripped = content.strip()
+    cleaned = _extract_json_text(raw_stripped)
     try:
         data = json.loads(cleaned)
         if isinstance(data, dict):
             q = data.get("refined_query") or data.get("query")
             gap = data.get("gap_analysis") or data.get("pool_evaluation") or ""
             if q and str(q).strip():
-                clean_q = re.sub(r"[^\w\s\-]", " ", str(q))
-                clean_q = " ".join(clean_q.split()[:6])
-                return clean_q, str(gap), "LLM refined query."
+                clean_q = _sanitize_llm_query(str(q), max_words=6)
+                if clean_q:
+                    return clean_q, str(gap), "LLM refined query."
     except Exception:
         pass
-    plain = content.strip().splitlines()[0]
-    plain = re.sub(r'["\']', '', plain)
-    plain = re.sub(r"[^\w\s\-]", " ", plain)
-    clean_plain = " ".join(plain.split()[:6]).strip()
-    if clean_plain and len(clean_plain) > 2:
-        return clean_plain, "", "LLM direct string query."
+
+    # Guard against broken markdown code fences or truncated JSON leaking "json" or keys as queries
+    if raw_stripped.startswith(("```", "{", "[")):
+        fence_match = re.search(r"```(?:json)?\s*(.*?)\s*```", raw_stripped, re.DOTALL)
+        if not fence_match:
+            return fallback_query, "", "LLM malformed code fence; used fallback."
+        inner = fence_match.group(1).strip()
+        if not inner or inner.startswith(("{", "[")):
+            return fallback_query, "", "LLM malformed JSON; used fallback."
+        raw_stripped = inner
+
+    for raw_line in raw_stripped.splitlines():
+        ln = raw_line.strip()
+        if not ln or ln.startswith("```"):
+            continue
+        ln = re.sub(r"^[\-\*\d\.\)\s]+", "", ln).strip()
+        m_pre = _PREAMBLE_QUERY_LABEL_RE.match(ln)
+        if m_pre:
+            remainder = m_pre.group(1).strip()
+            if not remainder:
+                continue
+            ln = remainder
+        elif _CHATTER_LINE_RE.match(ln):
+            continue
+
+        ln_no_quotes = re.sub(r'["\']', "", ln)
+        if "{" in ln_no_quotes or "}" in ln_no_quotes:
+            continue
+
+        clean_plain = _sanitize_llm_query(ln_no_quotes, max_words=6)
+        if clean_plain and len(clean_plain) > 2 and clean_plain.lower() != "json":
+            return clean_plain, "", "LLM direct string query."
+
     return fallback_query, "", "LLM parse failed; used fallback."
+
+
+def _is_http_429_error(exc: Exception) -> bool:
+    resp = getattr(exc, "response", None)
+    if getattr(resp, "status_code", None) == 429:
+        return True
+    msg = str(exc).lower()
+    return "429" in msg and ("too many requests" in msg or "rate limit" in msg)
 
 
 def iterative_search(
@@ -741,8 +1351,22 @@ def iterative_search(
     pool = CandidatePool()
     t_start = datetime.now(timezone.utc)
     trace_iterations = []
+    executed_queries: list[str] = []
+    # Scoped per iterative_search() call so keyless Semantic Scholar 429s don't
+    # stall every subsequent iteration while keeping test runs fully isolated.
+    rate_limit_counts: dict[str, int] = {}
+    rate_limited_providers: set[str] = set()
+
+    def _call_provider(pname: str, p_func: Callable, q: str) -> tuple[str, list[dict[str, Any]] | None, float, Exception | None]:
+        t_prov_start = time.time()
+        try:
+            res = p_func(q, limit)
+            return pname, list(res or []), round((time.time() - t_prov_start) * 1000, 1), None
+        except Exception as exc:
+            return pname, None, round((time.time() - t_prov_start) * 1000, 1), exc
 
     def _run_iteration(iter_idx: int, query: str, stage_name: str, query_source: str, rationale: str, gap_analysis: str | None = None):
+        executed_queries.append(query)
         logger.info("Search Iteration %d/3 (%s): %s", iter_idx, stage_name, query)
         try:
             pipeline_status.update_progress(
@@ -757,44 +1381,69 @@ def iterative_search(
         total_raw = 0
         pool_before = len(pool.to_list())
 
+        runnable: list[tuple[str, Callable]] = []
         for pname in active_providers:
+            if pname in rate_limited_providers:
+                provider_results[pname] = {
+                    "hits": 0,
+                    "status": "skipped_rate_limited",
+                    "latency_ms": 0.0,
+                    "error_msg": "Skipped: rate-limited in earlier iteration",
+                }
+                continue
             p_func = _PROVIDERS.get(pname)
             if not p_func:
                 logger.warning("Provider %r not found in _PROVIDERS; skipping.", pname)
                 continue
+            runnable.append((pname, p_func))
 
-            t_prov_start = time.time()
-            try:
-                results = p_func(query, limit)
-                latency = round((time.time() - t_prov_start) * 1000, 1)
+        outcomes: dict[str, tuple[list[dict[str, Any]] | None, float, Exception | None]] = {}
+        if len(runnable) > 1:
+            with ThreadPoolExecutor(max_workers=len(runnable)) as executor:
+                futures = [executor.submit(_call_provider, pname, p_func, query) for pname, p_func in runnable]
+                for fut in futures:
+                    pname, results, latency, exc = fut.result()
+                    outcomes[pname] = (results, latency, exc)
+        elif len(runnable) == 1:
+            pname, p_func = runnable[0]
+            _, results, latency, exc = _call_provider(pname, p_func, query)
+            outcomes[pname] = (results, latency, exc)
+
+        # Merge results deterministically in active_providers order on the main thread
+        for pname, _ in runnable:
+            results, latency, exc = outcomes[pname]
+            if exc is None:
+                results_list = results or []
                 provider_results[pname] = {
-                    "hits": len(results),
+                    "hits": len(results_list),
                     "status": "ok",
                     "latency_ms": latency,
                     "error_msg": None,
                 }
-                total_raw += len(results)
-                for cand in results:
+                total_raw += len(results_list)
+                for cand in results_list:
                     pool.add(cand, provider=pname, iteration=iter_idx)
-            except requests.RequestException as exc:
-                latency = round((time.time() - t_prov_start) * 1000, 1)
+            else:
                 err_str = str(exc)
-                logger.warning("Provider %s failed for query %r: %s", pname, query, err_str)
+                if isinstance(exc, requests.RequestException):
+                    logger.warning("Provider %s failed for query %r: %s", pname, query, err_str)
+                else:
+                    logger.warning("Provider %s raised unexpected error: %s", pname, exc)
                 provider_results[pname] = {
                     "hits": 0,
                     "status": "error",
                     "latency_ms": latency,
                     "error_msg": err_str,
                 }
-            except Exception as exc:
-                latency = round((time.time() - t_prov_start) * 1000, 1)
-                logger.warning("Provider %s raised unexpected error: %s", pname, exc)
-                provider_results[pname] = {
-                    "hits": 0,
-                    "status": "error",
-                    "latency_ms": latency,
-                    "error_msg": str(exc),
-                }
+                if _is_http_429_error(exc):
+                    rate_limit_counts[pname] = rate_limit_counts.get(pname, 0) + 1
+                    # Trip immediately for keyless Semantic Scholar; after 2 hits for others
+                    if (pname == "semanticscholar" and not S2_API_KEY) or rate_limit_counts[pname] >= 2:
+                        rate_limited_providers.add(pname)
+                        logger.info(
+                            "Provider %s hit HTTP 429; skipping it for remaining search iterations in this run.",
+                            pname,
+                        )
 
         pool_after = len(pool.to_list())
         new_unique = pool_after - pool_before
@@ -827,6 +1476,13 @@ def iterative_search(
                 pass
         return iter_trace
 
+    subtopics_list = [str(s) for s in (context_profile.get("subtopics") or []) if s]
+    concepts_list = [str(c) for c in (context_profile.get("key_concepts") or []) if c]
+    core_problem_str = str(context_profile.get("core_problem") or "")
+    primary_domain_str = str(context_profile.get("primary_domain") or "")
+    ideal_type_str = str(context_profile.get("ideal_paper_type") or "foundational_theory")
+    seed_criteria_str = str(context_profile.get("seed_criteria") or "")
+
     # ── Iteration 1: Core Scope ──
     q1 = _construct_initial_query(context_profile)
     _run_iteration(
@@ -834,7 +1490,7 @@ def iterative_search(
         query=q1,
         stage_name="core_conceptual_search",
         query_source="core_problem_and_concepts",
-        rationale="Initial baseline query targeting core scientific mechanisms.",
+        rationale="Initial baseline query targeting core scientific concepts and subject anchors.",
     )
 
     # ── Iteration 2: Subtopics & Gap Expansion ──
@@ -846,24 +1502,24 @@ def iterative_search(
 
     synonyms_val = context_profile.get("synonyms") or []
     if isinstance(synonyms_val, dict):
-        syn_str = ", ".join([f"{k}: {', '.join(v)}" for k, v in synonyms_val.items()])
+        syn_str = ", ".join([f"{k}: {', '.join(str(x) for x in v)}" for k, v in synonyms_val.items() if isinstance(v, (list, tuple, set))])
     elif isinstance(synonyms_val, list):
-        syn_str = ", ".join(synonyms_val)
+        syn_str = ", ".join(str(x) for x in synonyms_val if x)
     else:
         syn_str = str(synonyms_val)
 
     user_prompt_2 = DISCOVERY_REFINE_QUERY_ITER2_USER.format(
-        core_problem=context_profile.get("core_problem", ""),
-        primary_domain=context_profile.get("primary_domain", ""),
-        subtopics=", ".join(context_profile.get("subtopics", [])),
-        key_concepts=", ".join(context_profile.get("key_concepts", [])),
+        core_problem=core_problem_str,
+        primary_domain=primary_domain_str,
+        subtopics=", ".join(subtopics_list),
+        key_concepts=", ".join(concepts_list),
         synonyms=syn_str,
         prior_query=q1,
         candidate_count=len(pool.to_list()),
         candidate_summaries=cand_text_1,
     )
 
-    q2_fallback = _fallback_query_iter2(context_profile)
+    q2_fallback = _diversify_query(context_profile, executed_queries, iter_idx=2)
     q2 = q2_fallback
     gap_2 = None
     rationale_2 = "Fallback query targeting subtopics and synonyms."
@@ -882,8 +1538,13 @@ def iterative_search(
         )
         parsed_q2, gap_2, rationale_2 = _parse_refined_query(reply2.content, q2_fallback)
         if parsed_q2 and parsed_q2 != q2_fallback:
-            q2 = parsed_q2
-            source_2 = "llm_refinement"
+            if _is_duplicate_query(parsed_q2, executed_queries):
+                q2 = q2_fallback
+                source_2 = "duplicate_guard_fallback"
+                rationale_2 = f"LLM repeated prior query ({parsed_q2!r}); diversified to unused subtopics/synonyms."
+            else:
+                q2 = parsed_q2
+                source_2 = "llm_refinement"
     except Exception as exc:
         logger.warning("Iteration 2 LLM refinement failed (%s); using fallback query.", exc)
 
@@ -903,15 +1564,17 @@ def iterative_search(
         cand_summaries_2.append(f"- \"{c.get('title')}\" ({c.get('year') or 'n/d'}, {auth})")
     cand_text_2 = "\n".join(cand_summaries_2) if cand_summaries_2 else "No candidates found in iterations 1 and 2."
 
+    prior_queries_str = "; ".join(f'"{pq}"' for pq in executed_queries)
     user_prompt_3 = DISCOVERY_REFINE_QUERY_ITER3_USER.format(
-        core_problem=context_profile.get("core_problem", ""),
-        ideal_paper_type=context_profile.get("ideal_paper_type", "foundational_theory"),
-        seed_criteria=context_profile.get("seed_criteria", ""),
+        core_problem=core_problem_str,
+        ideal_paper_type=ideal_type_str,
+        seed_criteria=seed_criteria_str,
+        prior_queries=prior_queries_str,
         candidate_count=len(pool.to_list()),
         candidate_summaries=cand_text_2,
     )
 
-    q3_fallback = _fallback_query_iter3(context_profile)
+    q3_fallback = _diversify_query(context_profile, executed_queries, iter_idx=3)
     q3 = q3_fallback
     eval_3 = None
     rationale_3 = "Fallback query targeting foundational benchmark literature."
@@ -930,8 +1593,13 @@ def iterative_search(
         )
         parsed_q3, eval_3, rationale_3 = _parse_refined_query(reply3.content, q3_fallback)
         if parsed_q3 and parsed_q3 != q3_fallback:
-            q3 = parsed_q3
-            source_3 = "llm_refinement"
+            if _is_duplicate_query(parsed_q3, executed_queries):
+                q3 = q3_fallback
+                source_3 = "duplicate_guard_fallback"
+                rationale_3 = f"LLM repeated prior query ({parsed_q3!r}); diversified to foundational keywords."
+            else:
+                q3 = parsed_q3
+                source_3 = "llm_refinement"
     except Exception as exc:
         logger.warning("Iteration 3 LLM refinement failed (%s); using fallback query.", exc)
 
@@ -1018,47 +1686,201 @@ def filter_open_access(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]
     return valid
 
 
-def _heuristic_score_candidate(cand: dict[str, Any], context_profile: dict[str, Any]) -> tuple[float, str]:
-    title = (cand.get("title") or "").lower()
+def _phrase_match_fraction(
+    phrase: str,
+    title_low: str,
+    title_tokens: list[str],
+    title_stems: set[str],
+) -> float:
+    p_clean = str(phrase or "").strip().lower()
+    if not p_clean:
+        return 0.0
+    if p_clean in title_low:
+        return 1.0
 
-    key_concepts = context_profile.get("key_concepts") or []
-    subtopics = context_profile.get("subtopics") or []
-    synonyms = context_profile.get("synonyms") or []
-    if isinstance(synonyms, dict):
-        syn_list = [item for sub in synonyms.values() for item in sub]
-    else:
-        syn_list = synonyms
-    core_problem = context_profile.get("core_problem") or ""
+    p_toks = [
+        t for t in re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", str(phrase))
+        if t.lower() not in _HEURISTIC_STOPWORDS
+    ]
+    if not p_toks:
+        return 0.0
+
+    # Bidirectional acronym matching (e.g. "Large Language Models" <-> "LLMs")
+    if len(p_toks) >= 2:
+        initials = "".join(t[0].lower() for t in p_toks if t)
+        if 2 <= len(initials) <= 6 and any(
+            (t.lower().rstrip("s") if len(t) >= 3 else t.lower()) == initials
+            for t in title_tokens
+            if len(t) >= 2
+        ):
+            return 1.0
+    elif len(p_toks) == 1 and _matches_contiguous_initials(p_toks[0], title_tokens):
+        return 1.0
+
+    p_stems = {_token_stem(t) for t in p_toks}
+    hit_cnt = len(p_stems & title_stems)
+    if hit_cnt == len(p_stems):
+        return 0.85
+    if len(p_stems) >= 2 and hit_cnt >= len(p_stems) / 2:
+        return 0.45 * (hit_cnt / len(p_stems))
+    return 0.0
+
+
+def _facet_coverage_fraction(
+    facet_tokens: list[str],
+    title_low: str,
+    title_tokens: list[str],
+    title_stems: set[str],
+) -> float:
+    """Return fractional coverage in [0.0, 1.0] of *facet_tokens* by the candidate title."""
+    if not facet_tokens:
+        return 0.0
+    phrase = " ".join(facet_tokens).lower()
+    if phrase and phrase in title_low:
+        return 1.0
+    if len(facet_tokens) >= 2:
+        initials = "".join(t[0].lower() for t in facet_tokens if t)
+        if 2 <= len(initials) <= 6 and any(
+            (t.lower().rstrip("s") if len(t) >= 3 else t.lower()) == initials
+            for t in title_tokens
+            if len(t) >= 2
+        ):
+            return 1.0
+
+    matched = 0
+    for ft in facet_tokens:
+        if _token_stem(ft) in title_stems or _matches_contiguous_initials(ft, title_tokens):
+            matched += 1
+    if matched == 0:
+        return 0.0
+    if matched == len(facet_tokens):
+        return 1.0
+    return 0.50 + 0.50 * (matched / len(facet_tokens))
+
+
+def _pillar_coverage_score(
+    pillar_terms: list[str],
+    title_low: str,
+    title_tokens: list[str],
+    title_stems: set[str],
+) -> float:
+    """Score how well a candidate title covers one conceptual pillar (where a pillar is a
+    list of equivalent phrases/synonyms supplied by the LLM, or a fallback clause)."""
+    best = 0.0
+    for term in pillar_terms:
+        toks = _extract_query_tokens(term)
+        frac = max(
+            _phrase_match_fraction(term, title_low, title_tokens, title_stems),
+            _facet_coverage_fraction(toks, title_low, title_tokens, title_stems),
+        )
+        if frac > best:
+            best = frac
+    return best
+
+
+def _heuristic_score_candidate(cand: dict[str, Any], context_profile: dict[str, Any]) -> tuple[float, str]:
+    raw_title = str(cand.get("title") or "")
+    title = raw_title.lower()
+    title_tokens = [
+        t for t in re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", raw_title)
+        if t.lower() not in _FUNCTION_WORDS
+    ]
+    title_stems = {_token_stem(t) for t in title_tokens}
+
+    raw_abstract = str(cand.get("abstract") or "").strip()
+    abs_low = raw_abstract.lower()
+    abs_tokens: list[str] = []
+    abs_stems: set[str] = set()
+    if raw_abstract:
+        abs_tokens = [
+            t for t in re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", raw_abstract)
+            if t.lower() not in _FUNCTION_WORDS
+        ]
+        abs_stems = {_token_stem(t) for t in abs_tokens}
+
+    key_concepts = [str(x) for x in (context_profile.get("key_concepts") or []) if x]
+    subtopics = [str(x) for x in (context_profile.get("subtopics") or []) if x]
+    syn_list = _flatten_synonyms(context_profile.get("synonyms"))
+    core_problem = str(context_profile.get("core_problem") or "")
+    raw_query = str(context_profile.get("raw_query") or "")
 
     matches = 0.0
-    for kc in key_concepts:
-        if kc.lower() in title:
-            matches += 2.0
-    for st in subtopics:
-        if st.lower() in title:
-            matches += 1.5
-    for syn in syn_list:
-        if syn.lower() in title:
-            matches += 1.0
+    seen_phrase_stems: list[set[str]] = []
+    for weight, phrases in ((2.0, key_concepts), (1.5, subtopics), (1.0, syn_list)):
+        for ph in phrases:
+            p_stems = {_token_stem(t) for t in _extract_query_tokens(ph)}
+            if p_stems and any(p_stems <= prev for prev in seen_phrase_stems):
+                continue
+            title_frac = _phrase_match_fraction(ph, title, title_tokens, title_stems)
+            abs_frac = (
+                0.70 * _phrase_match_fraction(ph, abs_low, abs_tokens, abs_stems)
+                if raw_abstract
+                else 0.0
+            )
+            frac = max(title_frac, abs_frac)
+            if frac > 0:
+                matches += weight * frac
+                if p_stems:
+                    seen_phrase_stems.append(p_stems)
 
-    core_words = [
-        w.lower()
-        for w in re.findall(r"\b[a-zA-Z]{3,}\b", core_problem)
-        if w.lower() not in _HEURISTIC_STOPWORDS
-    ]
-    title_words = set(re.findall(r"\b[a-zA-Z]{3,}\b", title))
-    overlap = len(title_words.intersection(core_words))
-    matches += min(3.0, overlap * 0.75)
+    core_stems = {_token_stem(w) for w in _extract_query_tokens(f"{raw_query} {core_problem}")}
+    title_overlap = len(title_stems & core_stems)
+    abs_only_overlap = len((abs_stems - title_stems) & core_stems) if abs_stems else 0
+    matches += min(3.5, title_overlap * 0.85 + abs_only_overlap * 0.35)
 
-    s_overlap = min(1.0, matches / 4.0)
+    s_overlap = min(1.0, matches / 5.0)
+
+    # Multi-pillar intersection gate: prefer LLM-extracted required_facets when available,
+    # falling back to preposition-split clauses only when required_facets is absent.
+    raw_pillars = context_profile.get("required_facets")
+    pillars: list[list[str]] = []
+    if isinstance(raw_pillars, list) and raw_pillars:
+        pillars = _sanitize_required_facets(raw_pillars, [])
+    else:
+        facet_source = raw_query if raw_query.strip() else (core_problem if len(core_problem.split()) <= 8 else "")
+        pillars = [[" ".join(cl)] for cl in _split_query_clauses(facet_source) if cl]
+
+    facet_ratio = 1.0
+    all_facets_present = True
+    if len(pillars) >= 2:
+        f_scores = []
+        for p_terms in pillars:
+            t_cov = _pillar_coverage_score(p_terms, title, title_tokens, title_stems)
+            a_cov = (
+                0.75 * _pillar_coverage_score(p_terms, abs_low, abs_tokens, abs_stems)
+                if raw_abstract
+                else 0.0
+            )
+            f_scores.append(max(t_cov, a_cov))
+        all_facets_present = all(fs > 0.0 for fs in f_scores)
+        if all_facets_present:
+            prod = 1.0
+            for fs in f_scores:
+                prod *= fs
+            facet_ratio = prod ** (1.0 / len(f_scores))
+            s_overlap = min(1.0, s_overlap * 1.15) * facet_ratio
+        else:
+            facets_hit = sum(1 for fs in f_scores if fs > 0.0)
+            facet_ratio = 0.5 * (facets_hit / len(pillars))
+            s_overlap = s_overlap * (facet_ratio ** 1.4)
 
     survey_kws = (
         "survey", "review", "benchmark", "overview", "progress in",
         "advances in", "tutorial", "roadmap", "foundation", "foundations",
         "perspective", "introduction to",
     )
+    empirical_kws = (
+        "large-scale", "human study", "empirical study", "systematic study",
+        "comparative study", "experimental observation",
+    )
     is_survey = any(kw in title for kw in survey_kws)
-    s_survey = 1.0 if is_survey else 0.0
+    is_empirical = any(kw in title for kw in empirical_kws)
+    raw_archetype = 1.0 if is_survey else (0.75 if is_empirical else 0.0)
+    if len(pillars) >= 2 and not all_facets_present:
+        # Single-facet surveys (e.g. a pure ML survey on a physics+ML query) do not get a survey boost
+        s_survey = 0.0
+    else:
+        s_survey = raw_archetype * (0.25 + 0.75 * s_overlap)
 
     try:
         year = int(cand.get("year") or 0)
@@ -1075,17 +1897,34 @@ def _heuristic_score_candidate(cand: dict[str, Any], context_profile: dict[str, 
     else:
         s_recency = 0.5
 
+    try:
+        cites = int(cand.get("citation_count") or 0)
+    except (ValueError, TypeError):
+        cites = 0
+    if cites >= 100:
+        s_cites = 1.0
+    elif cites >= 25:
+        s_cites = 0.75
+    elif cites >= 5:
+        s_cites = 0.45
+    elif cites >= 1:
+        s_cites = 0.2
+    else:
+        s_cites = 0.0
+
     s_prov = 0.0
     if cand.get("arxiv_id"):
-        s_prov += 0.5
+        s_prov += 0.4
     if cand.get("hit_count", 1) > 1 or cand.get("occurrence_count", 1) > 1:
-        s_prov += 0.5
+        s_prov += 0.4
+    s_prov += 0.6 * s_cites
     s_prov = min(1.0, s_prov)
 
-    total_score = round(10.0 * (0.45 * s_overlap + 0.25 * s_survey + 0.15 * s_recency + 0.15 * s_prov), 2)
+    total_score = round(10.0 * (0.55 * s_overlap + 0.18 * s_survey + 0.12 * s_recency + 0.15 * s_prov), 2)
     reasoning = (
         f"Heuristic ranking: {matches:.1f} weighted concept matches, "
-        f"survey_boost={'yes' if is_survey else 'no'}, year={year or 'unknown'}"
+        f"facet_coverage={facet_ratio:.2f}, survey_boost={'yes' if is_survey and s_survey > 0 else 'no'}, "
+        f"citations={cites}, year={year or 'unknown'}"
     )
     return total_score, reasoning
 
@@ -1122,25 +1961,28 @@ def evaluate_candidates(
 
     try:
         cand_lines = []
-        id_map = {}
+        cid_map: dict[str, dict[str, Any]] = {}
+        index_map: dict[int, dict[str, Any]] = {}
         for i, c in enumerate(shortlist):
             cid = f"C{i+1}"
-            id_map[cid] = c
-            id_map[i] = c
-            id_map[str(i)] = c
-            id_map[str(i+1)] = c
+            cid_map[cid] = c
+            cid_map[str(i + 1)] = c
+            index_map[i] = c
             auth = ", ".join(c.get("authors", [])[:3]) or "Unknown"
-            cand_lines.append(f"[{cid}] Title: {c.get('title')} | Year: {c.get('year')} | Authors: {auth}")
+            cite_part = f" | Citations: {c.get('citation_count')}" if c.get("citation_count") is not None else ""
+            abs_snip = _clean_abstract_snippet(c.get("abstract"), max_chars=260)
+            abs_part = f"\n     Abstract: {abs_snip}" if abs_snip else ""
+            cand_lines.append(f"[{cid}] Title: {c.get('title')} | Year: {c.get('year')}{cite_part} | Authors: {auth}{abs_part}")
 
-        subtopics_str = ", ".join(context_profile.get("subtopics", []))
-        concepts_str = ", ".join(context_profile.get("key_concepts", []))
+        subtopics_str = ", ".join(str(s) for s in (context_profile.get("subtopics") or []) if s)
+        concepts_str = ", ".join(str(c) for c in (context_profile.get("key_concepts") or []) if c)
 
         user_prompt = DISCOVERY_EVAL_CANDIDATES_USER.format(
-            core_problem=context_profile.get("core_problem", ""),
-            primary_domain=context_profile.get("primary_domain", ""),
+            core_problem=str(context_profile.get("core_problem") or ""),
+            primary_domain=str(context_profile.get("primary_domain") or ""),
             subtopics=subtopics_str,
             key_concepts=concepts_str,
-            seed_criteria=context_profile.get("seed_criteria", ""),
+            seed_criteria=str(context_profile.get("seed_criteria") or ""),
             candidate_summaries="\n".join(cand_lines),
         )
 
@@ -1156,14 +1998,27 @@ def evaluate_candidates(
         raw_json = _extract_json_text(res.content)
         data = json.loads(raw_json)
         if isinstance(data, list):
+            has_zero_id = any(
+                isinstance(it, dict) and str(it.get("id", "")).strip() == "0"
+                for it in data
+            )
             for item in data:
                 if not isinstance(item, dict):
                     continue
                 cid = item.get("id")
                 idx = item.get("index")
-                target = id_map.get(cid) if cid is not None else None
+                target = None
+                if cid is not None:
+                    norm_cid = re.sub(r"^C0*(\d+)$", r"C\1", str(cid).strip().strip("[]").upper())
+                    if has_zero_id and norm_cid.isdigit():
+                        target = index_map.get(int(norm_cid))
+                    else:
+                        target = cid_map.get(norm_cid)
                 if target is None and idx is not None:
-                    target = id_map.get(idx)
+                    try:
+                        target = index_map.get(int(idx))
+                    except (ValueError, TypeError):
+                        target = None
 
                 if target is not None:
                     raw_score = item.get("score") if item.get("score") is not None else item.get("total_score")
@@ -1175,6 +2030,15 @@ def evaluate_candidates(
                     if item.get("reasoning"):
                         target["reasoning"] = str(item["reasoning"])
                     target["eval_method"] = "llm"
+
+            # Prevent unscored heuristic items from outranking the LLM's explicit top picks
+            llm_scored = [c for c in shortlist if c.get("eval_method") == "llm"]
+            if 0 < len(llm_scored) < len(shortlist):
+                max_llm = max(float(c.get("score", 0.0)) for c in llm_scored)
+                for c in shortlist:
+                    if c.get("eval_method") != "llm":
+                        c["score"] = round(min(float(c.get("score", 0.0)) * 0.85, max(0.0, max_llm - 0.25)), 2)
+                        c["reasoning"] = f"{c.get('reasoning', '')} (unscored by LLM; discounted heuristic)"
 
             shortlist.sort(
                 key=lambda c: (
@@ -1193,58 +2057,99 @@ def evaluate_candidates(
     return shortlist
 
 
-def download_seed_cascade(
+def download_seeds_cascade(
     ranked_candidates: list[dict[str, Any]],
+    top_k: int = 1,
     force: bool = False,
-) -> tuple[dict[str, Any] | None, str | None, str | None]:
+) -> list[tuple[dict[str, Any], str, str]]:
+    """Download up to *top_k* distinct, valid open-access seed PDFs in ranked order.
+
+    For each candidate, tries its primary ``pdf_url``, any alternate URLs accumulated
+    in ``all_pdf_urls``, and a direct ``arxiv.org/pdf/<id>.pdf`` fallback before
+    cascading to the next candidate.
+    """
+    target_k = max(1, int(top_k or 1))
     os.makedirs(RAW_DIR, exist_ok=True)
     paper_index = PaperIndex.load(PAPER_INDEX_PATH)
 
+    downloaded: list[tuple[dict[str, Any], str, str]] = []
+    seen_keys: set[str] = set()
+    seen_dests: set[str] = set()
+    seen_titles: set[str] = set()
+
     for rank_idx, cand in enumerate(ranked_candidates, 1):
+        if len(downloaded) >= target_k:
+            break
+
         key = source_key(cand)
-        if not key:
+        if not key or key in seen_keys:
+            continue
+
+        folded_title = _fold_title(cand.get("title") or "")
+        if folded_title and len(folded_title) >= 12 and folded_title in seen_titles:
             continue
 
         dest = os.path.join(RAW_DIR, filename_for(key))
+        abs_dest = os.path.abspath(dest)
+        if abs_dest in seen_dests:
+            continue
+
+        def _record_success(status: str) -> None:
+            cand["download_status"] = status
+            seen_keys.add(key)
+            seen_dests.add(abs_dest)
+            if folded_title:
+                seen_titles.add(folded_title)
+            downloaded.append((cand, key, dest))
 
         if not force:
             hit = paper_index.find_by_ids(doi=cand.get("doi"), arxiv_id=cand.get("arxiv_id"))
             if hit and os.path.isfile(hit.path):
                 logger.info("Candidate #%d [%s] already in corpus: %s", rank_idx, key, hit.path)
-                if not os.path.exists(dest) and os.path.abspath(hit.path) != os.path.abspath(dest):
+                if not os.path.exists(dest) and os.path.abspath(hit.path) != abs_dest:
                     shutil.copyfile(hit.path, dest)
-                cand["download_status"] = "in_corpus"
-                return cand, key, dest
+                _record_success("in_corpus")
+                continue
 
         if os.path.exists(dest) and not force:
             try:
                 with open(dest, "rb") as f:
                     if _is_pdf(f.read(5)):
                         logger.info("Candidate #%d [%s] already cached on disk.", rank_idx, key)
-                        cand["download_status"] = "cached"
-                        return cand, key, dest
+                        _record_success("cached")
+                        continue
             except OSError:
                 pass
 
-        pdf_url = cand.get("pdf_url")
-        if not pdf_url:
+        # Assemble unique candidate URLs to try (primary -> alternates -> direct arXiv)
+        urls_to_try: list[str] = []
+        for u in [cand.get("pdf_url"), *(cand.get("all_pdf_urls") or [])]:
+            if isinstance(u, str) and u.strip() and u.strip() not in urls_to_try:
+                urls_to_try.append(u.strip())
+        if cand.get("arxiv_id"):
+            arxiv_fallback = f"https://arxiv.org/pdf/{cand['arxiv_id']}.pdf"
+            if arxiv_fallback not in urls_to_try:
+                urls_to_try.append(arxiv_fallback)
+
+        if not urls_to_try:
             continue
 
-        logger.info("Attempting download of candidate #%d [%s]: %s", rank_idx, key, pdf_url)
-        ok, reason = download_pdf(pdf_url, dest)
-
-        if not ok and cand.get("arxiv_id"):
-            arxiv_fallback = f"https://arxiv.org/pdf/{cand['arxiv_id']}.pdf"
-            if arxiv_fallback != pdf_url:
-                logger.info("Retrying candidate [%s] via direct arXiv link: %s", key, arxiv_fallback)
-                ok, reason = download_pdf(arxiv_fallback, dest)
-                if ok:
-                    cand["pdf_url"] = arxiv_fallback
+        ok = False
+        reason = "no_pdf_url"
+        for idx_u, url in enumerate(urls_to_try):
+            if idx_u == 0:
+                logger.info("Attempting download of candidate #%d [%s]: %s", rank_idx, key, url)
+            else:
+                logger.info("Retrying candidate [%s] via alternate link: %s", key, url)
+            ok, reason = download_pdf(url, dest)
+            if ok:
+                cand["pdf_url"] = url
+                break
 
         if ok:
             logger.info("Successfully downloaded seed candidate #%d: [%s]", rank_idx, key)
-            cand["download_status"] = "downloaded"
-            return cand, key, dest
+            _record_success("downloaded")
+            continue
 
         cand["download_status"] = f"failed: {reason}"
         logger.warning("Candidate #%d [%s] download failed (%s). Cascading...", rank_idx, key, reason)
@@ -1255,7 +2160,18 @@ def download_seed_cascade(
         except Exception:
             pass
 
-    logger.error("Exhausted all %d candidates without a successful PDF download.", len(ranked_candidates))
+    if not downloaded:
+        logger.error("Exhausted all %d candidates without a successful PDF download.", len(ranked_candidates))
+    return downloaded
+
+
+def download_seed_cascade(
+    ranked_candidates: list[dict[str, Any]],
+    force: bool = False,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    results = download_seeds_cascade(ranked_candidates, top_k=1, force=force)
+    if results:
+        return results[0]
     return None, None, None
 
 
@@ -1515,20 +2431,29 @@ def discover_from_file(
 # ─── Entry point ─────────────────────────────────────────────────────────────
 
 
-def discover(query, force=False, on_progress=None):
-    """Find the top relevant open-access paper for *query* and pull it to RAW_DIR.
-
-    Returns the local PDF path, or None when nothing usable was found.
-    """
+def _discover_core(
+    query: str,
+    force: bool = False,
+    on_progress: Optional[Callable[[str, float, str], None]] = None,
+    top_k: int | None = None,
+) -> list[str]:
     clean_query = (query or "").strip()
     if not clean_query:
-        return None
+        return []
+
+    target_k = max(1, int(top_k if top_k is not None else SEED_TOP_K))
 
     seeds = _load_seeds()
     prior = seeds.get(clean_query)
     if prior and not force and os.path.exists(prior.get("path", "")):
-        logger.info("Already seeded for this query: %s", prior["path"])
-        return prior["path"]
+        cached_paths = [prior["path"]]
+        for extra in prior.get("additional_seeds") or []:
+            ep = (extra or {}).get("path") if isinstance(extra, dict) else None
+            if ep and os.path.exists(ep) and ep not in cached_paths:
+                cached_paths.append(ep)
+        if len(cached_paths) >= target_k:
+            logger.info("Already seeded for this query: %s", prior["path"])
+            return cached_paths[:target_k]
 
     logger.info("Searching for: %s", clean_query)
     try:
@@ -1566,7 +2491,7 @@ def discover(query, force=False, on_progress=None):
             pipeline_status.add_event("⚠️ No open-access PDF links found among search candidates.")
         except Exception:
             pass
-        return None
+        return []
 
     ranked = evaluate_candidates(oa_candidates, context_profile)
     if on_progress:
@@ -1575,27 +2500,60 @@ def discover(query, force=False, on_progress=None):
         except Exception:
             pass
 
-    cand, key, dest = download_seed_cascade(ranked, force=force)
-    if not dest:
-        logger.error("No downloadable open-access PDF for query: %s", clean_query)
-        return None
+    if target_k == 1:
+        cand, key, dest = download_seed_cascade(ranked, force=force)
+        downloaded_seeds = [(cand, key, dest)] if dest else []
+    else:
+        downloaded_seeds = download_seeds_cascade(ranked, top_k=target_k, force=force)
 
-    seeds[clean_query] = SeedPaper(
+    if not downloaded_seeds:
+        logger.error("No downloadable open-access PDF for query: %s", clean_query)
+        return []
+
+    now_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    cand, key, dest = downloaded_seeds[0]
+    seed_entry = SeedPaper(
         key=key,
         path=dest,
-        fetched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        fetched_at=now_ts,
         source="search",
         title=cand.get("title"),
         url=cand.get("pdf_url"),
         doi=cand.get("doi"),
         arxiv_id=cand.get("arxiv_id"),
     ).to_dict()
+    if len(downloaded_seeds) > 1:
+        seed_entry["additional_seeds"] = [
+            SeedPaper(
+                key=s_key,
+                path=s_dest,
+                fetched_at=now_ts,
+                source="search",
+                title=s_cand.get("title"),
+                url=s_cand.get("pdf_url"),
+                doi=s_cand.get("doi"),
+                arxiv_id=s_cand.get("arxiv_id"),
+            ).to_dict()
+            for s_cand, s_key, s_dest in downloaded_seeds[1:]
+        ]
+    seeds[clean_query] = seed_entry
     _save_seeds(seeds)
+
+    selected_seed_records = [
+        {
+            "key": s_key,
+            "title": s_cand.get("title"),
+            "path": s_dest,
+            "score": s_cand.get("score"),
+            "reasoning": s_cand.get("reasoning"),
+        }
+        for s_cand, s_key, s_dest in downloaded_seeds
+    ]
 
     # Persist decoupled discovery trace
     trace_record = {
         "query": clean_query,
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "timestamp": now_ts,
         "context_profile": context_profile,
         "search_trace": search_trace,
         "ranked_candidates": [
@@ -1610,19 +2568,17 @@ def discover(query, force=False, on_progress=None):
             }
             for idx, c in enumerate(ranked)
         ],
-        "selected_seed": {
-            "key": key,
-            "title": cand.get("title"),
-            "path": dest,
-            "score": cand.get("score"),
-            "reasoning": cand.get("reasoning"),
-        },
+        "selected_seed": selected_seed_records[0],
+        "selected_seeds": selected_seed_records,
     }
     _save_discovery_trace(clean_query, trace_record)
 
     try:
         score_val = cand.get("score", 0.0)
-        pipeline_status.add_event(f"🏆 Selected seed paper: '{cand.get('title', key)[:40]}' (score: {score_val})")
+        extra_note = f" (+{len(downloaded_seeds) - 1} more)" if len(downloaded_seeds) > 1 else ""
+        pipeline_status.add_event(
+            f"🏆 Selected seed paper: '{cand.get('title', key)[:40]}' (score: {score_val}){extra_note}"
+        )
     except Exception:
         pass
 
@@ -1632,7 +2588,23 @@ def discover(query, force=False, on_progress=None):
         except Exception:
             pass
 
-    return dest
+    return [s_dest for _, _, s_dest in downloaded_seeds]
+
+
+def discover(query, force=False, on_progress=None, top_k=None):
+    """Find the top relevant open-access paper(s) for *query* and pull them to RAW_DIR.
+
+    Returns the primary (#1) local PDF path, or None when nothing usable was found.
+    When *top_k* > 1 (or ``CITATION_SEED_TOP_K`` > 1), additional top-ranked seeds are
+    also downloaded into RAW_DIR and recorded under ``additional_seeds`` / ``selected_seeds``.
+    """
+    paths = _discover_core(query, force=force, on_progress=on_progress, top_k=top_k)
+    return paths[0] if paths else None
+
+
+def discover_seeds(query, top_k=3, force=False, on_progress=None) -> list[str]:
+    """Multi-seed discovery: download up to *top_k* top-ranked open-access PDFs to RAW_DIR."""
+    return _discover_core(query, force=force, on_progress=on_progress, top_k=max(1, int(top_k or 1)))
 
 
 def main():
@@ -1651,19 +2623,28 @@ def main():
         action="store_true",
         help="Re-search and re-download even if this query was already seeded.",
     )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="Number of top-ranked open-access seed papers to download (default: SEED_TOP_K).",
+    )
     args = parser.parse_args()
 
     if args.file:
         path = discover_from_file(args.query, args.file, force=args.force)
+        paths = [path] if path else []
     elif args.url:
         path = discover_from_url(args.query, args.url, force=args.force)
+        paths = [path] if path else []
     else:
         if not args.query:
             parser.error("Must provide --query, --file, or --url")
-        path = discover(args.query, force=args.force)
-    if not path:
+        paths = _discover_core(args.query, force=args.force, top_k=args.top_k)
+    if not paths:
         raise SystemExit(1)
-    print(path)
+    for p in paths:
+        print(p)
 
 
 if __name__ == "__main__":

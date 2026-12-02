@@ -2,6 +2,10 @@
 research_assistant.audit — Modular citation audit, claim verification, and reliability evaluation package.
 """
 
+from research_assistant.audit.biblio_check import (
+    verify_bibliography_entries,
+    verify_single_reference,
+)
 from research_assistant.audit.extractor import (
     XML_OUTPUT_DIR,
     extract_seed_citation_claims,
@@ -24,6 +28,8 @@ from research_assistant.audit.report import (
 )
 
 __all__ = [
+    "verify_bibliography_entries",
+    "verify_single_reference",
     "XML_OUTPUT_DIR",
     "extract_seed_citation_claims",
     "find_tei_for_seed",

@@ -49,6 +49,8 @@ def get_cached_search_resources(mtime: float):
 
 
 def _get_resources_mtime() -> float:
+    if "://" in str(config.LANCEDB_PATH):
+        return 0.0
     table_dir = os.path.join(config.LANCEDB_PATH, f"{config.COLLECTION_NAME}.lance")
     if os.path.exists(table_dir):
         return os.path.getmtime(table_dir)
@@ -144,7 +146,22 @@ def _stage_upload(uploaded_file) -> str:
 
 
 def _get_model_choices():
-    """Build list of available chat models, prioritizing local and popular Ollama models."""
+    """Build list of available chat models, prioritizing cloud on Cloud Run or local Ollama locally."""
+    cloud_only = bool(os.environ.get("K_SERVICE")) and not os.environ.get("OLLAMA_HOST")
+
+    hosted_choices = []
+    if config.GEMINI_API_KEY:
+        fast, deep = config.GEMINI_CHAT_MODELS
+        hosted_choices.append({"label": f"✨ Gemini: {fast} (fast)", "model": fast, "backend": "openai"})
+        hosted_choices.append({"label": f"✨ Gemini: {deep} (deep reasoning)", "model": deep, "backend": "openai"})
+    elif config.OPENAI_API_KEY:
+        hosted_choices.append({"label": "🌐 OpenAI: gpt-4o-mini", "model": "gpt-4o-mini", "backend": "openai"})
+    else:
+        hosted_choices.append({"label": f"✨ Gemini: {config.DEFAULT_GEMINI_MODEL}", "model": config.DEFAULT_GEMINI_MODEL, "backend": "openai"})
+
+    if cloud_only:
+        return hosted_choices
+
     from research_assistant.shared.llm import list_ollama_models
 
     choices = []
@@ -159,14 +176,7 @@ def _get_model_choices():
             choices.append({"label": f"🦙 Ollama: {m}", "model": m, "backend": "ollama"})
 
     # 3. Hosted / Gemini / OpenAI options
-    if config.GEMINI_API_KEY:
-        fast, deep = config.GEMINI_CHAT_MODELS
-        choices.append({"label": f"✨ Gemini: {fast} (fast)", "model": fast, "backend": "openai"})
-        choices.append({"label": f"✨ Gemini: {deep} (deep reasoning)", "model": deep, "backend": "openai"})
-    elif config.OPENAI_API_KEY:
-        choices.append({"label": "🌐 OpenAI: gpt-4o-mini", "model": "gpt-4o-mini", "backend": "openai"})
-    else:
-        choices.append({"label": f"✨ Gemini: {config.DEFAULT_GEMINI_MODEL}", "model": config.DEFAULT_GEMINI_MODEL, "backend": "openai"})
+    choices.extend(hosted_choices)
 
     # 4. Custom Ollama model entry
     choices.append({"label": "⚙️ Custom Ollama model…", "model": "__custom__", "backend": "ollama"})

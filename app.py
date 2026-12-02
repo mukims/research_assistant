@@ -48,6 +48,7 @@ from research_assistant.ui.grobid import _render_docker_fallback_notice, _render
 from research_assistant.ui.help_tab import render_help_tab
 from research_assistant.ui.idea_tab import render_idea_tab
 from research_assistant.ui.layout import LAB_TABS, MAIN_TABS
+from research_assistant.ui.metrics_tab import render_metrics_tab
 from research_assistant.ui.preflight import render_preflight_banner, render_preflight_sidebar
 from research_assistant.ui.transfer_tab import render_transfer_tab
 from research_assistant.ui.status import _render_live_pipeline_status, _render_sidebar_pipeline_status
@@ -143,7 +144,7 @@ st.caption(
 
 _render_docker_fallback_notice()
 
-(tab_audit, tab_draft, tab_idea, tab_chat, tab_corpus, tab_labs, tab_help) = st.tabs(MAIN_TABS)
+(tab_audit, tab_draft, tab_idea, tab_chat, tab_corpus, tab_labs, tab_metrics, tab_help) = st.tabs(MAIN_TABS)
 
 with tab_audit:
     render_audit_tab()
@@ -169,6 +170,9 @@ with tab_labs:
         render_planner_tab()
     with lab_transfer:
         render_transfer_tab()
+
+with tab_metrics:
+    render_metrics_tab()
 
 with tab_help:
     render_help_tab()

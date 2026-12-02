@@ -29,6 +29,7 @@ from research_assistant.config import (
 )
 from research_assistant.shared.llm import chat
 from research_assistant.shared.log import get_logger
+from research_assistant.shared.metrics import track_tool
 from research_assistant.shared.retry import retry
 
 logger = get_logger("judgement")
@@ -547,21 +548,30 @@ def judge(
     gemini = (effective_backend or LLM_BACKEND) == "openai" and GEMINI_API_KEY
     effective_model = model or JUDGEMENT_MODEL or (DEFAULT_GEMINI_MODEL if gemini else None)
     messages = [{"role": "user", "content": build_prompt(claim, citation_evidence, context=context)}]
-    votes = [
-        _judge_vote(messages, effective_model, effective_backend, citation_evidence, claim)
-        for _ in range(JUDGEMENT_VOTES)
-    ]
-    if len(votes) == 1:
-        if JUDGEMENT_SELECTIVE_VOTES and votes[0]["judgement"] in _SELECTIVE_VOTE_TRIGGERS:
-            try:
-                v1 = _judge_vote(messages, effective_model, effective_backend, citation_evidence, claim)
-                v2 = _judge_vote(messages, effective_model, effective_backend, citation_evidence, claim)
-                return _tally([votes[0], v1, v2])
-            except StopIteration:
-                # Single-reply test mocks keep their single vote
-                return votes[0]
-        return votes[0]
-    return _tally(votes)
+    with track_tool(
+        "validation",
+        "citation_judge",
+        {"model": effective_model or LLM_MODEL, "backend": effective_backend or LLM_BACKEND},
+    ) as _metric_meta:
+        votes = [
+            _judge_vote(messages, effective_model, effective_backend, citation_evidence, claim)
+            for _ in range(JUDGEMENT_VOTES)
+        ]
+        if len(votes) == 1:
+            if JUDGEMENT_SELECTIVE_VOTES and votes[0]["judgement"] in _SELECTIVE_VOTE_TRIGGERS:
+                try:
+                    v1 = _judge_vote(messages, effective_model, effective_backend, citation_evidence, claim)
+                    v2 = _judge_vote(messages, effective_model, effective_backend, citation_evidence, claim)
+                    res = _tally([votes[0], v1, v2])
+                except StopIteration:
+                    # Single-reply test mocks keep their single vote
+                    res = votes[0]
+            else:
+                res = votes[0]
+        else:
+            res = _tally(votes)
+        _metric_meta["verdict"] = res.get("judgement")
+        return res
 
 
 def _judge_vote(messages, effective_model, effective_backend, citation_evidence, claim) -> dict:

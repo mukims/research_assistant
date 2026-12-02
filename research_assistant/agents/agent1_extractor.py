@@ -344,6 +344,78 @@ def parse_article_metadata(soup, source_file=None):
     }
 
 
+def _trim_context_snippet(text: str, max_chars: int = 240) -> str:
+    cleaned = " ".join((text or "").split()).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    cut = cleaned[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return (cut or cleaned[:max_chars]).rstrip() + "…"
+
+
+def _extract_tei_citation_contexts(
+    soup,
+    *,
+    max_per_ref: int = 2,
+    max_chars: int = 240,
+) -> dict[str, list[str]]:
+    """Extract concise in-text citation sentences per TEI xml:id (e.g. 'b12').
+
+    Walks ``<text><body>`` for ``<ref type="bibr" target="#bN">`` elements and
+    captures the enclosing sentence ``<s>`` (or a compact window inside ``<p>``)
+    so downstream stages (Agent 2 relevance ranking) see *how* each reference is
+    discussed in the seed paper.
+    """
+    body = soup.find("body")
+    if body is None:
+        return {}
+
+    contexts: dict[str, list[str]] = {}
+    for ref_el in body.find_all("ref", attrs={"type": "bibr"}):
+        raw_target = (ref_el.get("target") or "").strip()
+        if not raw_target:
+            continue
+        target_ids = [tok.lstrip("#").strip() for tok in raw_target.split() if tok.strip()]
+        if not target_ids:
+            continue
+
+        # Prefer enclosing sentence <s>; fall back to enclosing <p> centered on the citation
+        sent_el = ref_el.find_parent("s")
+        if sent_el is not None:
+            snippet = _trim_context_snippet(sent_el.get_text(" ", strip=True), max_chars=max_chars)
+        else:
+            p_el = ref_el.find_parent("p")
+            if p_el is None:
+                continue
+            p_text = " ".join(p_el.get_text(" ", strip=True).split())
+            if len(p_text) <= max_chars:
+                snippet = p_text
+            else:
+                marker = " ".join(ref_el.get_text(" ", strip=True).split())
+                pos = p_text.find(marker) if marker else -1
+                if pos >= 0:
+                    half = max_chars // 2
+                    start = max(0, pos - half)
+                    end = min(len(p_text), pos + len(marker) + half)
+                    window = p_text[start:end].strip()
+                    if start > 0:
+                        window = "…" + window.lstrip(" ,;:-")
+                    if end < len(p_text):
+                        window = window.rstrip(" ,;:-") + "…"
+                    snippet = window
+                else:
+                    snippet = _trim_context_snippet(p_text, max_chars=max_chars)
+
+        if len(snippet) < 15:
+            continue
+
+        for tid in target_ids:
+            bucket = contexts.setdefault(tid, [])
+            if len(bucket) < max_per_ref and snippet not in bucket:
+                bucket.append(snippet)
+
+    return contexts
+
+
 def parse_tei_file(tei_file_path):
     """Parse one TEI file into its article metadata and its reference list.
 
@@ -357,14 +429,17 @@ def parse_tei_file(tei_file_path):
 
     source_file = f"{_stem(tei_file_path)}.pdf"
     article = parse_article_metadata(soup, source_file=source_file)
+    contexts_by_id = _extract_tei_citation_contexts(soup)
 
     list_bibl = soup.find("listBibl")
     references = []
     if list_bibl is not None:
-        references = [
-            parse_reference(bibl, source_file=source_file)
-            for bibl in list_bibl.find_all("biblStruct")
-        ]
+        for bibl in list_bibl.find_all("biblStruct"):
+            parsed = parse_reference(bibl, source_file=source_file)
+            xid = parsed.get("xml_id")
+            if xid and xid in contexts_by_id:
+                parsed["citation_contexts"] = list(contexts_by_id[xid])
+            references.append(parsed)
 
     return article, references
 
@@ -487,6 +562,7 @@ def _references_from_grobid(pdf_path: str) -> list[Reference]:
                 pmid=raw.get("pmid"),
                 xml_id=raw.get("xml_id"),
                 extraction_method="grobid",
+                citation_contexts=tuple(raw.get("citation_contexts") or ()),
             )
         )
     return references
@@ -583,8 +659,277 @@ def _pdftotext(pdf_path: str) -> str:
     return result.stdout
 
 
+_PMID_IN_TEXT_RE = re.compile(r"\bPMID\s*[:#]?\s*(\d{5,10})\b", re.IGNORECASE)
+_PAREN_YEAR_RE = re.compile(r"\(\s*(1[89]\d{2}|20\d{2})[a-z]?\s*\)")
+_BARE_YEAR_RE = re.compile(r"(?:[,\.\s]|^)(1[89]\d{2}|20\d{2})(?:[a-z])?(?=[,\.\s;\)]|$)")
+_QUOTED_TITLE_RE = re.compile(r'["“]([^"”]{10,320})["”]')
+_APA_SPLIT_RE = re.compile(r"^(.{3,260}?)\s*\(\s*(1[89]\d{2}|20\d{2})[a-z]?\s*\)\.?\s+(.+)$")
+_AUTHOR_START_RE = re.compile(
+    r"^(?:"
+    r"[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'\-]{1,28},\s*(?:[A-Z]\.|[A-Z][a-z]+)"  # Surname, F. / Surname, First
+    r"|(?:[A-Z]\.\s*)+[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'\-]{1,28}\s*[,\.]"      # F. M. Surname,
+    r"|[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'\-]{1,24}\s+[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'\-]{1,28}(?:\s+et\s+al\.|\s*,|\s+and\s+|\s*\(\d{4})"  # First Last, / First Last (2023)
+    r")"
+)
+_ENTRY_END_RE = re.compile(r"(?:\.|[0-9]{4}\)?|arXiv:\S+|10\.\d{4,9}/\S+|https?://\S+)\s*$", re.IGNORECASE)
+_BIB_CUE_RE = re.compile(
+    r"(?:\b(?:1[89]\d{2}|20\d{2})\b|10\.\d{4,9}/|arxiv[:\s]*\d{4}\.\d{4,5}|\bet\s+al\.|\bpp?\.\s*\d+|https?://)",
+    re.IGNORECASE,
+)
+
+
+def _join_wrapped_lines(parts: list[str]) -> str:
+    """Join PDF-wrapped lines while healing soft line-break hyphens (e.g. 'trans-\\nport')."""
+    out = ""
+    for part in parts:
+        chunk = (part or "").strip()
+        if not chunk:
+            continue
+        if not out:
+            out = chunk
+            continue
+        if out.endswith("-") and (
+            (len(out) >= 2 and out[-2].isalpha() and chunk[0].islower())
+            or re.search(r"(?:10\.\d{4,9}/|https?://)\S+-$", out, re.IGNORECASE)
+        ):
+            if re.search(r"(?:10\.\d{4,9}/|https?://)\S+-$", out, re.IGNORECASE):
+                out = out + chunk
+            else:
+                out = out[:-1] + chunk
+        else:
+            out = f"{out} {chunk}"
+    return " ".join(out.split()).strip()
+
+
+_SPRINGER_COLON_RE = re.compile(
+    r"^(.{3,420}?(?:[A-Z]\.|et\s+al\.))\s*:\s+([A-Z0-9][^\n]{8,})$"
+)
+_APS_COMMA_RE = re.compile(
+    r"^((?:(?:[A-Z]\.\s*)+[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'\-]+(?:\s*,\s*(?:and\s+)?|\s+and\s+)?){1,30}),\s+([A-Z0-9].{8,})$"
+)
+
+
+def _parse_author_list(author_block: str) -> tuple[str, ...]:
+    """Parse a clean list of author names from a bibliographic author prefix."""
+    text = re.sub(r"^\s*(?:\[\d+\]|\d+\.)\s*", "", (author_block or "")).strip(" ,.;:")
+    if not text or len(text) > 420 or re.search(r"https?://|10\.\d{4,9}/", text, re.IGNORECASE):
+        return ()
+    text = re.sub(r"\bet\s+al\.?", "", text, flags=re.IGNORECASE).strip(" ,.;:&")
+    if not text:
+        return ()
+
+    # Normalize '&' and 'and' separators
+    norm = re.sub(r"\s*(?:,\s*)?(?:\band\b|&)\s+", " ; ", text)
+    # Detect "Surname, I." format ONLY when the block itself begins with "Surname, I."
+    if re.match(r"^[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'\-]{1,28},\s*(?:[A-Z]\.?)(?:\s*[A-Z]\.?)*", norm):
+        # Split after initials followed by comma: "Lipman, Y., Chen, R. T. Q."
+        raw_parts = re.split(r"(?<=\.)\s*,\s*|\s*;\s*", norm)
+    else:
+        raw_parts = re.split(r"\s*,\s*|\s*;\s*", norm)
+
+    authors: list[str] = []
+    for p in raw_parts:
+        name = " ".join(p.split()).strip(" ,.;:")
+        if not name or len(name) < 2 or len(name) > 60:
+            continue
+        if re.search(r"\d", name):
+            continue
+        if not re.search(r"[A-Za-zÀ-ÖØ-öø-ÿ]{2,}", name):
+            continue
+        authors.append(name)
+        if len(authors) >= 10:
+            break
+    return tuple(authors)
+
+
+def _clean_extracted_title(cand: str | None) -> str | None:
+    t = " ".join((cand or "").split()).strip(" \"'“”.,;:-")
+    # Strip trailing ", 2023" or "(2023)" that sometimes leaks onto the end of a title
+    t = re.sub(r"[,\s]+\b(1[89]\d{2}|20\d{2})\b\s*$", "", t).strip(" \"'“”.,;:-")
+    if len(t) < 6 or len(t) > 300:
+        return None
+    low = t.lower()
+    if low.startswith(("http://", "https://", "doi:", "arxiv:", "in ", "proc.", "proceedings of")):
+        return None
+    if re.search(r"https?://|10\.\d{4,9}/", t, re.IGNORECASE):
+        return None
+    if not re.search(r"[A-Za-z]{3,}", t):
+        return None
+    return t
+
+
+def _parse_raw_reference_fields(raw_ref: str) -> dict:
+    """Extract printed structured fields (title, authors, year, pmid) from a raw reference string.
+
+    Never invents DOIs or metadata that are not printed in *raw_ref*.
+    """
+    text = " ".join((raw_ref or "").split()).strip()
+    if not text:
+        return {"title": None, "authors": (), "year": None, "pmid": None}
+
+    pmid = None
+    m_pm = _PMID_IN_TEXT_RE.search(text)
+    if m_pm:
+        pmid = m_pm.group(1)
+
+    # Mask arXiv IDs & DOIs before scanning for a 4-digit year (so 2508.12413 isn't misread)
+    masked_for_year = re.sub(r"(?i)arxiv\s*[:\s]*\d{4}\.\d{4,5}(?:v\d+)?", " ", text)
+    masked_for_year = re.sub(r"10\.\d{4,9}/\S+", " ", masked_for_year)
+    year = None
+    m_py = _PAREN_YEAR_RE.search(masked_for_year)
+    if m_py:
+        year = int(m_py.group(1))
+    else:
+        bare_matches = list(_BARE_YEAR_RE.finditer(masked_for_year))
+        if bare_matches:
+            year = int(bare_matches[-1].group(1))
+
+    title = None
+    authors: tuple[str, ...] = ()
+
+    # Style 1: Quoted title ("..." or “...”)
+    m_q = _QUOTED_TITLE_RE.search(text)
+    if m_q:
+        title = _clean_extracted_title(m_q.group(1))
+        authors = _parse_author_list(text[:m_q.start()])
+
+    # Style 2: Author (Year). Title. Venue. (APA / NeurIPS / ICLR / Harvard)
+    if not title:
+        m_apa = _APA_SPLIT_RE.match(text)
+        if m_apa:
+            authors = _parse_author_list(m_apa.group(1))
+            rest = m_apa.group(3).strip()
+            sent = re.split(r"(?<=[A-Za-z0-9\)])[\.\?!]\s+", rest, maxsplit=1)[0]
+            title = _clean_extracted_title(sent)
+
+    # Style 3: Springer / SN colon style ("Surname, I., Surname2, I2.: Title. Journal...")
+    if not title:
+        m_sp = _SPRINGER_COLON_RE.match(text)
+        if m_sp:
+            cand_auth = _parse_author_list(m_sp.group(1))
+            # Guard: prefix must look like an author list (ends with initial or has comma-separated names)
+            if cand_auth and (m_sp.group(1).rstrip().endswith(".") or "," in m_sp.group(1)):
+                rest = m_sp.group(2).strip()
+                sent = re.split(r"(?<=[A-Za-z0-9\)])[\.\?!]\s+", rest, maxsplit=1)[0]
+                cand_t = _clean_extracted_title(sent)
+                if cand_t and len(cand_t.split()) >= 2:
+                    authors = cand_auth
+                    title = cand_t
+
+    # Style 4: APS / Nature comma-delimited initials-first ("A. B. Last, ..., and C. Last2, Title, Journal ...")
+    if not title:
+        m_aps = _APS_COMMA_RE.match(text)
+        if m_aps:
+            cand_auth = _parse_author_list(m_aps.group(1))
+            if cand_auth:
+                rest = m_aps.group(2).strip()
+                # Title ends before ", Journal ..." or " (Publisher, Year)" or ". "
+                cand_part = re.split(
+                    r",\s+(?:[A-Z][a-zA-Z]*\.|Nature|Science|Phys\.|Chem\.|J\.|Proc\.|Adv\.|Rev\.|arXiv|in\s+)|\s+\([^)]*(?:1[89]\d{2}|20\d{2})|\.\s+",
+                    rest,
+                    maxsplit=1,
+                )[0]
+                cand_t = _clean_extracted_title(cand_part)
+                if cand_t and len(cand_t.split()) >= 2:
+                    authors = cand_auth
+                    title = cand_t
+
+    # Style 5: Period-delimited ("Authors. Title. Venue, Year.")
+    if not title:
+        protected = re.sub(r"\b([A-Z])\.", r"\1<DOT>", text)
+        protected = re.sub(r"\bet\s+al\.", "et al<DOT>", protected, flags=re.IGNORECASE)
+        segments = [s.replace("<DOT>", ".").strip() for s in re.split(r"\.\s+", protected) if s.strip()]
+        if len(segments) >= 2:
+            parsed_authors = _parse_author_list(segments[0])
+            if parsed_authors:
+                authors = parsed_authors
+                for seg in segments[1:3]:
+                    cand_t = _clean_extracted_title(seg)
+                    if cand_t and len(cand_t.split()) >= 2:
+                        title = cand_t
+                        break
+
+    return {
+        "title": title,
+        "authors": authors,
+        "year": year,
+        "pmid": pmid,
+    }
+
+
+def _extract_author_year_entries(search_lines: list[str]) -> list[str]:
+    """Extract unnumbered Author-Year bibliography entries (APA / NeurIPS / ICLR / Harvard)."""
+    entries: list[str] = []
+    buf: list[str] = []
+
+    def _flush() -> None:
+        if not buf:
+            return
+        entry = _join_wrapped_lines(buf)
+        buf.clear()
+        if len(entry) >= 25 and _BIB_CUE_RE.search(entry):
+            entries.append(entry)
+
+    for line in search_lines:
+        if not line:
+            if buf and _ENTRY_END_RE.search(buf[-1]):
+                _flush()
+            continue
+        if SECTION_STOP_RE.match(line):
+            break
+        # Skip standalone page numbers
+        if re.match(r"^\d{1,3}$", line):
+            continue
+        if buf and _ENTRY_END_RE.search(buf[-1]) and _AUTHOR_START_RE.match(line):
+            _flush()
+        buf.append(line)
+
+    _flush()
+    return entries
+
+
+def _extract_regex_citation_contexts(
+    body_text: str,
+    citation_numbers: set[int],
+    *,
+    max_per_ref: int = 2,
+    max_chars: int = 240,
+) -> dict[int, list[str]]:
+    """Extract in-text citation sentences for numbered [n] citations from body text."""
+    if not body_text or not citation_numbers:
+        return {}
+    clean_body = _join_wrapped_lines(body_text.splitlines())
+    sentences = re.split(r"(?<=[\.\?!])\s+(?=[A-Z0-9\[])", clean_body)
+    bracket_re = re.compile(r"\[(\d{1,4}(?:\s*[,–\-]\s*\d{1,4})*)\]")
+    contexts: dict[int, list[str]] = {}
+
+    for sent in sentences:
+        if "[" not in sent or len(sent) < 20:
+            continue
+        found_nums: set[int] = set()
+        for m in bracket_re.finditer(sent):
+            group = m.group(1)
+            for token in re.split(r"\s*,\s*", group):
+                rng = re.match(r"^(\d{1,4})\s*[–\-]\s*(\d{1,4})$", token)
+                if rng:
+                    lo, hi = int(rng.group(1)), int(rng.group(2))
+                    if 0 <= hi - lo <= 20:
+                        found_nums.update(range(lo, hi + 1))
+                elif token.isdigit():
+                    found_nums.add(int(token))
+        matched = found_nums & citation_numbers
+        if not matched:
+            continue
+        snippet = _trim_context_snippet(sent, max_chars=max_chars)
+        for num in matched:
+            bucket = contexts.setdefault(num, [])
+            if len(bucket) < max_per_ref and snippet not in bucket:
+                bucket.append(snippet)
+    return contexts
+
+
 def _references_from_regex(pdf_path: str) -> list[Reference]:
-    """Reference strings recovered by numbering patterns and sequential context."""
+    """Reference strings recovered by numbering patterns, author-year layouts, and field parsing."""
     text = _pdftotext(pdf_path)
     if not text.strip():
         return []
@@ -592,15 +937,14 @@ def _references_from_regex(pdf_path: str) -> list[Reference]:
     source_file = os.path.basename(pdf_path)
     lines = [l.strip() for l in text.splitlines()]
 
-    # 1. Search for a section heading
+    # 1. Search for the last References/Bibliography heading (avoids Table of Contents false hits)
     heading_idx = None
     for i, line in enumerate(lines):
         if REF_HEADING_RE.match(line):
             heading_idx = i
-            break
 
     search_lines = lines[heading_idx + 1:] if heading_idx is not None else lines
-    best_cits: list[tuple[int, str]] = []
+    best_cits: list[tuple[int | None, str]] = []
 
     for pat in CITATION_PATTERNS:
         matches = []
@@ -635,7 +979,7 @@ def _references_from_regex(pdf_path: str) -> list[Reference]:
                         prev_line_i = next_line_i
 
                 if len(seq) > len(best_cits):
-                    cits = []
+                    cits: list[tuple[int | None, str]] = []
                     for idx in range(len(seq)):
                         n, start_l, r = seq[idx]
                         end_l = (
@@ -651,27 +995,46 @@ def _references_from_regex(pdf_path: str) -> list[Reference]:
                             if SECTION_STOP_RE.match(l):
                                 break
                             collected.append(l)
-                        full_txt = " ".join(collected).strip()
+                        full_txt = _join_wrapped_lines(collected)
                         if len(full_txt) >= 10:
                             cits.append((n, full_txt))
                     if len(cits) > len(best_cits):
                         best_cits = cits
 
+    # 2. Fall back to Author-Year bibliography parsing when numbered extraction finds < 2 entries
+    if len(best_cits) < 2 and heading_idx is not None:
+        ay_entries = _extract_author_year_entries(search_lines)
+        if len(ay_entries) > len(best_cits):
+            best_cits = [(None, e) for e in ay_entries]
+
+    # 3. Extract in-text citation contexts for numbered citations from the body before References
+    num_set = {n for n, _ in best_cits if n is not None}
+    contexts_by_num: dict[int, list[str]] = {}
+    if heading_idx is not None and num_set:
+        body_text = "\n".join(lines[:heading_idx])
+        contexts_by_num = _extract_regex_citation_contexts(body_text, num_set)
+
     seen = set()
     references: list[Reference] = []
-    for _, raw_ref in best_cits:
+    for num, raw_ref in best_cits:
         if raw_ref not in seen:
             seen.add(raw_ref)
             ext_doi = extract_doi_from_text(raw_ref)
             ext_arxiv = extract_arxiv_from_text(raw_ref)
+            parsed = _parse_raw_reference_fields(raw_ref)
             references.append(
                 Reference(
                     raw_reference=raw_ref,
                     source_file=source_file,
+                    title=parsed["title"],
+                    authors=parsed["authors"],
+                    year=parsed["year"],
                     doi=ext_doi,
                     doi_confidence="high" if ext_doi else None,
                     arxiv_id=ext_arxiv,
+                    pmid=parsed["pmid"],
                     extraction_method="regex",
+                    citation_contexts=tuple(contexts_by_num.get(num, ())) if num is not None else (),
                 )
             )
 
@@ -808,32 +1171,37 @@ def run_extractor() -> dict:
             pipeline_status.update_progress(item_current=0, item_total=0, detail="No PDFs found in raw directory")
             return {"reference_count": 0, "processed": 0, "failed": 0}
 
-        pipeline_status.update_progress(
-            item_current=0,
-            item_total=len(pdfs),
-            detail=f"Checking GROBID server for {len(pdfs)} PDF(s)…",
-        )
-        grobid_ok = grobid_alive()
-        if grobid_ok:
-            pipeline_status.add_event(f"📖 Querying GROBID server for reference extraction ({len(pdfs)} PDF(s))…")
-            pipeline_status.update_progress(detail="Querying GROBID batch endpoint…")
-            try:
-                run_grobid_batch(RAW_DIR, XML_OUTPUT_DIR)
-            except Exception as exc:  # noqa: BLE001 — any client failure means fall back
-                logger.warning(
-                    "GROBID batch failed (%s) — falling back to pattern-based "
-                    "extraction for all %d PDF(s).", exc, len(pdfs),
-                )
-                grobid_ok = False
-                pipeline_status.add_event("⚠️ GROBID batch failed, falling back to regex extraction")
+        all_tei_cached = all(os.path.exists(_tei_path_for(p)) for p in pdfs)
+        if all_tei_cached:
+            logger.info("All %d PDF(s) already have cached TEI XML — skipping GROBID network call.", len(pdfs))
+            pipeline_status.add_event(f"⚡ Using cached GROBID TEI for {len(pdfs)} PDF(s)")
+            grobid_ok = True
         else:
-            logger.warning(
-                "GROBID at %s is not responding — falling back to pattern-based "
-                "extraction for all %d PDF(s). References will lack DOIs, authors "
-                "and years; Agent 2 will resolve what it can via Crossref.",
-                GROBID_SERVER, len(pdfs),
+            pipeline_status.update_progress(
+                item_current=0,
+                item_total=len(pdfs),
+                detail=f"Checking GROBID server for {len(pdfs)} PDF(s)…",
             )
-            pipeline_status.add_event("⚠️ GROBID offline, using pattern-based reference extraction")
+            grobid_ok = grobid_alive()
+            if grobid_ok:
+                pipeline_status.add_event(f"📖 Querying GROBID server for reference extraction ({len(pdfs)} PDF(s))…")
+                pipeline_status.update_progress(detail="Querying GROBID batch endpoint…")
+                try:
+                    run_grobid_batch(RAW_DIR, XML_OUTPUT_DIR)
+                except Exception as exc:  # noqa: BLE001 — any client failure means fall back
+                    logger.warning(
+                        "GROBID batch failed (%s) — falling back to pattern-based "
+                        "extraction for all %d PDF(s).", exc, len(pdfs),
+                    )
+                    grobid_ok = False
+                    pipeline_status.add_event("⚠️ GROBID batch failed, falling back to regex extraction")
+            else:
+                logger.warning(
+                    "GROBID at %s is not responding — falling back to pattern-based "
+                    "extraction for all %d PDF(s). Using structured regex fallback.",
+                    GROBID_SERVER, len(pdfs),
+                )
+                pipeline_status.add_event("⚠️ GROBID offline, using structured regex reference extraction")
 
         processed_dir = os.path.join(RAW_DIR, "processed")
         failed_dir = os.path.join(RAW_DIR, "failed")

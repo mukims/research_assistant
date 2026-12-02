@@ -98,10 +98,15 @@ def run_ingestor(workers: int = 1, force: bool = False):
             pipeline_status.update_progress(detail="No download manifest found")
             return
 
-        with open(DOWNLOADED_JSON_PATH, "r") as f:
-            downloaded = json.load(f)
+        try:
+            with open(DOWNLOADED_JSON_PATH, "r", encoding="utf-8") as f:
+                downloaded = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.error("Could not read download manifest %s: %s", DOWNLOADED_JSON_PATH, exc)
+            pipeline_status.update_progress(detail="Download manifest unreadable")
+            return
 
-        if not downloaded:
+        if not isinstance(downloaded, dict) or not downloaded:
             logger.info("Download manifest is empty — nothing to ingest.")
             pipeline_status.update_progress(detail="Download manifest is empty")
             return
@@ -111,29 +116,38 @@ def run_ingestor(workers: int = 1, force: bool = False):
 
         pdfs = _pdfs_from_manifest(downloaded)
 
-        # Ingest abstract-only tier fallbacks
-        from research_assistant.shared import manifest
-        from research_assistant.shared.store_dedupe import title_key
-        titles_map = {}
-        try:
-            from research_assistant.config import PAPER_INDEX_PATH
-            from research_assistant.shared.db import open_store, COLLECTION_NAME
-            from research_assistant.shared.paper_index import PaperIndex
-            from research_assistant.shared.store_dedupe import ingested_titles
-            col = open_store().get_collection(name=COLLECTION_NAME)
-            idx = PaperIndex.load(PAPER_INDEX_PATH)
-            ingested_set = set(manifest.load().keys())
-            titles_map = ingested_titles(col, idx, ingested_set)
-        except Exception as exc:
-            logger.warning("Could not build ingested titles map for abstract deduplication: %s", exc)
-            titles_map = {}
+        # Ingest abstract-only tier fallbacks only when any abstract-only records exist
+        abstract_candidates = [
+            (key, record)
+            for key, record in downloaded.items()
+            if isinstance(record, dict)
+            and record.get("evidence_tier") == "abstract_only"
+            and record.get("abstract")
+        ]
 
         abstract_corpus = []
         abstract_keys = []
-        manifest_dirty = False
-        aliases_to_add = []
-        for key, record in downloaded.items():
-            if record.get("evidence_tier") == "abstract_only" and record.get("abstract"):
+        if abstract_candidates:
+            from research_assistant.shared import manifest
+            from research_assistant.shared.store_dedupe import title_key
+
+            titles_map = {}
+            try:
+                from research_assistant.config import PAPER_INDEX_PATH
+                from research_assistant.shared.db import open_store, COLLECTION_NAME
+                from research_assistant.shared.paper_index import PaperIndex
+                from research_assistant.shared.store_dedupe import ingested_titles
+                col = open_store().get_collection(name=COLLECTION_NAME)
+                idx = PaperIndex.load(PAPER_INDEX_PATH)
+                ingested_set = set(manifest.load().keys())
+                titles_map = ingested_titles(col, idx, ingested_set)
+            except Exception as exc:
+                logger.warning("Could not build ingested titles map for abstract deduplication: %s", exc)
+                titles_map = {}
+
+            manifest_dirty = False
+            aliases_to_add = []
+            for key, record in abstract_candidates:
                 doc_key = record.get("key") or key
                 tk = title_key(record.get("title"))
                 if tk and tk in titles_map and titles_map[tk] != doc_key:
@@ -178,34 +192,39 @@ def run_ingestor(workers: int = 1, force: bool = False):
                     },
                 })
                 abstract_keys.append(doc_key)
-        if aliases_to_add:
-            try:
-                from research_assistant.config import PAPER_INDEX_PATH
-                from research_assistant.shared.paper_index import edit as edit_paper_index
-                with edit_paper_index(PAPER_INDEX_PATH) as idx_edit:
-                    for al, kp in aliases_to_add:
-                        idx_edit.add_alias(al, kp)
-            except Exception as exc:
-                logger.debug("Could not persist abstract->fulltext aliases: %s", exc)
-        if manifest_dirty:
-            try:
-                from research_assistant.shared.atomic import atomic_write_json
-                atomic_write_json(DOWNLOADED_JSON_PATH, downloaded, ensure_ascii=False)
-            except Exception as exc:
-                logger.debug("Could not persist canonical_document on downloaded.json: %s", exc)
-        if abstract_corpus:
-            logger.info("Ingesting %d abstract-only paper(s)...", len(abstract_keys))
-            from research_assistant.shared.ingestion import upsert_corpus, last_summary_run
-            upsert_corpus(abstract_corpus)
-            failed_summary_docs = set(last_summary_run.get("failed_docs", []))
-            marked_abstracts = [k for k in abstract_keys if k not in failed_summary_docs]
-            if marked_abstracts:
-                manifest.add_many(marked_abstracts)
+
+            if aliases_to_add:
+                try:
+                    from research_assistant.config import PAPER_INDEX_PATH
+                    from research_assistant.shared.paper_index import edit as edit_paper_index
+                    with edit_paper_index(PAPER_INDEX_PATH) as idx_edit:
+                        for al, kp in aliases_to_add:
+                            idx_edit.add_alias(al, kp)
+                except Exception as exc:
+                    logger.debug("Could not persist abstract->fulltext aliases: %s", exc)
+            if manifest_dirty:
+                try:
+                    from research_assistant.shared.atomic import atomic_write_json
+                    atomic_write_json(DOWNLOADED_JSON_PATH, downloaded, ensure_ascii=False)
+                except Exception as exc:
+                    logger.debug("Could not persist canonical_document on downloaded.json: %s", exc)
+            if abstract_corpus and not pipeline_status.is_cancel_requested():
+                logger.info("Ingesting %d abstract-only paper(s)...", len(abstract_keys))
+                from research_assistant.shared.ingestion import upsert_corpus, last_summary_run
+                upsert_corpus(abstract_corpus)
+                failed_summary_docs = set(last_summary_run.get("failed_docs", []))
+                marked_abstracts = [k for k in abstract_keys if k not in failed_summary_docs]
+                if marked_abstracts:
+                    manifest.add_many(marked_abstracts)
+
+        if pipeline_status.is_cancel_requested():
+            logger.info("Ingestion cancelled by user via UI.")
+            return {"processed": len(abstract_keys), "skipped": 0, "inserted": len(abstract_corpus), "failed": []}
 
         if not pdfs:
             if abstract_corpus:
-                logger.info("Ingested %d abstract-only papers (no PDF files to ingest).", len(abstract_corpus))
-                return {"processed": len(abstract_corpus), "skipped": 0, "inserted": len(abstract_corpus), "failed": []}
+                logger.info("Ingested %d abstract-only paper(s) (no PDF files to ingest).", len(abstract_keys))
+                return {"processed": len(abstract_keys), "skipped": 0, "inserted": len(abstract_corpus), "failed": []}
             logger.info("No usable PDF paths in the download manifest — nothing to ingest.")
             pipeline_status.update_progress(detail="No usable PDF paths in download manifest")
             return

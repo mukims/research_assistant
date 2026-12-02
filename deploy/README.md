@@ -54,6 +54,68 @@ make docker-down    # docker compose down
 
 Source tarballs and Python wheels can be built into `dist/` with `make dist`.
 
+## Google Cloud Deployment (NVIDIA L4 GPU + Ollama Gemma 4, or Hosted Gemini)
+
+Marvin supports two Google Cloud GPU architectures for **Ollama + Gemma 4** (zero external LLM API keys, full multimodal Index v3 with `embeddinggemma-2` so your local `data/` corpus works directly without re-indexing), plus an optional CPU-only Gemini API mode:
+
+### Option A: Cloud Run GPU (Serverless NVIDIA L4 — Scales to \$0 When Idle)
+
+`deploy/gcp_deploy.sh` defaults to `--backend ollama-gpu`, deploying a single Cloud Run Gen2 GPU service with:
+
+- **NVIDIA L4 GPU sidecar (`ollama`):** Built from `deploy/Dockerfile.ollama` (`cloudbuild.ollama.yaml`) with `gemma4:e2b` (or any `--ollama-model`) and `embeddinggemma-2` **pre-baked** into Artifact Registry so Cloud Run image streaming boots the GPU server in seconds with zero cold-start downloads (`OLLAMA_KEEP_ALIVE=-1`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_MAX_LOADED_MODELS=2`, `4` vCPU, `16Gi` RAM, `nvidia.com/gpu: 1`).
+- **Persistent Corpus (GCS FUSE):** Mounts a Cloud Storage bucket at `/data` (`CITATION_DATA_DIR=/data`, `--max-instances=1` for single-writer safety on LanceDB and JSON manifests). Sync an existing local corpus with `gcloud storage rsync -r data/ gs://YOUR_BUCKET/`.
+- **Optional GROBID Sidecar:** Includes `grobid/grobid:0.8.1` on `127.0.0.1:8070`, or pass `--no-grobid` for faster cold starts using regex fallback.
+- **IAM-Protected by Default:** Keeps the URL private unless `--allow-unauthenticated` is passed; optional `APP_PASSWORD`, `OPENALEX_API_KEY`, and `S2_API_KEY` bind from Secret Manager.
+
+```bash
+gcloud auth login
+gcloud config set project YOUR_PROJECT_ID
+
+# 1. Preview all commands and the rendered GPU Cloud Run YAML (no resources touched)
+deploy/gcp_deploy.sh --project YOUR_PROJECT_ID --region us-central1 --dry-run --print-yaml
+
+# 2. Deploy Cloud Run with NVIDIA L4 GPU + Ollama (gemma4:e2b + embeddinggemma-2) + GROBID
+deploy/gcp_deploy.sh --project YOUR_PROJECT_ID \
+  --region us-central1 \
+  --unpaywall-email you@university.edu
+
+# 3. Fast code-only redeploys later (reuses the pre-baked Ollama image)
+deploy/gcp_deploy.sh --project YOUR_PROJECT_ID --region us-central1 --skip-ollama-build
+
+# 4. Access the IAM-protected UI locally
+gcloud run services proxy marvin --region=us-central1 --project=YOUR_PROJECT_ID
+```
+
+> **Supported Cloud Run L4 GPU regions:** `us-central1`, `us-east4`, `europe-west1`, `europe-west4`, `asia-southeast1`. To run a larger Gemma 4 variant in the 24 GB L4 VRAM, pass `--ollama-model <tag>`.
+
+### Option B: Compute Engine NVIDIA L4 GPU VM (`g2-standard-4`, Local SSD)
+
+Prefer a dedicated GPU VM for fast local SSD LanceDB performance, uninterrupted overnight corpus rebuilds, or Spot VM discounts? Use `deploy/gcp_gpu_vm.sh` + `docker-compose.gpu.yml`:
+
+```bash
+# Preview VM creation command (add --spot for Spot GPU pricing)
+deploy/gcp_gpu_vm.sh --project YOUR_PROJECT_ID --zone us-central1-a --dry-run
+
+# Provision g2-standard-4 (1x NVIDIA L4, 150 GB SSD, Deep Learning Ubuntu image)
+deploy/gcp_gpu_vm.sh --project YOUR_PROJECT_ID --zone us-central1-a
+```
+
+Then SSH in with local port forwarding (`-L 8501:127.0.0.1:8501`), start `docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build -d`, and run `ollama pull gemma4:e2b` + `ollama pull embeddinggemma-2` inside the `marvin-ollama` container.
+
+### Option C: CPU-Only Cloud Run (Remote GPU Ollama or Hosted Gemini API)
+
+```bash
+# Point CPU Cloud Run at an external GPU Ollama endpoint
+deploy/gcp_deploy.sh --project YOUR_PROJECT_ID \
+  --backend ollama-remote \
+  --ollama-url https://your-ollama-gpu-host
+
+# Or run CPU-only with Gemini API + gemini-embedding-001 (Index v4, Secret Manager)
+printf '%s' "$GEMINI_API_KEY" | gcloud secrets create marvin-gemini-api-key \
+  --data-file=- --replication-policy=automatic --project=YOUR_PROJECT_ID
+deploy/gcp_deploy.sh --project YOUR_PROJECT_ID --backend gemini
+```
+
 ## Rebuilding or Refreshing Index v3 (Docling & LanceDB)
 
 > **Note:** Index v3 runs natively on **LanceDB** + **Docling** (`PyPdfiumDocumentBackend` with bounded batch/queue memory) via `scripts/rebuild_corpus_docling.py`. `deploy/migrate_setup.sh` remains available as a machine setup helper (Python 3.10–3.12 virtualenv, `ollama pull embeddinggemma-2`, and Docker GROBID startup; pass `--check-only` to inspect without modifying anything).

@@ -11,6 +11,7 @@ MAIN_TABS = [
     "Research chat",
     "Corpus library",
     "Labs",
+    "Performance",
     "How to use",
 ]
 

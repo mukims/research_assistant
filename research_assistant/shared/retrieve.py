@@ -77,13 +77,18 @@ def rank_documents(query: str, k: int = DOC_SELECT_K) -> list[dict]:
         n_results=min(k, n),
         include=["documents", "metadatas", "distances"],
     )
+    docs_batch = res.get("documents") or []
+    metas_batch = res.get("metadatas") or []
+    dists_batch = res.get("distances") or []
+    if not docs_batch or not docs_batch[0]:
+        return []
     out = []
     for summary, meta, dist in zip(
-        res["documents"][0], res["metadatas"][0], res["distances"][0]
+        docs_batch[0], metas_batch[0], dists_batch[0]
     ):
         out.append({
-            "document": meta.get("document", "?"),
-            "citation": meta.get("citation_source", ""),
+            "document": (meta or {}).get("document", "?"),
+            "citation": (meta or {}).get("citation_source", ""),
             "summary": summary,
             "score": round(1.0 - dist, 4),
         })
@@ -139,9 +144,11 @@ def flat_documents(query: str, k: int = DOC_FLAT_K, exclude=()) -> list[dict]:
         exclude_types=EXCLUDED_FROM_EVIDENCE,
     )
     docs = []
+    seen_docs = set(exclude)
     for h in hits:
         d = (h.get("metadata") or {}).get("document")
-        if d and d not in docs and d not in exclude:
+        if d and d not in seen_docs:
+            seen_docs.add(d)
             docs.append(d)
     records = summary_records(docs)
     out = []
@@ -403,6 +410,15 @@ def research_answer(query: str, top_k: int = DEFAULT_TOP_K, mode: str | None = N
     t_start = time.perf_counter()
     ranked = shortlist_documents(query)
     if not ranked:
+        from research_assistant.shared.metrics import record_metric
+
+        record_metric(
+            "retrieval",
+            "research_answer",
+            (time.perf_counter() - t_start) * 1000.0,
+            ok=True,
+            meta={"mode": mode, "docs_selected": 0, "hits": 0},
+        )
         return None
 
     t0 = time.perf_counter()
@@ -442,17 +458,23 @@ def research_answer(query: str, top_k: int = DEFAULT_TOP_K, mode: str | None = N
             return {"key": key, "document": r["document"], "citation": title, "notes": text,
                     "relevant": relevant, "passages_used": len(hits), "seconds": round(time.perf_counter() - t1, 1)}
 
-        workers = min(len(selected), 8) if selected else 1
+        from research_assistant import config as _cfg
+        effective_backend = (backend or getattr(_cfg, "LLM_BACKEND", "ollama") or "ollama").lower()
+        workers = 1 if effective_backend == "ollama" else (min(len(selected), 8) if selected else 1)
         if workers <= 1:
             for r in selected:
                 note = _get_note(r)
                 notes.append(note)
                 emit("notes", note)
         else:
+            notes = [None] * len(selected)
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                notes = list(executor.map(_get_note, selected))
-            for note in notes:
-                emit("notes", note)
+                fut_to_idx = {executor.submit(_get_note, r): idx for idx, r in enumerate(selected)}
+                for fut in concurrent.futures.as_completed(fut_to_idx):
+                    idx = fut_to_idx[fut]
+                    note = fut.result()
+                    notes[idx] = note
+                    emit("notes", note)
 
         t_map = time.perf_counter() - t0
         material = "\n\n".join(f"[{n['key']}] {n['citation']}\n{n['notes']}" for n in notes)
@@ -472,6 +494,22 @@ def research_answer(query: str, top_k: int = DEFAULT_TOP_K, mode: str | None = N
     used, unknown = check_citation_keys(answer, set(keys))
     irrelevant = {n["key"] for n in notes if not n["relevant"]}
     citations = [keys[k] for k in used if k in keys]
+    total_sec = time.perf_counter() - t_start
+
+    from research_assistant.shared.metrics import record_metric
+
+    record_metric(
+        "retrieval",
+        "research_answer",
+        total_sec * 1000.0,
+        ok=True,
+        meta={
+            "mode": mode,
+            "docs_selected": len(selected),
+            "hits": len(all_hits),
+            "unverified_citations": len(unknown),
+        },
+    )
 
     return {
         "suggestion": answer,
@@ -484,6 +522,6 @@ def research_answer(query: str, top_k: int = DEFAULT_TOP_K, mode: str | None = N
         "unverified_citations": unknown,
         "irrelevant_cited": [k for k in used if k in irrelevant],
         "timings": {"gate": round(t_gate, 1), "map": round(t_map, 1), "reduce": round(t_reduce, 1),
-                    "total": round(time.perf_counter() - t_start, 1)},
+                    "total": round(total_sec, 1)},
     }
 

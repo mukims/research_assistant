@@ -8,15 +8,54 @@ singleton instance across many calls (needed for the planned Agent 5's
 per-sentence loop).
 """
 
+from collections import OrderedDict
 import os
 import re
+import threading
+import time
 import numpy as np
 
 from research_assistant.config import RRF_K, DEFAULT_TOP_K, EXCLUDED_FROM_EVIDENCE
 from research_assistant.shared.log import get_logger
+from research_assistant.shared.metrics import track_tool
 from research_assistant.shared.tokenize import tokenize, legacy_tokenize
 
 logger = get_logger("search")
+
+
+_QUERY_EMBED_CACHE_MAX = 32
+_QUERY_EMBED_CACHE_TTL_SEC = 60.0
+_query_embed_cache: OrderedDict[tuple[int, str], tuple[float, object, list[float]]] = OrderedDict()
+_query_embed_lock = threading.Lock()
+
+
+def clear_query_embed_cache() -> None:
+    with _query_embed_lock:
+        _query_embed_cache.clear()
+
+
+def _embed_query_cached(embeddings_model, query: str) -> list[float]:
+    """Short-TTL bounded cache so repeated searches with the same query (e.g.
+    per-paper Stage-2 retrieval, Agent 7 global+focus search, Agent 8 multi-cite
+    sentences) embed the query once instead of N times."""
+    cache_key = (id(embeddings_model), query)
+    now = time.monotonic()
+    with _query_embed_lock:
+        hit = _query_embed_cache.get(cache_key)
+        if hit is not None:
+            ts, cached_model, vec = hit
+            if cached_model is embeddings_model and (now - ts) <= _QUERY_EMBED_CACHE_TTL_SEC:
+                _query_embed_cache.move_to_end(cache_key)
+                return vec
+            _query_embed_cache.pop(cache_key, None)
+
+    vec = embeddings_model.embed_query(query)
+    with _query_embed_lock:
+        _query_embed_cache[cache_key] = (time.monotonic(), embeddings_model, vec)
+        _query_embed_cache.move_to_end(cache_key)
+        while len(_query_embed_cache) > _QUERY_EMBED_CACHE_MAX:
+            _query_embed_cache.popitem(last=False)
+    return vec
 
 
 def _get_embeddings():
@@ -82,12 +121,48 @@ def hybrid_search(
     Returns:
         list[dict]: Each entry has keys: chunk_index, text, metadata, rrf_score.
     """
+    backend_kind = "lancedb" if getattr(collection, "is_lancedb", False) else "bm25_chroma"
+    with track_tool(
+        "retrieval",
+        "hybrid_search",
+        {"top_k": top_k, "backend": backend_kind, "scoped": bool(doc_filter)},
+    ) as _metric_meta:
+        results = _hybrid_search_impl(
+            query=query,
+            collection=collection,
+            bm25=bm25,
+            texts=texts,
+            metadatas=metadatas,
+            top_k=top_k,
+            rrf_k=rrf_k,
+            embeddings_model=embeddings_model,
+            doc_filter=doc_filter,
+            exclude_types=exclude_types,
+            exclude_docs=exclude_docs,
+        )
+        _metric_meta["hits"] = len(results)
+        return results
+
+
+def _hybrid_search_impl(
+    query: str,
+    collection,
+    bm25,
+    texts: list[str],
+    metadatas: list[dict],
+    top_k: int = DEFAULT_TOP_K,
+    rrf_k: int = RRF_K,
+    embeddings_model=None,
+    doc_filter: set | None = None,
+    exclude_types: set | None = None,
+    exclude_docs: set | None = None,
+) -> list[dict]:
     if embeddings_model is None:
         embeddings_model = _get_embeddings()
 
     # Fast path: Native LanceDB hybrid search (zero-RAM paging, native Tantivy FTS + vector RRF)
     if getattr(collection, "is_lancedb", False):
-        query_emb = embeddings_model.embed_query(query)
+        query_emb = _embed_query_cached(embeddings_model, query)
         return collection.search_hybrid(
             query=query,
             query_vector=query_emb,
@@ -97,6 +172,9 @@ def hybrid_search(
             exclude_types=exclude_types,
             exclude_docs=exclude_docs,
         )
+
+    if top_k <= 0:
+        return []
 
     # k_cand is the dense side's candidate count (Chroma filters before it ranks).
     k_cand = max(60, top_k * 10) if (doc_filter or exclude_docs) else max(15, top_k * 3)
@@ -115,6 +193,8 @@ def hybrid_search(
         """Positions of the k highest scores, best first. Partitions instead of
         sorting everything: Agent 5 calls this once per sentence needing a
         citation, and a full argsort is O(n log n) over every chunk each time."""
+        if k <= 0 or len(scores) == 0:
+            return []
         if k < len(scores):
             top_unordered = np.argpartition(scores, -k)[-k:]
             return top_unordered[np.argsort(scores[top_unordered])[::-1]]
@@ -131,16 +211,19 @@ def hybrid_search(
             and (not exclude_types or _meta(i).get("type") not in exclude_types)
             and (not exclude_docs or _meta(i).get("document") not in exclude_docs)
         ]
-        if hasattr(bm25, "get_batch_scores"):          # rank_bm25: scores only these, not every chunk
+        if not pool:
+            sparse_top_indices = []
+        elif hasattr(bm25, "get_batch_scores"):          # rank_bm25: scores only these, not every chunk
             pool_scores = np.asarray(bm25.get_batch_scores(tokenized_query, pool), dtype=float)
+            sparse_top_indices = [pool[j] for j in _top(pool_scores, k_cand)]
         else:
             pool_scores = np.asarray(bm25.get_scores(tokenized_query), dtype=float)[pool]
-        sparse_top_indices = [pool[j] for j in _top(pool_scores, k_cand)]
+            sparse_top_indices = [pool[j] for j in _top(pool_scores, k_cand)]
     else:
         sparse_top_indices = _top(np.asarray(bm25.get_scores(tokenized_query), dtype=float), k_cand)
 
     # 2. Dense (embedding) retrieval
-    query_emb = embeddings_model.embed_query(query)
+    query_emb = _embed_query_cached(embeddings_model, query)
     dense_results = collection.query(
         query_embeddings=[query_emb],
         n_results=k_cand,
@@ -261,6 +344,7 @@ def expand_neighbours(results, texts, metadatas, window: int = 1):
 
 _CROSS_ENCODER = None
 _CROSS_ENCODER_TRIED = False
+_CROSS_ENCODER_LOCK = threading.Lock()
 
 
 def resolve_cross_encoder_target(
@@ -301,25 +385,30 @@ def get_cross_encoder():
     global _CROSS_ENCODER, _CROSS_ENCODER_TRIED
     if _CROSS_ENCODER_TRIED:
         return _CROSS_ENCODER
-    _CROSS_ENCODER_TRIED = True
+    with _CROSS_ENCODER_LOCK:
+        if _CROSS_ENCODER_TRIED:
+            return _CROSS_ENCODER
 
-    target = resolve_cross_encoder_target()
-    if not target:
-        _CROSS_ENCODER = None
-        return None
+        target = resolve_cross_encoder_target()
+        if not target:
+            _CROSS_ENCODER = None
+            _CROSS_ENCODER_TRIED = True
+            return None
 
-    try:
-        from sentence_transformers import CrossEncoder
         try:
-            _CROSS_ENCODER = CrossEncoder(target, local_files_only=True)
-        except Exception:
-            if os.path.isdir(target):
-                raise
-            _CROSS_ENCODER = CrossEncoder(target)
-    except Exception as exc:
-        logger.debug("CrossEncoder not available (%s); using deterministic lexical reranker.", exc)
-        _CROSS_ENCODER = None
-    return _CROSS_ENCODER
+            from sentence_transformers import CrossEncoder
+            try:
+                _CROSS_ENCODER = CrossEncoder(target, local_files_only=True)
+            except Exception:
+                if os.path.isdir(target):
+                    raise
+                _CROSS_ENCODER = CrossEncoder(target)
+        except Exception as exc:
+            logger.debug("CrossEncoder not available (%s); using deterministic lexical reranker.", exc)
+            _CROSS_ENCODER = None
+        finally:
+            _CROSS_ENCODER_TRIED = True
+        return _CROSS_ENCODER
 
 
 _RERANK_STOPWORDS = frozenset({
@@ -460,6 +549,31 @@ def rerank_candidates(
     deterministic lexical + technical/numeric + section-diversity reranker
     when Cross-Encoder is disabled.
     """
+    with track_tool(
+        "retrieval",
+        "rerank_candidates",
+        {"candidates_in": len(candidates) if candidates else 0, "top_k": top_k},
+    ) as _metric_meta:
+        res = _rerank_candidates_impl(
+            query=query,
+            candidates=candidates,
+            top_k=top_k,
+            claim_text=claim_text,
+            neighbour_window=neighbour_window,
+            primary_k=primary_k,
+        )
+        _metric_meta["hits"] = len(res)
+        return res
+
+
+def _rerank_candidates_impl(
+    query: str,
+    candidates: list[dict],
+    top_k: int = DEFAULT_TOP_K,
+    claim_text: str | None = None,
+    neighbour_window: int = 1,
+    primary_k: int | None = None,
+) -> list[dict]:
     if not candidates:
         return []
     if len(candidates) <= 1:

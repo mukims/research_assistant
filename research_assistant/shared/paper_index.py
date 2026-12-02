@@ -85,6 +85,43 @@ class PaperIndex:
         self.path = path
         self._papers: dict[str, PaperEntry] = dict(papers) if papers else {}
         self._aliases: dict[str, str] = dict(aliases) if aliases else {}
+        self._lookup_dirty: bool = True
+        self._by_doi: dict[str, PaperEntry] = {}
+        self._by_arxiv: dict[str, PaperEntry] = {}
+        self._by_title: dict[str, list[tuple[PaperEntry, frozenset[str]]]] = {}
+        self._lookup_lock = threading.Lock()
+
+    def _invalidate_lookups(self) -> None:
+        self._lookup_dirty = True
+
+    def _ensure_lookups(self) -> None:
+        if not self._lookup_dirty:
+            return
+        with self._lookup_lock:
+            if not self._lookup_dirty:
+                return
+            by_doi: dict[str, PaperEntry] = {}
+            by_arxiv: dict[str, PaperEntry] = {}
+            by_title: dict[str, list[tuple[PaperEntry, frozenset[str]]]] = defaultdict(list)
+            for entry in self._papers.values():
+                for d in entry.dois:
+                    if not is_placeholder_doi(d):
+                        nd = normalise_doi(d)
+                        if nd and nd not in by_doi:
+                            by_doi[nd] = entry
+                for a in entry.arxiv_ids:
+                    na = normalise_arxiv(a)
+                    if na and na not in by_arxiv:
+                        by_arxiv[na] = entry
+                ft = fold_title(entry.title)
+                if ft:
+                    surnames = frozenset(k for a in entry.first_authors if (k := surname_key(a)) is not None)
+                    if surnames:
+                        by_title[ft].append((entry, surnames))
+            self._by_doi = by_doi
+            self._by_arxiv = by_arxiv
+            self._by_title = by_title
+            self._lookup_dirty = False
 
     @classmethod
     def load(cls, path: str) -> "PaperIndex":
@@ -143,6 +180,7 @@ class PaperIndex:
         if len(filtered_dois) != len(entry.dois):
             entry = replace(entry, dois=filtered_dois)
         self._papers[entry.document] = entry
+        self._invalidate_lookups()
 
     def get(self, document: str) -> PaperEntry | None:
         return self._papers.get(document)
@@ -152,15 +190,15 @@ class PaperIndex:
         norm_arxiv = normalise_arxiv(arxiv_id) if arxiv_id else None
         if not norm_doi and not norm_arxiv:
             return None
-        for entry in self._papers.values():
-            if norm_doi:
-                for d in entry.dois:
-                    if not is_placeholder_doi(d) and normalise_doi(d) == norm_doi:
-                        return entry
-            if norm_arxiv:
-                for a in entry.arxiv_ids:
-                    if normalise_arxiv(a) == norm_arxiv:
-                        return entry
+        self._ensure_lookups()
+        if norm_doi:
+            hit = self._by_doi.get(norm_doi)
+            if hit is not None:
+                return hit
+        if norm_arxiv:
+            hit = self._by_arxiv.get(norm_arxiv)
+            if hit is not None:
+                return hit
         return None
 
     def find_all_by_title_author(
@@ -176,13 +214,14 @@ class PaperIndex:
         if not query_keys:
             return []
 
+        self._ensure_lookups()
+        candidates = self._by_title.get(folded_title)
+        if not candidates:
+            return []
         matches = []
-        for entry in self._papers.values():
+        for entry, entry_keys in candidates:
             if exclude and entry.document == exclude:
                 continue
-            if fold_title(entry.title) != folded_title:
-                continue
-            entry_keys = {k for a in entry.first_authors if (k := surname_key(a)) is not None}
             if query_keys & entry_keys:
                 matches.append(entry)
         return matches
@@ -218,6 +257,7 @@ class PaperIndex:
                 new_dois = tuple(d for d in new_dois if not is_placeholder_doi(d))
                 self._papers[keeper] = replace(keeper_entry, dois=new_dois, arxiv_ids=new_arxiv)
             self.add_alias(document, keeper)
+        self._invalidate_lookups()
 
     def repoint_path(self, old_path: str, new_path: str) -> int:
         norm_old = os.path.abspath(old_path)
@@ -226,6 +266,8 @@ class PaperIndex:
             if entry.path and os.path.abspath(entry.path) == norm_old:
                 self._papers[doc] = replace(entry, path=new_path)
                 count += 1
+        if count:
+            self._invalidate_lookups()
         return count
 
     def resolve(self, document_or_alias: str) -> PaperEntry | None:

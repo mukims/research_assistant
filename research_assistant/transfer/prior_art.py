@@ -267,8 +267,11 @@ class PriorArtClient:
                 oa_payload = self.get_json(OPENALEX_URL, oa_params)
                 oa_hits = parse_openalex(oa_payload)
             except Exception as exc:
-                logger.warning("OpenAlex prior-art lookup failed for query %r: %s", query, exc)
-                provider_errors.append(f"openalex: {exc}")
+                from research_assistant.shared.fetch import redact_api_key
+
+                safe_err = redact_api_key(str(exc))
+                logger.warning("OpenAlex prior-art lookup failed for query %r: %s", query, safe_err)
+                provider_errors.append(f"openalex: {safe_err}")
 
             arxiv_params: dict[str, str | int] = {
                 "search_query": f"all:{query}",

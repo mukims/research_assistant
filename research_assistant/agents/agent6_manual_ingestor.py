@@ -29,10 +29,13 @@ try:
     from watchdog.observers import Observer
     from watchdog.events import FileSystemEventHandler
 except ImportError:
-    print("Error: 'watchdog' is not installed. Run: pip install watchdog")
-    sys.exit(1)
+    Observer = None
+
+    class FileSystemEventHandler:  # type: ignore[no-redef]
+        """Fallback base class when watchdog is not installed (watch mode unavailable)."""
 
 from research_assistant.config import PULLED_PDFS_DIR, MANUAL_COOLDOWN_SECONDS
+from research_assistant.shared.fetch import is_saved_pdf
 from research_assistant.shared.log import get_logger
 from research_assistant.shared.ingestion import ingest_pdfs
 
@@ -46,27 +49,16 @@ def ingest_manual_pdf(
     pdf_path: str,
     citation_string: str | None = None,
     workers: int = 1,
+    force: bool = False,
     enable_ocr: bool | None = None,
     ocr_engine: str | None = None,
 ):
     """
-    Ingest a single manually placed PDF into the ChromaDB vector database.
+    Ingest a single manually placed PDF into the vector database.
 
     Delegates to the shared ingestion path, so a PDF dropped here is subject to
     the same already-ingested check and manifest bookkeeping as one that arrives
-    via Agent 3 — re-dropping a paper no longer re-parses it.
-
-    Args:
-        pdf_path:        Absolute or relative path to the PDF file.
-        citation_string: Optional citation/reference label to tag the document with.
-                         If None, the PDF filename (without extension) is used.
-        workers:         Worker processes for the parsing stage (single file, so
-                         this is only useful if the file is very large).
-        enable_ocr:      Enable OCR for scanned/image-only PDFs (defaults to config.OCR_ENABLED).
-        ocr_engine:      OCR engine to use ("easyocr" or "vlm").
-
-    Returns:
-        dict: The result summary from :func:`shared.ingestion.ingest_pdfs`.
+    via Agent 3 — re-dropping a paper no longer re-parses it unless *force* is True.
     """
     if citation_string is None:
         from research_assistant.agents.agent3_ingestor import resolve_labels_for_pdfs
@@ -75,7 +67,7 @@ def ingest_manual_pdf(
         citation_string = labels.get(pdf_path) or os.path.splitext(os.path.basename(pdf_path))[0]
 
     logger.info("Ingesting %s (citation label: '%s')", pdf_path, citation_string)
-    kwargs = {}
+    kwargs = {"skip_ingested": not force}
     if enable_ocr is not None:
         kwargs["enable_ocr"] = enable_ocr
     if ocr_engine is not None:
@@ -117,11 +109,12 @@ def ingest_directory(
 
 
 class ManualPDFHandler(FileSystemEventHandler):
-    """Debounced watchdog handler for the pulled_pdfs/ directory."""
+    """Debounced, serialized watchdog handler for the pulled_pdfs/ directory."""
 
     def __init__(self):
         self._timers: dict[str, threading.Timer] = {}
         self._lock = threading.Lock()
+        self._ingest_lock = threading.Lock()
 
     def on_created(self, event):
         self._schedule(event)
@@ -138,6 +131,7 @@ class ManualPDFHandler(FileSystemEventHandler):
             if path in self._timers:
                 self._timers[path].cancel()
             timer = threading.Timer(MANUAL_COOLDOWN_SECONDS, self._process, args=[path])
+            timer.daemon = True
             self._timers[path] = timer
             timer.start()
             logger.info(
@@ -149,7 +143,14 @@ class ManualPDFHandler(FileSystemEventHandler):
     def _process(self, path):
         with self._lock:
             self._timers.pop(path, None)
-        ingest_manual_pdf(path)
+        if not is_saved_pdf(path):
+            logger.warning("Skipping %s — file missing or not a valid PDF.", os.path.basename(path))
+            return
+        with self._ingest_lock:
+            try:
+                ingest_manual_pdf(path)
+            except Exception as exc:
+                logger.exception("Manual PDF ingestion failed for %s: %s", os.path.basename(path), exc)
 
 
 # ─── Entrypoint ───────────────────────────────────────────────────────────────
@@ -216,10 +217,15 @@ def main():
             args.once,
             citation_string=args.citation,
             workers=args.workers,
+            force=args.force,
             enable_ocr=args.ocr,
             ocr_engine=args.ocr_engine,
         )
         return
+
+    if Observer is None:
+        logger.error("'watchdog' is not installed — watch mode is unavailable. Install watchdog or use --once / --dir.")
+        sys.exit(1)
 
     os.makedirs(PULLED_PDFS_DIR, exist_ok=True)
     handler = ManualPDFHandler()

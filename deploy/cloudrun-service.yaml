@@ -1,0 +1,86 @@
+# Cloud Run v2 Knative service specification template for Marvin the Citebot.
+#
+# Rendered and deployed automatically by deploy/gcp_deploy.sh in one of three modes:
+#   - ollama-gpu (default): NVIDIA L4 GPU sidecar running Ollama (Gemma 4 + embeddinggemma-2),
+#                           Index v3 multimodal (text + figure images), zero LLM API keys required.
+#   - ollama-remote:        CPU-only Cloud Run pointing at an external GPU Ollama endpoint.
+#   - gemini:               CPU-only Cloud Run using hosted Gemini API + gemini-embedding-001 (Index v4).
+#
+# Key Cloud Run settings:
+#   - execution-environment: gen2  (required for GCS FUSE volume mounts)
+#   - sessionAffinity: true        (required for Streamlit WebSocket sessions)
+#   - maxScale: 1                  (single-writer safety for LanceDB + JSON manifests on GCS FUSE)
+#   - timeoutSeconds: 3600         (supports long citation-audit runs and WebSockets)
+
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: __SERVICE_NAME__
+  labels:
+    app: marvin
+    backend: __BACKEND_MODE__
+    managed-by: gcp-deploy
+    cloud.googleapis.com/location: __REGION__
+spec:
+  template:
+    metadata:
+      annotations:
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/sessionAffinity: "true"
+        run.googleapis.com/startup-cpu-boost: "true"
+        autoscaling.knative.dev/minScale: "__MIN_INSTANCES__"
+        autoscaling.knative.dev/maxScale: "__MAX_INSTANCES__"
+__GPU_ANNOTATIONS_BLOCK__
+    spec:
+      serviceAccountName: __SERVICE_ACCOUNT__
+      containerConcurrency: 20
+      timeoutSeconds: 3600
+__NODE_SELECTOR_BLOCK__
+      containers:
+        - name: marvin
+          image: __IMAGE_URI__
+          ports:
+            - name: http1
+              containerPort: 8080
+          resources:
+            limits:
+              cpu: "__MARVIN_CPU__"
+              memory: "__MARVIN_MEMORY__"
+          env:
+            - name: CITATION_DATA_DIR
+              value: "/data"
+            - name: CITATION_LOG_FILE
+              value: "0"
+            - name: CITATION_DISABLE_OLLAMA_FALLBACK
+              value: "1"
+            - name: GROBID_SERVER
+              value: "__GROBID_SERVER__"
+__BACKEND_ENV_BLOCK__
+__OPTIONAL_ENV_BLOCK__
+          volumeMounts:
+            - name: marvin-data
+              mountPath: /data
+          startupProbe:
+            httpGet:
+              path: /_stcore/health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 24
+          livenessProbe:
+            httpGet:
+              path: /_stcore/health
+              port: 8080
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+__OLLAMA_SIDECAR_BLOCK__
+__GROBID_SIDECAR_BLOCK__
+      volumes:
+        - name: marvin-data
+          csi:
+            driver: gcsfuse.run.googleapis.com
+            readOnly: false
+            volumeAttributes:
+              bucketName: __GCS_BUCKET__

@@ -329,5 +329,64 @@ class TestOllamaTimeout(unittest.TestCase):
         fake.Client.assert_called_once_with(host=llm._ollama_host(), timeout=42)
 
 
+class TestCloudToOllamaFallback(unittest.TestCase):
+    def setUp(self):
+        llm._UNUSABLE_CLOUD_KEYS.clear()
+        self.addCleanup(llm._UNUSABLE_CLOUD_KEYS.clear)
+
+    def test_falls_back_to_ollama_on_depleted_gemini_credits_and_caches_trip(self):
+        err_402 = RuntimeError("Error code: 402 - Your prepayment credits are depleted.")
+        with patch.object(llm, "LLM_BACKEND", "openai"), \
+             patch.object(llm, "GEMINI_API_KEY", "depleted-key-123"), \
+             patch.object(llm, "OPENAI_API_KEY", "depleted-key-123"), \
+             patch.object(llm, "_openai_chat", side_effect=err_402) as mock_cloud, \
+             patch.object(llm, "list_ollama_models", return_value=["gemma4:e2b"]), \
+             patch.object(llm, "_ollama_chat", return_value=llm.ChatResult(content="local reply", model="gemma4:e2b")) as mock_local:
+            r1 = llm.chat([{"role": "user", "content": "q1"}], model="gemini-3.5-flash-lite")
+            r2 = llm.chat([{"role": "user", "content": "q2"}], model="gemini-3.5-flash-lite")
+
+        self.assertEqual(r1.content, "local reply")
+        self.assertEqual(r2.content, "local reply")
+        # First call tried cloud and tripped the billing circuit-breaker; second went straight to Ollama
+        self.assertEqual(mock_cloud.call_count, 1)
+        self.assertEqual(mock_local.call_count, 2)
+
+    def test_falls_back_to_ollama_when_api_key_missing(self):
+        err_missing = RuntimeError("The api_key client option must be set")
+        with patch.object(llm, "LLM_BACKEND", "openai"), \
+             patch.object(llm, "GEMINI_API_KEY", None), \
+             patch.object(llm, "OPENAI_API_KEY", None), \
+             patch.object(llm, "_openai_chat", side_effect=err_missing), \
+             patch.object(llm, "list_ollama_models", return_value=["qwen2.5:7b"]), \
+             patch.object(llm, "_ollama_chat", return_value=llm.ChatResult(content="fallback ok", model="qwen2.5:7b")) as mock_local:
+            res = llm.chat([{"role": "user", "content": "hello"}])
+
+        self.assertEqual(res.content, "fallback ok")
+        self.assertEqual(mock_local.call_args.args[1], "qwen2.5:7b")
+
+    def test_reraises_original_cloud_error_when_ollama_also_unavailable(self):
+        err_cloud = RuntimeError("Error code: 402 - credits are depleted")
+        with patch.object(llm, "LLM_BACKEND", "openai"), \
+             patch.object(llm, "_openai_chat", side_effect=err_cloud), \
+             patch.object(llm, "list_ollama_models", return_value=[]), \
+             patch.object(llm, "_ollama_chat", side_effect=ConnectionRefusedError("Ollama down")):
+            with self.assertRaises(RuntimeError) as ctx:
+                llm.chat([{"role": "user", "content": "hello"}])
+            self.assertIn("402", str(ctx.exception))
+
+    def test_stream_falls_back_to_ollama_before_first_chunk(self):
+        def failing_stream(*args, **kwargs):
+            raise RuntimeError("Error code: 402 - credits are depleted")
+            yield  # pragma: no cover
+
+        with patch.object(llm, "LLM_BACKEND", "openai"), \
+             patch.object(llm, "_openai_stream", side_effect=failing_stream), \
+             patch.object(llm, "list_ollama_models", return_value=["gemma4:e2b"]), \
+             patch.object(llm, "_ollama_stream", return_value=iter(["local ", "stream"])):
+            chunks = list(llm.chat_stream([{"role": "user", "content": "hi"}]))
+
+        self.assertEqual(chunks, ["local ", "stream"])
+
+
 if __name__ == "__main__":
     unittest.main()

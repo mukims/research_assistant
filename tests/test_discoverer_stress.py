@@ -307,24 +307,22 @@ class TestEmpiricalDefects(unittest.TestCase):
     """Empirical reproduction tests for bugs and vulnerabilities identified in review."""
 
     def test_defect_broken_code_fence_query_corruption(self):
-        """EMPIRICAL DEFECT: _parse_refined_query extracts 'json' as search query on broken fences."""
+        """REMEDIATED: _parse_refined_query safely returns fallback_query on broken code fences."""
         broken_fence_content = "```json\n{'invalid_json_missing_brace': True\n"
         fallback_query = "majorana nanowires"
         q, gap, rat = a0._parse_refined_query(broken_fence_content, fallback_query)
-        # Demonstrates defect: instead of fallback_query, 'json' is returned as a query!
-        self.assertEqual(q, "json", "Empirical confirmation: broken code fence extracts 'json'")
-        self.assertEqual(rat, "LLM direct string query.")
+        self.assertEqual(q, fallback_query)
+        self.assertIn("fallback", rat.lower())
 
     def test_defect_conversational_preamble_query_corruption(self):
-        """EMPIRICAL DEFECT: _parse_refined_query extracts conversational preamble as search query."""
+        """REMEDIATED: _parse_refined_query strips conversational preamble and extracts the query."""
         conversational_content = "Sure! Here is the refined query:\nquantum algorithms"
-        fallback_query = "quantum algorithms"
+        fallback_query = "fallback query"
         q, gap, rat = a0._parse_refined_query(conversational_content, fallback_query)
-        # Demonstrates defect: line 0 preamble is used as query
-        self.assertEqual(q, "Sure Here is the refined query")
+        self.assertEqual(q, "quantum algorithms")
 
     def test_defect_iterative_search_typeerror_when_subtopics_none(self):
-        """EMPIRICAL DEFECT: iterative_search raises TypeError when context_profile['subtopics'] is None."""
+        """REMEDIATED: iterative_search handles None subtopics cleanly without raising TypeError."""
         ctx = {
             "core_problem": "Quantum computing",
             "primary_domain": "Physics",
@@ -334,21 +332,21 @@ class TestEmpiricalDefects(unittest.TestCase):
         mock_prov = MagicMock(return_value=[])
         with patch.dict(a0._PROVIDERS, {"mock": mock_prov}), \
              patch.object(a0, "chat", side_effect=Exception("no llm")):
-            with self.assertRaises(TypeError) as ctx_err:
-                a0.iterative_search(ctx, providers=["mock"])
-            self.assertIn("can only join an iterable", str(ctx_err.exception))
+            candidates, trace = a0.iterative_search(ctx, providers=["mock"])
+            self.assertEqual(len(trace["iterations"]), 3)
+            self.assertEqual(candidates, [])
 
     def test_defect_fallback_query_iter2_typeerror_when_primary_domain_none(self):
-        """EMPIRICAL DEFECT: _fallback_query_iter2 raises TypeError when primary_domain is None."""
+        """REMEDIATED: _fallback_query_iter2 handles None primary_domain cleanly."""
         ctx = {
             "core_problem": "Quantum computing",
             "primary_domain": None,
             "subtopics": [],
             "synonyms": [],
         }
-        with self.assertRaises(TypeError) as ctx_err:
-            a0._fallback_query_iter2(ctx)
-        self.assertIn("unsupported operand type", str(ctx_err.exception))
+        q = a0._fallback_query_iter2(ctx)
+        self.assertIsInstance(q, str)
+        self.assertTrue(len(q) > 0)
 
     def test_defect_candidate_pool_drops_non_latin_title(self):
         """EMPIRICAL DEFECT: CandidatePool drops non-Latin titles without DOI/arXiv ID."""

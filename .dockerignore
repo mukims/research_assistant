@@ -26,11 +26,15 @@ workspace_runs
 _archive*
 *.tar.gz
 
-# OS & IDE
+# OS, IDE & non-runtime artifacts
 .DS_Store
 .claude
 .agents
 .superpowers
 .worktrees
+.licenses
 notimportant
 docs
+tests
+*.ipynb
+*.log

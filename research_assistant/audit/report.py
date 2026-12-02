@@ -431,6 +431,35 @@ def generate_seed_audit_markdown(report: dict, seed_title: str | None = None) ->
         ]
     lines.extend(coverage_lines)
 
+    bib_audit = report.get("bibliography_audit")
+    if isinstance(bib_audit, dict) and bib_audit.get("summary"):
+        bsum = bib_audit["summary"]
+        b_entries = bib_audit.get("entries") or []
+        lines.extend([
+            "### Bibliography Integrity (CrossRef / OpenAlex)",
+            "",
+            "| Status | Count |",
+            "| :--- | :--- |",
+            f"| 🟢 **Correct** | **{bsum.get('Correct', 0)}** |",
+            f"| 🟡 **Minor inconsistency** | **{bsum.get('Minor inconsistency', 0)}** |",
+            f"| 🔴 **Major inconsistency** | **{bsum.get('Major inconsistency', 0)}** |",
+            f"| ⚪ **Skipped** (non-paper) | **{bsum.get('Skipped', 0)}** |",
+            "",
+        ])
+        flagged_bib = [e for e in b_entries if e.get("status") in ("Minor inconsistency", "Major inconsistency")]
+        if flagged_bib:
+            lines.extend([
+                "| Ref | Status | Title | Discrepancy |",
+                "| :--- | :--- | :--- | :--- |",
+            ])
+            for e in flagged_bib:
+                rid = str(e.get("ref_id") or "?").replace("|", "\\|")
+                st = str(e.get("status") or "").replace("|", "\\|")
+                btitle = str(e.get("title") or "Untitled")[:70].replace("|", "\\|")
+                disc = "; ".join(e.get("discrepancies") or []).replace("|", "\\|")[:180]
+                lines.append(f"| `{rid}` | {st} | {btitle} | {disc} |")
+            lines.append("")
+
     lines.extend([
         "---",
         "",

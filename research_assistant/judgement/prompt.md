@@ -40,6 +40,8 @@ Compare each slot against what the evidence **explicitly reports**.
 
 A borrowed method is scoped to where it was established. When the claim attributes a *method, model, formulation or synthesis route* to the cited paper and applies it to the citing paper's own system — "the electrodes were made by the in situ polymerisation route of the cited work, here with NiFe₂O₄" — `scope` is the system the cited paper developed the method for, not the citing paper's application: `Supports` when the evidence shows the cited paper established that method there. The citing paper's substitution is its own work, not something it attributes to the cited paper. This ends where the claim asserts a *result* in the new system — "the cited work showed the route works for NiFe₂O₄" asserts a finding about NiFe₂O₄, and `scope` is judged on NiFe₂O₄ as usual.
 
+Similarly, when a sentence introduces the citing paper's *own* architecture, design, or proposal built on a cited tool, protocol, or standard — e.g. "our core idea is to represent the paper as an MCP server [17]" — do not demand that the cited paper propose the citing authors' novel idea; evaluate whether the cited paper establishes the referenced tool, protocol, or standard itself.
+
 **`strength`** — one of:
 * `Supports` — the evidence establishes the assertion at this strength or stronger
 * `Partially supports` — the evidence supports a weaker version: a proposed or hedged mechanism where the claim asserts causation, a single composition where the claim says generally, a modest effect where the claim says substantial

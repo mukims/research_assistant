@@ -252,6 +252,8 @@ DISCOVERY_CONTEXT_USER = (
     "- \"subtopics\": (list of 2-4 strings) Specific sub-disciplines, regimes, or theoretical frameworks.\n"
     "- \"key_concepts\": (list of 3-6 strings) Essential scientific mechanisms, phenomena, or technical terms.\n"
     "- \"synonyms\": (list of 3-6 strings) Alternative terms, abbreviations, acronyms, or related phrasings.\n"
+    "- \"required_facets\": (list of 1-3 lists of strings) Distinct conceptual pillars that MUST all be present for a paper to address this idea. Return 1 list for a single-topic idea, or 2-3 lists for a cross-disciplinary/relational idea (each inner list holding 1-4 equivalent terms/synonyms for that pillar, omitting generic wrapper words).\n"
+    "- \"initial_query\": (string) Clean 3-5 word academic search query spanning all required_facets (domain terms only; no rhetorical question framing or punctuation).\n"
     "- \"seed_criteria\": (string) Explicit criteria describing what makes an ideal foundational seed paper for this idea.\n"
     "- \"ideal_paper_type\": (string) Exactly one of: \"foundational_theory\", \"experimental_breakthrough\", \"comprehensive_review\", \"methodological_benchmark\".\n\n"
     "Example format:\n"
@@ -261,6 +263,8 @@ DISCOVERY_CONTEXT_USER = (
     '  "subtopics": ["...", "..."],\n'
     '  "key_concepts": ["...", "...", "..."],\n'
     '  "synonyms": ["...", "...", "..."],\n'
+    '  "required_facets": [["..."], ["..."]],\n'
+    '  "initial_query": "...",\n'
     '  "seed_criteria": "...",\n'
     '  "ideal_paper_type": "foundational_theory"\n'
     "}}\n\n"
@@ -290,11 +294,14 @@ DISCOVERY_REFINE_QUERY_ITER2_USER = (
     "1. Detect domain drift: Did results skew toward an unrelated domain or overly generic physics?\n"
     "2. Identify conceptual gaps: What targeted subtopics, specific mechanisms, or domain synonyms "
     "from the context are completely absent from the retrieved titles?\n"
-    "3. Formulate a refined academic search query (3 to 6 words) targeting the unaddressed facets.\n\n"
+    "3. Formulate a refined academic search query (3 to 5 words) targeting the unaddressed facets. "
+    "Always retain the core domain/subject noun so results do not drift into unrelated fields, "
+    "use nouns and technical terms ONLY (no filler verbs like 'effectively', 'utilize', or 'explore'), "
+    "and do NOT repeat Iteration 1 Search Query.\n\n"
     "Respond in strictly valid JSON format with keys:\n"
     "- \"gap_analysis\": concise 1-2 sentence assessment of missing aspects or drift\n"
     "- \"unaddressed_aspects\": list of 1-3 missing topics or mechanisms\n"
-    "- \"refined_query\": clean 3-6 word search query (no punctuation, no quotes)"
+    "- \"refined_query\": clean 3-5 word search query (no punctuation, no quotes)"
 )
 
 DISCOVERY_REFINE_QUERY_ITER3_SYSTEM = (
@@ -307,35 +314,39 @@ DISCOVERY_REFINE_QUERY_ITER3_USER = (
     "Research Context:\n"
     "- Core Problem: {core_problem}\n"
     "- Ideal Seed Paper Type: {ideal_paper_type}\n"
-    "- Seed Selection Criteria: {seed_criteria}\n\n"
+    "- Seed Selection Criteria: {seed_criteria}\n"
+    "- Prior Search Queries Executed: {prior_queries}\n\n"
     "Accumulated Candidate Pool ({candidate_count} unique papers across Iterations 1 & 2):\n"
     "{candidate_summaries}\n\n"
     "Instructions:\n"
     "1. Evaluate whether the current candidate pool contains the foundational benchmark, "
     "landmark theoretical framework, or comprehensive review required to anchor this research.\n"
-    "2. Formulate a final targeted search query (3 to 6 words) focused specifically on retrieving "
-    "canonical, highly cited foundational papers, reviews, or benchmark experimental studies.\n\n"
+    "2. Formulate a final targeted search query (3 to 5 words) focused specifically on retrieving "
+    "canonical, highly cited foundational papers, reviews, or benchmark experimental studies.\n"
+    "3. Use nouns and technical terms ONLY, and do NOT repeat or trivially rearrange any query in Prior Search Queries Executed.\n\n"
     "Respond in strictly valid JSON format with keys:\n"
     "- \"pool_evaluation\": concise 1-2 sentence review of pool coverage against seed criteria\n"
     "- \"targeted_paper_type\": description of specific literature archetype targeted\n"
-    "- \"refined_query\": clean 3-6 word search query (no punctuation, no quotes)"
+    "- \"refined_query\": clean 3-5 word search query (no punctuation, no quotes)"
 )
 
 
 # ─── Discovery Candidate Evaluation (Agent 0 / Requirement R3) ──────────────
 
 DISCOVERY_EVAL_CANDIDATES_SYSTEM = (
-    "You are a principal scientific investigator selecting the single most effective "
-    "foundational seed paper to initiate a literature review corpus.\n"
-    "Evaluate candidate papers against the research context profile based on three criteria:\n"
-    "1. Relevance (0-10): Direct alignment with the core research problem.\n"
+    "You are a principal scientific investigator selecting the most effective "
+    "foundational seed paper(s) to initiate a literature review corpus.\n"
+    "Evaluate EVERY candidate paper (using its title, abstract snippet when provided, year, and citations) "
+    "against the research context profile based on three criteria:\n"
+    "1. Relevance (0-10): Direct alignment with the exact core research problem (penalize papers addressing a narrower or adjacent task).\n"
     "2. Domain Coverage (0-10): Foundational breadth across the primary domain and subtopics.\n"
     "3. Citation-Chaining Utility (0-10): Suitability for bootstrapping a citation network "
-    "(prefer canonical surveys, reviews, benchmark studies, or seminal theoretical papers "
-    "with extensive references over narrow niche papers).\n\n"
-    "Output ONLY a valid JSON list of objects, one per candidate, with keys:\n"
-    "\"id\" (e.g. \"C1\"), \"relevance\" (float), \"domain_coverage\" (float), "
-    "\"citation_utility\" (float), \"score\" (composite float 0-10), \"reasoning\" (1-2 sentences)."
+    "(prefer canonical surveys, reviews, landmark empirical studies, or seminal frameworks "
+    "with strong citation impact and extensive references over narrow niche papers).\n\n"
+    "You MUST include an entry for EVERY candidate ID provided (do not omit any candidate). "
+    "Output ONLY a valid JSON list of objects with keys:\n"
+    "\"id\" (exact label e.g. \"C1\"), \"relevance\" (float), \"domain_coverage\" (float), "
+    "\"citation_utility\" (float), \"score\" (composite float 0-10), \"reasoning\" (1 concise sentence)."
 )
 
 DISCOVERY_EVAL_CANDIDATES_USER = (

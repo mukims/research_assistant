@@ -765,3 +765,198 @@ class TestDoiAlreadyInCorpus(unittest.TestCase):
         self.assertEqual(run.calls, ["unpaywall"])
 
 
+class TestAgent2FetcherOptimizations(unittest.TestCase):
+    """Tests for local-first short-circuit, arXiv fast-path, relevance ranking/triage,
+    multi-seed scoping, and thread-safe parallel fetching."""
+
+    def test_local_file_short_circuits_before_resolve_doi(self):
+        ref = {
+            "raw_reference": "Doe, J. Local Cached Paper. 2025.",
+            "source_file": "seed.pdf",
+            "title": "Local Cached Paper",
+            "doi": "10.1038/local.2025",
+            "doi_confidence": "low",  # Would normally trigger Crossref resolve_doi!
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_path = os.path.join(tmp, "downloaded.json")
+            fail_path = os.path.join(tmp, "failed.json")
+            pdfs_dir = os.path.join(tmp, "pdfs")
+            idx_path = os.path.join(tmp, "paper_index.json")
+            os.makedirs(pdfs_dir)
+            dest = os.path.join(pdfs_dir, filename_for(source_key(ref)))
+            with open(dest, "wb") as fh:
+                fh.write(b"%PDF-1.4 already cached")
+
+            with patch.object(agent2_fetcher, "DOWNLOADED_JSON_PATH", dl_path), \
+                 patch.object(agent2_fetcher, "FAILED_DOWNLOADS_PATH", fail_path), \
+                 patch.object(agent2_fetcher, "PULLED_PDFS_DIR", pdfs_dir), \
+                 patch.object(agent2_fetcher, "PAPER_INDEX_PATH", idx_path), \
+                 patch.object(agent2_fetcher, "_load_references", return_value=[ref]), \
+                 patch.object(agent2_fetcher, "resolve_doi") as mock_crossref, \
+                 patch.object(agent2_fetcher, "fetch_bibliometrics_and_abstract", return_value={}):
+                agent2_fetcher.fetch_papers(workers=1)
+
+            mock_crossref.assert_not_called()
+            with open(dl_path) as fh:
+                dl = json.load(fh)
+            self.assertEqual(dl[source_key(ref)]["provider"], "local_file")
+
+    def test_arxiv_fast_path_skips_crossref_unpaywall_and_europepmc(self):
+        ref = {
+            "raw_reference": "Smith, A. Quantum Flow Matching. arXiv:2508.12413 (2025).",
+            "source_file": "seed.pdf",
+            "title": "Quantum Flow Matching",
+            "arxiv_id": "2508.12413",
+            "doi": "10.48550/arXiv.2508.12413",
+            "doi_confidence": "low",
+        }
+
+        def fake_arxiv(r, dest):
+            with open(dest, "wb") as fh:
+                fh.write(b"%PDF-1.4 arxiv direct")
+            return True, None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_path = os.path.join(tmp, "downloaded.json")
+            fail_path = os.path.join(tmp, "failed.json")
+            pdfs_dir = os.path.join(tmp, "pdfs")
+            idx_path = os.path.join(tmp, "paper_index.json")
+
+            with patch.object(agent2_fetcher, "DOWNLOADED_JSON_PATH", dl_path), \
+                 patch.object(agent2_fetcher, "FAILED_DOWNLOADS_PATH", fail_path), \
+                 patch.object(agent2_fetcher, "PULLED_PDFS_DIR", pdfs_dir), \
+                 patch.object(agent2_fetcher, "PAPER_INDEX_PATH", idx_path), \
+                 patch.object(agent2_fetcher, "_load_references", return_value=[ref]), \
+                 patch.object(agent2_fetcher, "try_arxiv", side_effect=fake_arxiv) as mock_arx, \
+                 patch.object(agent2_fetcher, "resolve_doi") as mock_crossref, \
+                 patch.object(agent2_fetcher, "try_unpaywall") as mock_upw, \
+                 patch.object(agent2_fetcher, "try_europepmc") as mock_epmc, \
+                 patch.object(agent2_fetcher, "fetch_bibliometrics_and_abstract", return_value={}):
+                agent2_fetcher.fetch_papers(workers=1)
+
+            mock_arx.assert_called_once()
+            mock_crossref.assert_not_called()
+            mock_upw.assert_not_called()
+            mock_epmc.assert_not_called()
+            with open(dl_path) as fh:
+                dl = json.load(fh)
+            self.assertEqual(dl[source_key(ref)]["provider"], "arxiv")
+
+    def test_relevance_ranking_cocitation_priority_and_max_papers_triage(self):
+        context_profile = {
+            "raw_query": "flow matching models in quantum transport",
+            "core_problem": "flow matching models in quantum transport",
+            "key_concepts": ["flow matching", "quantum transport"],
+            "subtopics": ["Continuous Normalizing Flows", "Non-equilibrium Quantum Transport"],
+            "required_facets": [["flow matching", "continuous normalizing flows"], ["quantum transport"]],
+        }
+        ref_boilerplate = {
+            "raw_reference": "Kingma, D. P., & Ba, J. Adam: A method for stochastic optimization. ICLR 2015.",
+            "source_file": "seed1.pdf",
+            "xml_id": "b1",
+            "title": "Adam: A method for stochastic optimization",
+            "doi": "10.1000/adam.2015",
+        }
+        ref_relevant = {
+            "raw_reference": "Intrinsic Flow Matching on Quantum Manifolds for Quantum Transport. 2026.",
+            "source_file": "seed1.pdf",
+            "xml_id": "b2",
+            "title": "Intrinsic Flow Matching for Quantum Transport",
+            "arxiv_id": "2606.21256",
+        }
+        ref_cocited_s1 = {
+            "raw_reference": "Continuous Normalizing Flows in Open Quantum Systems. 2025.",
+            "source_file": "seed1.pdf",
+            "xml_id": "b3",
+            "title": "Continuous Normalizing Flows in Open Quantum Systems",
+            "arxiv_id": "2501.00009",
+        }
+        ref_cocited_s2 = dict(ref_cocited_s1, source_file="seed2.pdf", xml_id="b7")
+
+        def fake_arxiv(r, dest):
+            with open(dest, "wb") as fh:
+                fh.write(b"%PDF-1.4 ok")
+            return True, None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_path = os.path.join(tmp, "downloaded.json")
+            fail_path = os.path.join(tmp, "failed.json")
+            pdfs_dir = os.path.join(tmp, "pdfs")
+            idx_path = os.path.join(tmp, "paper_index.json")
+
+            with patch.object(agent2_fetcher, "DOWNLOADED_JSON_PATH", dl_path), \
+                 patch.object(agent2_fetcher, "FAILED_DOWNLOADS_PATH", fail_path), \
+                 patch.object(agent2_fetcher, "PULLED_PDFS_DIR", pdfs_dir), \
+                 patch.object(agent2_fetcher, "PAPER_INDEX_PATH", idx_path), \
+                 patch.object(agent2_fetcher, "ARXIV_RATE_LIMIT", 0), \
+                 patch.object(
+                     agent2_fetcher,
+                     "_load_references",
+                     return_value=[ref_boilerplate, ref_relevant, ref_cocited_s1, ref_cocited_s2],
+                 ), \
+                 patch.object(agent2_fetcher, "try_arxiv", side_effect=fake_arxiv), \
+                 patch.object(agent2_fetcher, "fetch_bibliometrics_and_abstract", return_value={}):
+                agent2_fetcher.fetch_papers(
+                    source_files=["seed1.pdf", "seed2.pdf"],
+                    context_profile=context_profile,
+                    max_papers=2,
+                    workers=1,
+                )
+
+            with open(dl_path) as fh:
+                dl = json.load(fh)
+            with open(fail_path) as fh:
+                failed = json.load(fh)
+
+            # Top 2 fetched (co-cited + dual-pillar relevant); boilerplate deferred cleanly (NOT failed!)
+            self.assertEqual(set(dl.keys()), {"arxiv:2606.21256", "arxiv:2501.00009"})
+            self.assertEqual(failed, {})
+            # Cross-seed link preserved on the co-cited reference
+            self.assertIn("seed2.pdf:b7", dl["arxiv:2501.00009"].get("cited_refs", []))
+
+    def test_parallel_fetch_workers_speedup_and_thread_safety(self):
+        import time as _time
+
+        refs = [
+            {
+                "raw_reference": f"Author {i}. Parallel Paper {i}. 2025.",
+                "source_file": "seed.pdf",
+                "title": f"Parallel Paper {i}",
+                "doi": f"10.1038/par.{i}",
+                "doi_confidence": "high",
+            }
+            for i in range(4)
+        ]
+
+        def slow_unpaywall(doi, dest):
+            _time.sleep(0.08)
+            with open(dest, "wb") as fh:
+                fh.write(b"%PDF-1.4 parallel")
+            return True, None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_path = os.path.join(tmp, "downloaded.json")
+            fail_path = os.path.join(tmp, "failed.json")
+            pdfs_dir = os.path.join(tmp, "pdfs")
+            idx_path = os.path.join(tmp, "paper_index.json")
+
+            t0 = _time.monotonic()
+            with patch.object(agent2_fetcher, "DOWNLOADED_JSON_PATH", dl_path), \
+                 patch.object(agent2_fetcher, "FAILED_DOWNLOADS_PATH", fail_path), \
+                 patch.object(agent2_fetcher, "PULLED_PDFS_DIR", pdfs_dir), \
+                 patch.object(agent2_fetcher, "PAPER_INDEX_PATH", idx_path), \
+                 patch.object(agent2_fetcher, "UNPAYWALL_EMAIL", None), \
+                 patch.object(agent2_fetcher, "_load_references", return_value=refs), \
+                 patch.object(agent2_fetcher, "try_unpaywall", side_effect=slow_unpaywall), \
+                 patch.object(agent2_fetcher, "fetch_bibliometrics_and_abstract", return_value={}):
+                agent2_fetcher.fetch_papers(workers=4)
+            elapsed = _time.monotonic() - t0
+
+            with open(dl_path) as fh:
+                dl = json.load(fh)
+            self.assertEqual(len(dl), 4)
+            # 4 x 0.08s in parallel should finish well under serial 0.32s
+            self.assertLess(elapsed, 0.25)
+
+
+

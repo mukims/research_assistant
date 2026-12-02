@@ -1,0 +1,57 @@
+# GPU overlay for docker-compose.yml (for GCE NVIDIA L4 GPU VMs or local NVIDIA GPUs).
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build -d
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml exec ollama ollama pull gemma4:e2b
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml exec ollama ollama pull embeddinggemma-2
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: marvin-ollama
+    ports:
+      - "127.0.0.1:11434:11434"
+    environment:
+      - OLLAMA_HOST=0.0.0.0:11434
+      - OLLAMA_KEEP_ALIVE=-1
+      - OLLAMA_FLASH_ATTENTION=1
+      - OLLAMA_NUM_PARALLEL=2
+      - OLLAMA_MAX_LOADED_MODELS=2
+    volumes:
+      - ollama_models:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+
+  marvin:
+    environment:
+      - LLM_BACKEND=ollama
+      - CITATION_EMBED_BACKEND=ollama
+      - CITATION_LLM_MODEL=${CITATION_LLM_MODEL:-gemma4:e2b}
+      - CITATION_CHAT_MODEL=${CITATION_CHAT_MODEL:-gemma4:e2b}
+      - CITATION_EMBED_MODEL=${CITATION_EMBED_MODEL:-embeddinggemma-2}
+      - CITATION_INDEX_VERSION=${CITATION_INDEX_VERSION:-3}
+      - CITATION_CHAT_NUM_CTX=${CITATION_CHAT_NUM_CTX:-8192}
+      - CITATION_TASK_NUM_CTX=${CITATION_TASK_NUM_CTX:-8192}
+      - OLLAMA_HOST=http://ollama:11434
+      - GROBID_SERVER=${GROBID_SERVER:-http://grobid:8070}
+      - CITATION_DATA_DIR=/app/data
+    depends_on:
+      ollama:
+        condition: service_healthy
+      grobid:
+        condition: service_started
+
+volumes:
+  ollama_models:

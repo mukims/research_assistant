@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 from datetime import datetime, timezone
+import errno
 import json
 import os
 import threading
@@ -22,6 +23,18 @@ try:
     import fcntl
 except ImportError:
     fcntl = None  # type: ignore
+
+# Errnos raised by FUSE/object-storage mounts (e.g. Cloud Run GCS FUSE) where
+# advisory POSIX flock is unsupported; in-process locks remain active.
+_FLOCK_UNSUPPORTED_ERRNOS = frozenset(
+    e for e in (
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOSYS", None),
+        getattr(errno, "EINVAL", None),
+    )
+    if e is not None
+)
 
 from research_assistant.shared.atomic import atomic_write_json
 from research_assistant.shared.log import get_logger
@@ -339,6 +352,21 @@ def _status_lock(custom_path: Optional[str] = None):
                         fcntl.flock(handle, fcntl.LOCK_EX)
                         _PATH_HANDLES[canonical_lock] = handle
                         _lock_handle = handle
+                    except OSError as exc:
+                        if handle is not None:
+                            try:
+                                handle.close()
+                            except OSError:
+                                pass
+                        _PATH_HANDLES.pop(canonical_lock, None)
+                        if exc.errno in _FLOCK_UNSUPPORTED_ERRNOS:
+                            logger.debug(
+                                "flock unsupported on %s (%s); using in-process status lock only.",
+                                canonical_lock,
+                                exc,
+                            )
+                        else:
+                            raise
                     except BaseException:
                         if handle is not None:
                             try:
@@ -412,7 +440,9 @@ def _is_ingest_locked() -> bool:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(f, fcntl.LOCK_UN)
                 return False
-            except OSError:
+            except OSError as exc:
+                if exc.errno in _FLOCK_UNSUPPORTED_ERRNOS:
+                    return False
                 return True
     except Exception:
         return False

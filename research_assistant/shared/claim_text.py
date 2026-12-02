@@ -225,21 +225,32 @@ def is_parenthetical(sentence: str, token: str) -> bool:
 
 
 def tidy_punctuation(text: str) -> str:
-    """Remove what a deleted citation leaves behind: "( ; )", "[ ]", doubled
-    separators, a space before punctuation."""
-    text = re.sub(r"[\(\[]\s*[;,\s]*[\)\]]", "", text)
+    """Remove what a deleted citation leaves behind: "( ; )", "[ ]", "(Ref.)",
+    doubled separators, a space before punctuation."""
+    text = re.sub(r"[\(\[]\s*(?:refs?\.?\s*)?[;,\s]*[\)\]]", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\s+([.,;:!?])", r"\1", text)
     text = re.sub(r"([,;:])(\s*[,;:])+", r"\1", text)
     return " ".join(text.split()).strip()
 
 
+_REF_PREFIX_RE = re.compile(r"^(?:refs?\.?|references?)\s+", re.IGNORECASE)
+_PRECEDING_REF_WORD_RE = re.compile(r"\b(?:refs?\.?|references?)\s*$", re.IGNORECASE)
+
+
 def render_claim(sentence: str, cites: dict[int, dict]) -> str:
     """The sentence as the judge should read it: numeric and parenthetical
-    citations removed, narrative citations kept as their own text."""
+    citations removed, narrative citations (including non-parenthetical
+    ``Ref. N`` / ``Ref. [N]``) kept as their own text."""
     def _sub(match):
         n = int(match.group(1))
-        txt = (cites.get(n) or {}).get("txt", "") or ""
-        if is_numeric_cite(txt) or txt.startswith("(") or is_parenthetical(sentence, match.group(0)):
+        txt = ((cites.get(n) or {}).get("txt", "") or "").strip()
+        if not txt or txt.startswith("(") or is_parenthetical(sentence, match.group(0)):
+            return ""
+        if _REF_PREFIX_RE.match(txt):
+            return txt
+        if is_numeric_cite(txt):
+            if _PRECEDING_REF_WORD_RE.search(sentence[: match.start()]):
+                return f"[{txt.strip('[] ')}]"
             return ""
         return txt
     return tidy_punctuation(CITE_TOKEN_RE.sub(_sub, sentence))
@@ -287,10 +298,11 @@ _SOFTWARE_CONTEXT_RE = re.compile(
 _POINTER_RE = re.compile(
     r"(\bsee\b|\bcf\.|\be\.g\.?,?|\bfor (?:a |an )?(?:review|details|introduction|overview|"
     r"discussion|derivation|proof|survey)\b|\bas (?:described|discussed|explained|reviewed|shown|"
-    r"detailed|derived|outlined|summari[sz]ed) in\b|\breviewed in\b|\band references therein\b|"
-    r"\bfor (?:instance|example)\b|\brefs?\.?\s*$)",
+    r"detailed|derived|outlined|summari[sz]ed) in\b|\breviewed in\b|\band references therein\b)",
     re.I,
 )
+_FOR_INSTANCE_RE = re.compile(r"\bfor\s+(?:instance|example)\b", re.I)
+_SENTENCE_START_EXAMPLE_RE = re.compile(r"^\s*for\s+(?:instance|example)\b", re.I)
 # A sentence that opens as a pointer is a pointer wherever its citation sits.
 _POINTER_START_RE = re.compile(
     r"^(see\b|cf\.|for (?:a |an )?(?:review|details|introduction|overview|discussion|derivation|"
@@ -326,7 +338,9 @@ def classify_citation_role(sentence: str, token: str, ref_info: dict | None) -> 
     """'software' | 'pointer' | 'method' | 'definition' | 'evidential', from the eight words
     before the token and the reference's title. Heuristic and deliberately
     conservative: an unrecognised citation is evidential and gets judged."""
-    before = sentence.split(token, 1)[0]
+    parts = sentence.split(token, 1)
+    before = parts[0]
+    after = parts[1] if len(parts) > 1 else ""
     window = " ".join(before.split()[-8:])
     wide_window = " ".join(before.split()[-18:])
     ref = ref_info or {}
@@ -335,6 +349,13 @@ def classify_citation_role(sentence: str, token: str, ref_info: dict | None) -> 
         return "software"
     if _POINTER_RE.search(window) or _POINTER_START_RE.match(sentence.lstrip()):
         return "pointer"
+    if _FOR_INSTANCE_RE.search(window):
+        # "For instance, Ref. 11 showed that ..." introduces a concrete evidential finding;
+        # "(for instance, Ref. 11)" or trailing ", for instance Ref. 11." is a pointer.
+        if is_parenthetical(sentence, token):
+            return "pointer"
+        if not _SENTENCE_START_EXAMPLE_RE.match(sentence) and not re.search(r"[A-Za-z]{3,}", after):
+            return "pointer"
     if _DEFINITION_VERB_RE.search(sentence) and _EQUATION_RE.search(sentence):
         return "definition"
     if _METHOD_RE.search(window) or _COMPUTATIONAL_SETUP_RE.search(wide_window):
@@ -349,14 +370,22 @@ def reattach_leading_markers(sentences: list[str], cites: dict[int, dict]) -> li
     """GROBID sometimes closes a sentence before its trailing citation and
     opens the next with it: "…of the system.</s><s>[35] This small set…".
     A numeric marker before any word belongs to the sentence before it; a
-    narrative author–year citation that opens a sentence ("Smith et al.
-    (2020) showed…") is the sentence's subject and stays."""
+    narrative author–year or ``Ref. N`` citation that opens a sentence
+    ("Smith et al. (2020) showed…", "Ref. 11 showed…") is the sentence's
+    subject and stays."""
     out: list[str] = []
     for sent in sentences:
         match = _LEADING_TOKENS_RE.match(sent)
         if match and out:
             tokens = CITE_TOKEN_RE.findall(match.group(1))
-            movable = [n for n in tokens if is_numeric_cite((cites.get(int(n)) or {}).get("txt", ""))]
+            movable = [
+                n
+                for n in tokens
+                if (
+                    is_numeric_cite((cites.get(int(n)) or {}).get("txt", ""))
+                    and not _REF_PREFIX_RE.match(((cites.get(int(n)) or {}).get("txt", "") or "").strip())
+                )
+            ]
             if movable and len(movable) == len(tokens):
                 moved = " ".join(cite_token(int(n)) for n in movable)
                 prev = out[-1].rstrip()

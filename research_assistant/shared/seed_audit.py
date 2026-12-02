@@ -36,6 +36,8 @@ from research_assistant.shared.claim_text import (
 from research_assistant.shared.extract import normalise_section_kind
 from research_assistant.judgement.evidence import (
     assemble_evidence,
+    effective_evidence_max_chars,
+    load_short_paper_evidence,
     needs_escalation,
 )
 from research_assistant.judgement.judge import (
@@ -52,14 +54,17 @@ from research_assistant.judgement.source_assessor import assess_source
 from research_assistant.config import (
     EXCLUDED_FROM_EVIDENCE,
     DOWNLOADED_JSON_PATH,
+    JUDGEMENT_ESCALATE_MAX_CHARS,
     JUDGEMENT_ESCALATE_TOP_K,
     JUDGEMENT_EVIDENCE_MAX_CHARS,
     JUDGEMENT_NEIGHBOUR_WINDOW,
+    JUDGEMENT_PASS1_MAX_CHARS,
     JUDGEMENT_TOP_K,
     PULLED_PDFS_DIR,
     RAW_DIR,
     CITATION_AUDIT_CONTEXTUALIZE_QUERIES,
     CITATION_AUDIT_CHECK_UNCITED,
+    CITATION_AUDIT_VERIFY_BIBLIOGRAPHY,
     CITATION_AUDIT_MAX_UNCITED_SENTENCES,
     CITATION_AUDIT_MAX_CLAIMS,
     CITATION_AUDIT_MAX_PAIRS_PER_SENTENCE,
@@ -1026,7 +1031,6 @@ def _judge_claim_entry(
         if isinstance(h.get("metadata"), dict):
             enrich_item_bibliometrics(item, hit_meta=h["metadata"])
     item["evidence_tier"] = infer_evidence_tier(hits[:top_k], prior_tier=item.get("evidence_tier"))
-    item["evidence"] = assemble_evidence(hits[:top_k], JUDGEMENT_EVIDENCE_MAX_CHARS)
 
     def _provenance(k):
         used = hits[:k]
@@ -1034,7 +1038,32 @@ def _judge_claim_entry(
         item["evidence_sections"] = sorted({(h.get("metadata") or {}).get("section") for h in used} - {None})
         item["evidence_pages"] = sorted({(h.get("metadata") or {}).get("page") for h in used} - {None})
 
-    _provenance(top_k)
+    full_paper_used = False
+    if top_k >= 2 and item.get("evidence_tier") != "abstract_only" and item.get("document"):
+        short_paper = load_short_paper_evidence(
+            item["document"],
+            collection,
+            texts,
+            metadatas,
+            exclude_types=EXCLUDED_FROM_EVIDENCE,
+        )
+        if short_paper is not None and short_paper["chunk_count"] > top_k:
+            for ch in short_paper["chunks"]:
+                if isinstance(ch.get("metadata"), dict):
+                    enrich_item_bibliometrics(item, hit_meta=ch["metadata"])
+            item["evidence_tier"] = infer_evidence_tier(short_paper["chunks"], prior_tier=item.get("evidence_tier"))
+            item["evidence"] = short_paper["evidence"]
+            item["evidence_hits"] = short_paper["chunk_count"]
+            item["evidence_sections"] = short_paper["sections"]
+            item["evidence_pages"] = short_paper["pages"]
+            item["evidence_scope"] = "full_paper"
+            full_paper_used = True
+
+    if not full_paper_used:
+        pass1_max_chars = effective_evidence_max_chars(JUDGEMENT_PASS1_MAX_CHARS)
+        item["evidence"] = assemble_evidence(hits[:top_k], pass1_max_chars)
+        item["evidence_scope"] = "retrieved_chunks"
+        _provenance(top_k)
     item["escalated"] = False
 
     claim_context = item.get("context")
@@ -1060,7 +1089,7 @@ def _judge_claim_entry(
 
     try:
         verdict = _judge_once(item["claim"], item["evidence"], context=claim_context)
-        if escalate_k and needs_escalation(verdict):
+        if not full_paper_used and escalate_k and needs_escalation(verdict):
             # Also merge keyword-relaxed chunks on escalation so body-section evidence is not missed
             kw_esc = _extract_claim_keywords(item.get("claim", ""), (item.get("ref") or {}).get("title", ""))
             if kw_esc and kw_esc != search_query:
@@ -1076,7 +1105,7 @@ def _judge_claim_entry(
                         exclude_types=EXCLUDED_FROM_EVIDENCE,
                     )
                     if kw_hits:
-                        expand_neighbours(kw_hits, texts, metadatas, window=JUDGEMENT_NEIGHBOUR_WINDOW)
+                        expand_neighbours(kw_hits, texts, metadatas, window=max(JUDGEMENT_NEIGHBOUR_WINDOW, 2))
                         seen_cidx = {h.get("chunk_index") for h in hits if h.get("chunk_index") is not None}
                         seen_txts = {h.get("text") for h in hits}
                         for kh in kw_hits:
@@ -1089,12 +1118,12 @@ def _judge_claim_entry(
                             seen_txts.add(kh.get("text"))
                 except Exception:
                     pass
-            eff_esc_k = max(escalate_k, min(len(hits), 8))
+            eff_esc_k = max(escalate_k, min(len(hits), 10))
             if len(hits) > top_k:
+                expand_neighbours(hits[:eff_esc_k], texts, metadatas, window=max(JUDGEMENT_NEIGHBOUR_WINDOW, 2))
+                esc_max_chars = effective_evidence_max_chars(JUDGEMENT_ESCALATE_MAX_CHARS)
                 item["first_judgement"] = verdict.get("judgement")
-                item["evidence"] = assemble_evidence(
-                    hits[:eff_esc_k], max(JUDGEMENT_EVIDENCE_MAX_CHARS, 9000)
-                )
+                item["evidence"] = assemble_evidence(hits[:eff_esc_k], esc_max_chars)
                 _provenance(eff_esc_k)
                 item["escalated"] = True
                 verdict = _judge_once(item["claim"], item["evidence"], context=claim_context)
@@ -1104,10 +1133,11 @@ def _judge_claim_entry(
             verdict.get("judgement") == "Unclear / insufficient evidence"
             or verdict.get("confidence") == "Low"
         ):
-            if len(hits) > top_k and not item.get("escalated"):
+            if not full_paper_used and len(hits) > top_k and not item.get("escalated"):
                 expanded_k = escalate_k if escalate_k else min(len(hits), top_k + 2)
+                esc_max_chars = effective_evidence_max_chars(JUDGEMENT_ESCALATE_MAX_CHARS)
                 item["evidence"] = assemble_evidence(
-                    hits[:expanded_k], JUDGEMENT_EVIDENCE_MAX_CHARS
+                    hits[:expanded_k], esc_max_chars
                 )
                 _provenance(expanded_k)
                 item["escalated"] = True
@@ -1665,6 +1695,7 @@ def audit_seed_citations(
     skip_if_cached: bool = True,
     concurrency: int | None = None,
     check_uncited: bool | None = None,
+    verify_bibliography: bool | None = None,
 ) -> dict:
     """Audit the in-text citation claims of an uploaded seed paper against the local corpus.
 
@@ -2001,6 +2032,20 @@ def audit_seed_citations(
         uncited_claims = detect_uncited_claims(tei_path)
         totals["uncited_claims_flagged"] = len(uncited_claims)
 
+    if verify_bibliography is None:
+        run_biblio = bool(CITATION_AUDIT_VERIFY_BIBLIOGRAPHY and not os.environ.get("PYTEST_CURRENT_TEST"))
+    else:
+        run_biblio = bool(verify_bibliography)
+    bibliography_audit: dict | None = None
+    if run_biblio:
+        try:
+            from research_assistant.audit.biblio_check import verify_bibliography_entries
+
+            bibliography_audit = verify_bibliography_entries(all_results)
+            totals["bibliography"] = bibliography_audit.get("summary", {})
+        except Exception as exc:
+            logger.warning("Bibliography metadata check failed: %s", exc)
+
     report = {
         "audit_schema_version": AUDIT_SCHEMA_VERSION,
         "seed_path": seed_path,
@@ -2011,6 +2056,7 @@ def audit_seed_citations(
         "results": all_results,
         "aborted": aborted,
         **({"uncited_claims": uncited_claims} if run_uncited else {}),
+        **({"bibliography_audit": bibliography_audit} if bibliography_audit is not None else {}),
     }
 
     os.makedirs(AUDIT_DIR, exist_ok=True)

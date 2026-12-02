@@ -21,6 +21,7 @@ from research_assistant.config import (
     EXCLUDED_FROM_EVIDENCE,
     JUDGEMENT_EVIDENCE_MAX_CHARS,
     JUDGEMENT_NEIGHBOUR_WINDOW,
+    LLM_BACKEND,
 )
 from research_assistant.judgement.evidence import assemble_evidence, _warn_if_context_is_tight
 from research_assistant.judgement.judge import PROVENANCE_FIELDS, compose_context, judge
@@ -33,6 +34,7 @@ from research_assistant.shared.claim_text import (  # re-exported: seed_audit, a
     sentence_context,
     split_into_sentences,
 )
+from research_assistant.shared.atomic import atomic_write, atomic_write_json
 from research_assistant.shared.draft_input import sidecar_path
 from research_assistant.shared.search import expand_neighbours, hybrid_search, rerank_candidates
 from research_assistant.shared.retry import retry
@@ -182,7 +184,7 @@ class CiteResult:
 
 def cite_sentence(sentence, resources, key_registry, *, context=None, query=None,
                   exclude_docs=None, paragraph_id=None, judge_gate=None,
-                  registry_lock=None) -> CiteResult:
+                  registry_lock=None, prefetched_hits=None) -> CiteResult:
     """Retrieve context for one sentence and ask the model to cite it.
 
     ``key_registry`` maps citation_source → cite key and is shared across a
@@ -191,20 +193,25 @@ def cite_sentence(sentence, resources, key_registry, *, context=None, query=None
     when None); ``exclude_docs`` keeps named documents out of retrieval.
     ``judge_gate``: True/False forces the judge acceptance test on or off;
     None reads CITATION_CITER_JUDGE.
+    ``prefetched_hits``: optional pre-retrieved hybrid_search results to avoid
+    duplicate search work when a caller already retrieved passages.
     A model or retrieval failure propagates — the caller decides what a
     failed sentence means.
     """
     collection, bm25, texts, metadatas = resources
     query = query or sentence
-    raw_results = hybrid_search(
-        query, collection, bm25, texts, metadatas, top_k=6, exclude_docs=exclude_docs, exclude_types=EXCLUDED_FROM_EVIDENCE
-    )
+    if prefetched_hits is not None:
+        raw_results = list(prefetched_hits)
+    else:
+        raw_results = hybrid_search(
+            query, collection, bm25, texts, metadatas, top_k=6, exclude_docs=exclude_docs, exclude_types=EXCLUDED_FROM_EVIDENCE
+        )
     results = rerank_candidates(query, raw_results, top_k=3)
     if not results:
         return CiteResult(original=sentence, cited_text=sentence, query=query,
                           skip_reason="no relevant context found in database")
 
-    context_str = ""
+    context_parts = []
     candidates = []
     for r in results:
         meta = r.get("metadata") or {}
@@ -222,11 +229,12 @@ def cite_sentence(sentence, resources, key_registry, *, context=None, query=None
             if cit_source not in key_registry:
                 key_registry[cit_source] = f"cite_{len(key_registry) + 1}"
             cite_key = key_registry[cit_source]
-        context_str += f"--- Context (Cite Key: {cite_key}) ---\n{r['text']}\n\n"
+        context_parts.append(f"--- Context (Cite Key: {cite_key}) ---\n{r['text']}\n\n")
         candidates.append({
             "key": cite_key, "citation": cit_source, "document": meta.get("document"),
             "chunk_index": r.get("chunk_index"), "rrf_score": r.get("rrf_score"),
         })
+    context_str = "".join(context_parts)
 
     if CITATION_CITER_JUDGE if judge_gate is None else judge_gate:
         return _cite_by_judge(sentence, results, candidates, context=context, query=query,
@@ -452,7 +460,7 @@ def _generate_report(
 
         lines.append("---\n")
 
-    with open(report_path, "w", encoding="utf-8") as f:
+    with atomic_write(report_path) as f:
         f.write("\n".join(lines))
 
     logger.info("Saved citation report to %s", report_path)
@@ -537,20 +545,13 @@ def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None
     evidence_lock = threading.Lock()
     registry_lock = threading.Lock()
 
+    def _lookup_source_for_key(k: str) -> str:
+        with registry_lock:
+            return next((src for src, key in key_registry.items() if key == k), "")
+
     def _process_sentence(i, sentence):
         logger.info("[%d/%d] %s", i + 1, len(sentences), sentence[:80])
         entry = {"original": sentence, "cited": False}
-
-        if not needs_cite[i]:
-            if i in already_cited:
-                reason = "already cited in draft"
-            elif len(sentence.split()) < 4:
-                reason = "too short"
-            else:
-                reason = "no citation needed"
-            logger.info(" -> %s, skipping.", reason)
-            entry["skip_reason"] = reason
-            return sentence, entry
 
         logger.info(" -> Needs citation. Searching context…")
         try:
@@ -579,12 +580,11 @@ def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None
                             if k:
                                 ev_data = {
                                     "key": k,
-                                    "citation_source": v.get("citation_source") or next((src for src, key in key_registry.items() if key == k), ""),
+                                    "citation_source": v.get("citation_source") or _lookup_source_for_key(k),
                                     "document": v.get("document"),
                                     "chunk_index": v.get("chunk_index"),
                                     "evidence": v.get("evidence"),
                                 }
-                                citation_evidence[(i, k)] = ev_data
                                 citation_evidence[f"{i}:{k}"] = ev_data
                                 citation_evidence[k] = ev_data
                 elif res.candidates:
@@ -593,12 +593,11 @@ def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None
                         if k in res.keys:
                             ev_data = {
                                 "key": k,
-                                "citation_source": cand.get("citation") or next((src for src, key in key_registry.items() if key == k), ""),
+                                "citation_source": cand.get("citation") or _lookup_source_for_key(k),
                                 "document": cand.get("document"),
                                 "chunk_index": cand.get("chunk_index"),
                                 "evidence": None,
                             }
-                            citation_evidence[(i, k)] = ev_data
                             citation_evidence[f"{i}:{k}"] = ev_data
                             if k not in citation_evidence:
                                 citation_evidence[k] = ev_data
@@ -613,16 +612,40 @@ def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None
                 entry["reasoning"] = res.reasoning
         return res.cited_text, entry
 
-    citer_concurrency = int(os.environ.get("CITATION_CITER_CONCURRENCY", "4"))
-    workers = min(citer_concurrency, len(sentences)) if sentences else 1
+    # Handle skipped sentences immediately on the main thread; only schedule
+    # sentences that actually need citation onto worker threads.
+    to_cite: list[tuple[int, str]] = []
+    for i, sentence in enumerate(sentences):
+        if not needs_cite[i]:
+            if i in already_cited:
+                reason = "already cited in draft"
+            elif len(sentence.split()) < 4:
+                reason = "too short"
+            else:
+                reason = "no citation needed"
+            logger.info("[%d/%d] %s -> %s, skipping.", i + 1, len(sentences), sentence[:80], reason)
+            cited_sentences[i] = sentence
+            citation_entries[i] = {"original": sentence, "cited": False, "skip_reason": reason}
+        else:
+            to_cite.append((i, sentence))
+
+    # Local Ollama serializes inference on one GPU/CPU anyway — running 4 threads
+    # against it only adds queue contention and scrambles cite_1/cite_2 ordering.
+    default_concurrency = 1 if LLM_BACKEND == "ollama" else 4
+    raw_conc = os.environ.get("CITATION_CITER_CONCURRENCY")
+    try:
+        citer_concurrency = max(1, int(raw_conc)) if raw_conc is not None else default_concurrency
+    except (ValueError, TypeError):
+        citer_concurrency = default_concurrency
+    workers = min(citer_concurrency, len(to_cite)) if to_cite else 1
     if workers <= 1:
-        for i, sentence in enumerate(sentences):
+        for i, sentence in to_cite:
             cited_text, entry = _process_sentence(i, sentence)
             cited_sentences[i] = cited_text
             citation_entries[i] = entry
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            fut_to_idx = {executor.submit(_process_sentence, i, s): i for i, s in enumerate(sentences)}
+            fut_to_idx = {executor.submit(_process_sentence, i, s): i for i, s in to_cite}
             for fut in concurrent.futures.as_completed(fut_to_idx):
                 idx = fut_to_idx[fut]
                 cited_text, entry = fut.result()
@@ -639,7 +662,7 @@ def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None
         pos += len(para)
     final_draft = "\n\n".join(p for p in rebuilt if p)
 
-    with open(out_path, "w", encoding="utf-8") as f:
+    with atomic_write(out_path) as f:
         f.write(final_draft)
     logger.info("Saved cited draft to %s", out_path)
 
@@ -665,24 +688,20 @@ def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None
     )
 
     mapping_file = sidecar_path(out_path, "_citations.json")
-    with open(mapping_file, "w", encoding="utf-8") as f:
-        json.dump(citation_mapping, f, indent=4)
+    atomic_write_json(mapping_file, citation_mapping, indent=4)
     logger.info("Saved citation mapping to %s", mapping_file)
 
     used_evidence = {}
     for k_item, v_item in citation_evidence.items():
-        if isinstance(k_item, tuple):
-            continue
-        if isinstance(k_item, str) and ":" in k_item:
-            s_idx_str, c_key = k_item.split(":", 1)
+        if ":" in k_item:
+            _, c_key = k_item.split(":", 1)
             if c_key in used_keys:
                 used_evidence[k_item] = v_item
         elif k_item in used_keys:
             used_evidence[k_item] = v_item
 
     evidence_file = sidecar_path(out_path, "_citation_evidence.json")
-    with open(evidence_file, "w", encoding="utf-8") as f:
-        json.dump(used_evidence, f, indent=4)
+    atomic_write_json(evidence_file, used_evidence, indent=4)
     logger.info("Saved citation evidence to %s", evidence_file)
 
     # ── Generate citation reasoning report ───────────────────────────────

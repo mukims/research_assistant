@@ -14,11 +14,14 @@ records carry a `reason` and no `path`, and have no downstream consumer
 needing a contract.
 """
 
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import html
 import json
 import os
 import re
 import requests
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -29,9 +32,13 @@ from research_assistant.config import (
     FAILED_DOWNLOADS_PATH,
     PULLED_PDFS_DIR,
     UNPAYWALL_EMAIL,
+    OPENALEX_API_KEY,
+    OPENALEX_CONTENT_URL,
     MAX_CITATION_LEN,
     ARXIV_RATE_LIMIT,
     UNPAYWALL_SLEEP,
+    FETCH_WORKERS,
+    FETCH_MAX_PAPERS,
     PAPER_INDEX_PATH,
 )
 from research_assistant.schemas import DownloadedPaper
@@ -53,6 +60,99 @@ from research_assistant.shared import academic_apis
 
 def fetch_bibliometrics_and_abstract(*args, **kwargs):
     return academic_apis.fetch_bibliometrics_and_abstract(*args, **kwargs)
+
+
+def _fetch_biblio_for_ref(target: str, ref: dict | None = None) -> dict:
+    """Call fetch_bibliometrics_and_abstract with author/year context when querying by title."""
+    authors = (ref or {}).get("authors") or []
+    first_author = authors[0] if authors else None
+    year = (ref or {}).get("year")
+    if first_author or year is not None:
+        try:
+            return fetch_bibliometrics_and_abstract(target, author=first_author, year=year)
+        except TypeError:
+            pass
+    return fetch_bibliometrics_and_abstract(target)
+
+
+def _discard_file(path: str) -> None:
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _verify_downloaded_pdf(dest_path: str, ref: dict | None) -> tuple[bool, str | None]:
+    """Verify that a downloaded or on-disk PDF matches the target reference *ref*.
+
+    Removes *dest_path* and returns ``(False, reason)`` if the PDF's own header/text
+    clearly identifies a different paper. Skips tiny synthetic stubs (< 200 bytes) or
+    unreadable/scanned PDFs with no extractable metadata.
+    """
+    if not ref or not dest_path or not os.path.isfile(dest_path):
+        return True, None
+    try:
+        if os.path.getsize(dest_path) < 200:
+            return True, None
+    except OSError:
+        return True, None
+
+    from research_assistant.shared.pdf_metadata import inspect_pdf_identity, verify_pdf_identity
+
+    try:
+        pdf_ident = inspect_pdf_identity(dest_path)
+    except Exception as exc:
+        logger.debug("PDF identity inspection failed for %s: %s", dest_path, exc)
+        return True, None
+
+    ok, reason = verify_pdf_identity(ref, pdf_ident)
+    if not ok:
+        logger.warning(
+            "Rejecting mismatched PDF %s for '%s': %s",
+            os.path.basename(dest_path),
+            (ref.get("title") or ref.get("raw_reference") or "")[:60],
+            reason,
+        )
+        _discard_file(dest_path)
+        return False, f"PDF identity mismatch ({reason})"
+    return True, None
+
+
+def _call_try_unpaywall(doi: str, dest: str, ref: dict | None) -> tuple[bool, str | None]:
+    try:
+        return try_unpaywall(doi, dest, ref=ref)
+    except TypeError:
+        ok, reason = try_unpaywall(doi, dest)
+        if ok:
+            id_ok, id_reason = _verify_downloaded_pdf(dest, ref)
+            if not id_ok:
+                return False, f"Unpaywall PDF failed: {id_reason}"
+        return ok, reason
+
+
+def _corpus_hit_matches_ref(corpus_hit, ref: dict | None) -> bool:
+    """Guard against matching a PaperIndex entry whose actual PDF title/author disagrees with *ref*."""
+    if not corpus_hit or not ref:
+        return True
+    from research_assistant.shared.pdf_metadata import verify_pdf_identity
+
+    entry_ident = {
+        "title": getattr(corpus_hit, "title", None),
+        "first_authors": list(getattr(corpus_hit, "first_authors", ()) or ()),
+        "dois": list(getattr(corpus_hit, "dois", ()) or ()),
+        "arxiv_ids": list(getattr(corpus_hit, "arxiv_ids", ()) or ()),
+        "from_pdf_bytes": False,
+    }
+    ok, reason = verify_pdf_identity(ref, entry_ident)
+    if not ok:
+        logger.warning(
+            "Ignoring corpus hit %s for '%s': %s",
+            getattr(corpus_hit, "document", "?"),
+            (ref.get("title") or ref.get("raw_reference") or "")[:60],
+            reason,
+        )
+    return ok
 
 
 logger = get_logger("agent2")
@@ -85,9 +185,13 @@ def _is_retryable(reason: str | None) -> bool:
     transient leg is enough: the paper may well be reachable next time.
     """
     text = (reason or "").lower()
+    if "plan upgrade required" in text:
+        return False
     if any(marker in text for marker in _TRANSIENT_MARKERS):
         return True
     if UNPAYWALL_EMAIL and "unpaywall skipped" in text:
+        return True
+    if OPENALEX_API_KEY and ("openalex content skipped" in text or "requires openalex_api_key" in text):
         return True
     return bool(_TRANSIENT_HTTP.search(text))
 
@@ -219,7 +323,7 @@ def resolve_doi(ref):
 
 
 
-def try_unpaywall(doi, dest_path):
+def try_unpaywall(doi, dest_path, ref=None):
     """
     Look for an open-access PDF for this DOI.
 
@@ -278,10 +382,99 @@ def try_unpaywall(doi, dest_path):
     for candidate in candidates:
         ok, reason = download_pdf(candidate["url"], dest_path)
         if ok:
-            return True, None
+            id_ok, id_reason = _verify_downloaded_pdf(dest_path, ref)
+            if id_ok:
+                return True, None
+            reasons.append(f"{candidate['host_type']}: {id_reason}")
+            continue
         reasons.append(f"{candidate['host_type']}: {reason}")
 
     return False, "Unpaywall PDF failed: " + "; ".join(reasons)
+
+
+def try_openalex_content(doi_or_work_id, ref, dest_path):
+    """Download an open-access PDF directly from OpenAlex's content server (content.openalex.org).
+
+    Requires ``OPENALEX_API_KEY``. Accepts an OpenAlex work ID/URL (``W...``), DOI,
+    or falls back to looking up the reference title via ``call_openalex_api``.
+    """
+    from research_assistant import config as _cfg
+    from research_assistant.shared.academic_apis import (
+        call_openalex_api,
+        clean_reference_title,
+        extract_openalex_work_id,
+        openalex_content_pdf_url,
+        verify_candidate_match,
+    )
+
+    api_key = OPENALEX_API_KEY or getattr(_cfg, "OPENALEX_API_KEY", None)
+    if not api_key:
+        return False, "OpenAlex content skipped: set OPENALEX_API_KEY"
+
+    work_id = extract_openalex_work_id(doi_or_work_id)
+    if not work_id and isinstance(ref, dict):
+        work_id = extract_openalex_work_id(ref.get("openalex_id") or ref.get("url"))
+
+    if not work_id:
+        target_doi = normalise_doi(doi_or_work_id) or (normalise_doi(ref.get("doi")) if isinstance(ref, dict) else None)
+        target_title = clean_reference_title(ref.get("title")) if isinstance(ref, dict) else None
+        query = target_doi or target_title
+        if not query:
+            return False, "nothing to query OpenAlex content with"
+
+        oa_data = call_openalex_api(query, api_key=api_key)
+        if not oa_data:
+            return False, "not found in OpenAlex"
+
+        work = None
+        if "results" in oa_data and isinstance(oa_data["results"], list):
+            ref_authors = (ref or {}).get("authors") or []
+            ref_first = ref_authors[0] if ref_authors else None
+            ref_year = (ref or {}).get("year")
+            for cand_w in oa_data["results"][:5]:
+                if not isinstance(cand_w, dict):
+                    continue
+                if target_doi:
+                    work = cand_w
+                    break
+                oa_auths = [
+                    ((a or {}).get("author") or {}).get("display_name")
+                    for a in (cand_w.get("authorships") or [])
+                    if isinstance(a, dict) and ((a.get("author") or {}).get("display_name"))
+                ]
+                if target_title and verify_candidate_match(
+                    target_title,
+                    str(cand_w.get("title") or ""),
+                    target_author=ref_first,
+                    candidate_author=oa_auths[0] if oa_auths else None,
+                    target_year=ref_year,
+                    candidate_year=cand_w.get("publication_year"),
+                    candidate_authors=oa_auths,
+                    max_year_diff=2,
+                ):
+                    work = cand_w
+                    break
+        elif isinstance(oa_data, dict) and ("id" in oa_data or "title" in oa_data):
+            work = oa_data
+
+        if not isinstance(work, dict):
+            return False, "not matched in OpenAlex"
+        has_content = work.get("has_content")
+        if isinstance(has_content, dict) and has_content.get("pdf") is False:
+            return False, "not hosted on content.openalex.org"
+        work_id = extract_openalex_work_id(work.get("id") or (work.get("ids") or {}).get("openalex"))
+
+    content_url = openalex_content_pdf_url(work_id)
+    if not content_url:
+        return False, "no OpenAlex work ID resolved"
+
+    ok, reason = download_pdf(content_url, dest_path)
+    if ok:
+        id_ok, id_reason = _verify_downloaded_pdf(dest_path, ref)
+        if not id_ok:
+            return False, f"OpenAlex content PDF failed: {id_reason}"
+        return True, None
+    return False, f"OpenAlex content PDF failed: {reason}"
 
 
 def try_europepmc(doi, ref, dest_path):
@@ -373,7 +566,11 @@ def try_europepmc(doi, ref, dest_path):
     for url in urls_to_try:
         ok, reason = download_pdf(url, dest_path)
         if ok:
-            return True, None
+            id_ok, id_reason = _verify_downloaded_pdf(dest_path, ref)
+            if id_ok:
+                return True, None
+            last_reason = id_reason or last_reason
+            continue
         last_reason = reason or last_reason
     return False, f"Europe PMC PDF failed: {last_reason}"
 
@@ -537,13 +734,516 @@ def try_arxiv(ref, dest_path):
         pdf_link += ".pdf"
 
     ok, reason = download_pdf(pdf_link, dest_path)
+    if ok:
+        id_ok, id_reason = _verify_downloaded_pdf(dest_path, ref)
+        if not id_ok:
+            return False, f"arXiv PDF failed: {id_reason}"
     return ok, None if ok else f"arXiv PDF failed: {reason}"
 
 
-def fetch_papers(source_file: str | None = None):
+_DATACITE_ARXIV_DOI_RE = re.compile(
+    r"(?i)^(?:https?://(?:dx\.)?doi\.org/)?10\.48550/arxiv\."
+)
+
+
+def _is_datacite_arxiv_doi(doi: str | None) -> bool:
+    return bool(doi and _DATACITE_ARXIV_DOI_RE.search(str(doi).strip()))
+
+
+class _DomainRateLimiter:
+    """Thread-safe per-domain spacing limiter scoped to a single fetch_papers() run.
+
+    First call to each domain incurs zero wait; subsequent calls wait only the
+    remaining interval since the previous request to that same domain so parallel
+    workers hitting different providers (Crossref, Unpaywall, Europe PMC, arXiv)
+    never stall each other.
+    """
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: dict[str, threading.Lock] = {}
+        self._last_ts: dict[str, float] = {}
+
+    def wait(self, domain: str, min_interval: float) -> None:
+        if not min_interval or min_interval <= 0:
+            return
+        with self._guard:
+            lock = self._locks.get(domain)
+            if lock is None:
+                lock = threading.Lock()
+                self._locks[domain] = lock
+        with lock:
+            now = time.monotonic()
+            last = self._last_ts.get(domain)
+            if last is not None:
+                remaining = min_interval - (now - last)
+                if remaining > 0:
+                    time.sleep(remaining)
+            self._last_ts[domain] = time.monotonic()
+
+
+def score_reference_for_fetch(
+    ref: dict,
+    context_profile: dict | None = None,
+    seed_cite_count: int = 1,
+) -> float:
+    """Domain-agnostic priority score for ordering/triaging cited references.
+
+    Combines:
+      1. Multi-seed co-citation frequency (strongest structural signal).
+      2. Semantic alignment with Agent 0's ``context_profile`` (``required_facets``,
+         ``key_concepts``, ``subtopics``, ``synonyms``) over title + raw citation
+         + optional in-text citation contexts (zero hardcoded domain blacklists).
+      3. Minor identifier-readiness tie-breaker (arXiv ID / DOI availability).
+    """
+    score = 0.0
+    if seed_cite_count and seed_cite_count > 1:
+        score += 2.5 * min(3, seed_cite_count - 1)
+
+    if isinstance(context_profile, dict) and context_profile:
+        from research_assistant.agents.agent0_discoverer import (
+            _FUNCTION_WORDS,
+            _extract_query_tokens,
+            _flatten_synonyms,
+            _phrase_match_fraction,
+            _pillar_coverage_score,
+            _sanitize_required_facets,
+            _split_query_clauses,
+            _token_stem,
+        )
+
+        title_text = str(ref.get("title") or "").strip()
+        raw_text = str(ref.get("raw_reference") or "").strip()
+        ctx_snips = ref.get("citation_contexts") or []
+        if isinstance(ctx_snips, list):
+            ctx_text = " ".join(str(s) for s in ctx_snips if s)
+        else:
+            ctx_text = str(ctx_snips or "")
+
+        combined = " ".join(p for p in (title_text, raw_text, ctx_text) if p).strip()
+        if combined:
+            low = combined.lower()
+            tokens = [
+                t for t in re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", combined)
+                if t.lower() not in _FUNCTION_WORDS
+            ]
+            stems = {_token_stem(t) for t in tokens}
+
+            key_concepts = [str(x) for x in (context_profile.get("key_concepts") or []) if x]
+            subtopics = [str(x) for x in (context_profile.get("subtopics") or []) if x]
+            syn_list = _flatten_synonyms(context_profile.get("synonyms"))
+            core_problem = str(context_profile.get("core_problem") or "")
+            raw_query = str(context_profile.get("raw_query") or "")
+
+            matches = 0.0
+            seen_stems: list[set[str]] = []
+            for weight, phrases in ((2.0, key_concepts), (1.4, subtopics), (1.0, syn_list)):
+                for ph in phrases:
+                    p_stems = {_token_stem(t) for t in _extract_query_tokens(ph)}
+                    if p_stems and any(p_stems <= prev for prev in seen_stems):
+                        continue
+                    frac = _phrase_match_fraction(ph, low, tokens, stems)
+                    if frac > 0:
+                        matches += weight * frac
+                        if p_stems:
+                            seen_stems.append(p_stems)
+
+            core_stems = {_token_stem(w) for w in _extract_query_tokens(f"{raw_query} {core_problem}")}
+            matches += min(3.0, len(stems & core_stems) * 0.75)
+            s_overlap = min(1.0, matches / 4.5)
+
+            raw_pillars = context_profile.get("required_facets")
+            if isinstance(raw_pillars, list) and raw_pillars:
+                pillars = _sanitize_required_facets(raw_pillars, [])
+            else:
+                facet_src = raw_query if raw_query.strip() else (core_problem if len(core_problem.split()) <= 8 else "")
+                pillars = [[" ".join(cl)] for cl in _split_query_clauses(facet_src) if cl]
+
+            if len(pillars) >= 2:
+                f_scores = [_pillar_coverage_score(p_terms, low, tokens, stems) for p_terms in pillars]
+                if all(fs > 0.0 for fs in f_scores):
+                    prod = 1.0
+                    for fs in f_scores:
+                        prod *= fs
+                    s_overlap = min(1.0, s_overlap * 1.2) * (prod ** (1.0 / len(f_scores)))
+                else:
+                    hits = sum(1 for fs in f_scores if fs > 0.0)
+                    s_overlap = s_overlap * (0.55 + 0.45 * (hits / len(pillars)))
+
+            score += 8.0 * s_overlap
+
+    # Mild tie-breaker favoring fast, resolvable OA identifiers
+    if ref.get("arxiv_id") or extract_arxiv_from_text(ref.get("doi")) or extract_arxiv_from_text(ref.get("raw_reference")):
+        score += 0.35
+    elif ref.get("doi"):
+        score += 0.20
+
+    return round(score, 4)
+
+
+def rank_references_for_fetch(
+    remaining: list[tuple[str, dict]],
+    context_profile: dict | None = None,
+    seed_cite_counts: dict[str, int] | None = None,
+    max_papers: int | None = None,
+) -> tuple[list[tuple[str, dict]], int]:
+    """Order *remaining* references by relevance + co-citation priority, optionally capping to *max_papers*.
+
+    When neither *context_profile* nor multi-seed co-citations are present, preserves
+    the original bibliography order unless *max_papers* truncates it.
+    Returns ``(selected_remaining, deferred_count)``.
+    """
+    counts = seed_cite_counts or {}
+    has_co_citations = any(c > 1 for c in counts.values())
+    if (isinstance(context_profile, dict) and context_profile) or has_co_citations:
+        ranked = sorted(
+            remaining,
+            key=lambda item: score_reference_for_fetch(
+                item[1],
+                context_profile=context_profile,
+                seed_cite_count=counts.get(item[0], 1),
+            ),
+            reverse=True,
+        )
+    else:
+        ranked = list(remaining)
+
+    cap = int(max_papers) if max_papers is not None else FETCH_MAX_PAPERS
+    if cap > 0 and len(ranked) > cap:
+        return ranked[:cap], len(ranked) - cap
+    return ranked, 0
+
+
+def _fetch_single_reference(
+    key: str,
+    ref: dict,
+    *,
+    paper_index: PaperIndex,
+    existing_rec: dict | None,
+    is_upgradable_abstract: bool,
+    limiter: _DomainRateLimiter,
+) -> dict:
+    """Resolve and download a single reference (safe to run inside a worker thread).
+
+    Returns a self-contained outcome dict that the caller merges on the main thread
+    into ``downloaded`` / ``failed`` manifests.
+    """
+    label = (ref.get("title") or ref.get("raw_reference") or key)[:70]
+    dest = os.path.join(PULLED_PDFS_DIR, filename_for(key))
+    record_path = dest
+    reasons: list[str] = []
+    saved = False
+    saved_fulltext = False
+    saved_inline_record: dict | None = None
+    provider = None
+
+    raw_doi = normalise_doi(ref.get("doi")) or extract_doi_from_text(ref.get("raw_reference"))
+    doi = raw_doi
+    how = "grobid" if (raw_doi and ref.get("doi_confidence") in TRUSTED_CONFIDENCE) else None
+    arxiv_id = (
+        ref.get("arxiv_id")
+        or extract_arxiv_from_text(ref.get("doi"))
+        or extract_arxiv_from_text(ref.get("raw_reference"))
+    )
+
+    prev_refs = (existing_rec or {}).get("cited_refs") if isinstance(existing_rec, dict) else None
+    is_abstract_upgrade = bool(
+        isinstance(existing_rec, dict)
+        and existing_rec.get("evidence_tier") == "abstract_only"
+        and not existing_rec.get("path")
+    )
+
+    try:
+        # 1. Instant local-first short-circuit (0 network calls for corpus/disk hits)
+        corpus_hit = paper_index.find_by_ids(doi=raw_doi, arxiv_id=arxiv_id) if (raw_doi or arxiv_id) else None
+        if corpus_hit and not _corpus_hit_matches_ref(corpus_hit, ref):
+            corpus_hit = None
+        if not corpus_hit and ref.get("title") and ref.get("authors"):
+            corpus_hit = paper_index.find_by_title_author(ref.get("title"), ref.get("authors") or ())
+            if corpus_hit and not _corpus_hit_matches_ref(corpus_hit, ref):
+                corpus_hit = None
+        if corpus_hit and os.path.isfile(corpus_hit.path):
+            saved = saved_fulltext = True
+            provider = "corpus"
+            record_path = corpus_hit.path
+            logger.info("    already in corpus -> %s", corpus_hit.path)
+        elif is_saved_pdf(dest) and not is_abstract_upgrade and _verify_downloaded_pdf(dest, ref)[0]:
+            saved = saved_fulltext = True
+            provider = "local_file"
+            logger.info("    already on disk -> %s", os.path.basename(dest))
+        else:
+            # 2. arXiv fast-path: explicit arXiv preprints skip Crossref/Unpaywall/EuropePMC
+            tried_arxiv = False
+            has_publisher_doi = bool(raw_doi and not _is_datacite_arxiv_doi(raw_doi))
+            if arxiv_id and not has_publisher_doi:
+                limiter.wait("arxiv", ARXIV_RATE_LIMIT)
+                ref_for_arxiv = dict(ref, arxiv_id=arxiv_id) if not ref.get("arxiv_id") else ref
+                saved, reason = try_arxiv(ref_for_arxiv, dest)
+                tried_arxiv = True
+                if saved:
+                    saved_fulltext = True
+                    provider = "arxiv"
+                else:
+                    reasons.append(reason)
+
+            # 3. Standard resolution + download ladder
+            if not saved:
+                doi, how = resolve_doi(ref)
+                if not arxiv_id and doi:
+                    arxiv_id = extract_arxiv_from_text(doi)
+
+                # Re-check local corpus if Crossref newly uncovered a DOI or arXiv ID
+                if (doi and doi != raw_doi) or (arxiv_id and arxiv_id != ref.get("arxiv_id")):
+                    corpus_hit = paper_index.find_by_ids(doi=doi, arxiv_id=arxiv_id)
+                    if corpus_hit and not _corpus_hit_matches_ref(corpus_hit, ref):
+                        corpus_hit = None
+                    if corpus_hit and os.path.isfile(corpus_hit.path):
+                        saved = saved_fulltext = True
+                        provider = "corpus"
+                        record_path = corpus_hit.path
+                        logger.info("    already in corpus -> %s", corpus_hit.path)
+
+                if not saved and doi:
+                    if UNPAYWALL_EMAIL:
+                        limiter.wait("unpaywall", UNPAYWALL_SLEEP)
+                    saved, reason = _call_try_unpaywall(doi, dest, ref)
+                    if saved:
+                        saved_fulltext = True
+                        provider = "unpaywall"
+                    else:
+                        reasons.append(reason)
+                elif not saved and not doi:
+                    reasons.append("no DOI resolved")
+
+                # Europe PMC does not index arXiv-only preprints (10.48550/arxiv.*)
+                if not saved and ((doi and not _is_datacite_arxiv_doi(doi)) or ref.get("pmid")):
+                    saved, reason = try_europepmc(doi, ref, dest)
+                    if saved:
+                        saved_fulltext = True
+                        provider = "europepmc"
+                    else:
+                        reasons.append(reason)
+
+                if not saved and not tried_arxiv:
+                    limiter.wait("arxiv", ARXIV_RATE_LIMIT)
+                    ref_for_arxiv = dict(ref, arxiv_id=arxiv_id) if arxiv_id and not ref.get("arxiv_id") else ref
+                    saved, reason = try_arxiv(ref_for_arxiv, dest)
+                    if saved:
+                        saved_fulltext = True
+                        provider = "arxiv"
+                    else:
+                        reasons.append(reason)
+
+    except Exception as exc:
+        logger.exception("Unhandled error on %s", key)
+        reasons.append(str(exc))
+
+    biblio: dict = {}
+    if not saved:
+        try:
+            biblio = _fetch_biblio_for_ref(doi or ref.get("title") or key, ref)
+            if isinstance(biblio, dict):
+                bib_doi = normalise_doi(biblio.get("doi"))
+                bib_arxiv = biblio.get("arxiv_id")
+
+                # Check if newly discovered DOI/arXiv matches an existing local corpus PDF
+                if (bib_doi and bib_doi != doi) or (bib_arxiv and bib_arxiv != arxiv_id):
+                    c_hit = paper_index.find_by_ids(doi=bib_doi or doi, arxiv_id=bib_arxiv or arxiv_id)
+                    if c_hit and not _corpus_hit_matches_ref(c_hit, ref):
+                        c_hit = None
+                    if c_hit and os.path.isfile(c_hit.path):
+                        saved = saved_fulltext = True
+                        provider = "corpus"
+                        record_path = c_hit.path
+                        doi = doi or bib_doi
+                        arxiv_id = arxiv_id or bib_arxiv
+                        logger.info("    matched corpus via OpenAlex/S2 IDs -> %s", c_hit.path)
+
+                # If OpenAlex/S2 uncovered an arXiv ID we didn't have earlier, fetch the arXiv PDF directly
+                if not saved and bib_arxiv and bib_arxiv != arxiv_id:
+                    arxiv_id = bib_arxiv
+                    limiter.wait("arxiv", ARXIV_RATE_LIMIT)
+                    ref_for_bib_arxiv = dict(ref, arxiv_id=bib_arxiv)
+                    ok_ax, r_ax = try_arxiv(ref_for_bib_arxiv, dest)
+                    if ok_ax:
+                        saved = saved_fulltext = True
+                        provider = "arxiv"
+                        logger.info("    saved full text via OpenAlex-resolved arXiv (%s) -> %s", bib_arxiv, label[:50])
+                    else:
+                        reasons.append(r_ax)
+
+                oa_urls = list(biblio.get("oa_pdf_urls") or [])
+                if biblio.get("oa_pdf_url") and biblio["oa_pdf_url"] not in oa_urls:
+                    oa_urls.insert(0, biblio["oa_pdf_url"])
+                if OPENALEX_API_KEY and biblio.get("openalex_id") and biblio.get("has_openalex_pdf") is not False:
+                    from research_assistant.shared.academic_apis import openalex_content_pdf_url
+
+                    c_pdf = openalex_content_pdf_url(biblio.get("openalex_id"))
+                    if c_pdf and c_pdf not in oa_urls:
+                        oa_urls.append(c_pdf)
+
+                if not saved and oa_urls:
+                    oa_reasons = []
+                    for oa_url in oa_urls:
+                        is_oa_content = "content.openalex.org/" in oa_url.lower()
+                        if is_oa_content:
+                            limiter.wait("openalex_content", 0.5)
+                        logger.info("    attempting direct OA PDF from bibliometrics: %s", oa_url[:60])
+                        ok, reason = download_pdf(oa_url, dest)
+                        if ok:
+                            id_ok, id_reason = _verify_downloaded_pdf(dest, ref)
+                            if not id_ok:
+                                oa_reasons.append(id_reason)
+                                continue
+                            url_provider = "openalex_content" if is_oa_content else "oa_pdf_url"
+                            rec_dict = DownloadedPaper(
+                                key=key,
+                                path=dest,
+                                evidence_tier="full_text",
+                                abstract=(biblio.get("abstract") or "").strip(),
+                                is_retracted=bool(biblio.get("is_retracted", False)),
+                                citation_count=biblio.get("citation_count") if biblio.get("citation_count") is not None else 0,
+                                provider=url_provider,
+                                fetched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                title=ref.get("title") or biblio.get("title") or "",
+                                venue=(ref.get("venue") or ref.get("container") or ref.get("journal") or biblio.get("venue") or "").strip(),
+                                raw_reference=ref.get("raw_reference") or "",
+                                doi=doi or bib_doi or biblio.get("doi"),
+                                arxiv_id=arxiv_id or bib_arxiv,
+                                doi_source=how or ("openalex" if bib_doi else None),
+                                authoritative=is_authoritative(key),
+                                cited_by=ref.get("source_file"),
+                                xml_id=ref.get("xml_id"),
+                            ).to_dict()
+                            if prev_refs:
+                                rec_dict["cited_refs"] = prev_refs
+                            saved_inline_record = rec_dict
+                            saved = saved_fulltext = True
+                            provider = url_provider
+                            logger.info("    saved full text via %s -> %s", url_provider, label[:50])
+                            break
+                        oa_reasons.append(reason)
+                    if not saved and oa_reasons:
+                        reasons.append(f"oa_pdf_url failed: {oa_reasons[0]}")
+
+                # If OpenAlex/S2 uncovered a DOI we didn't have earlier, try Unpaywall/EuropePMC
+                if not saved and bib_doi and not doi:
+                    doi = bib_doi
+                    how = how or "openalex"
+                    if UNPAYWALL_EMAIL:
+                        limiter.wait("unpaywall", UNPAYWALL_SLEEP)
+                    ok_u, r_u = _call_try_unpaywall(doi, dest, ref)
+                    if ok_u:
+                        saved = saved_fulltext = True
+                        provider = "unpaywall"
+                    elif not _is_datacite_arxiv_doi(doi):
+                        ok_e, r_e = try_europepmc(doi, ref, dest)
+                        if ok_e:
+                            saved = saved_fulltext = True
+                            provider = "europepmc"
+
+                if not saved:
+                    abstract_cand = (biblio.get("abstract") or "").strip()
+                    if len(abstract_cand) >= 50:
+                        rec_dict = DownloadedPaper(
+                            key=key,
+                            path=None,
+                            evidence_tier="abstract_only",
+                            abstract=abstract_cand,
+                            is_retracted=bool(biblio.get("is_retracted", False)),
+                            citation_count=biblio.get("citation_count") if biblio.get("citation_count") is not None else 0,
+                            provider="openalex" if (doi or biblio.get("doi")) else "abstract_only",
+                            fetched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            title=ref.get("title") or biblio.get("title") or "",
+                            venue=(ref.get("venue") or ref.get("container") or ref.get("journal") or biblio.get("venue") or "").strip(),
+                            raw_reference=ref.get("raw_reference") or "",
+                            doi=doi or bib_doi or biblio.get("doi"),
+                            arxiv_id=arxiv_id or bib_arxiv,
+                            doi_source=how,
+                            authoritative=is_authoritative(key),
+                            cited_by=ref.get("source_file"),
+                            xml_id=ref.get("xml_id"),
+                        ).to_dict()
+                        if not any(_is_retryable(r) for r in reasons):
+                            rec_dict["oa_exhausted"] = True
+                            if OPENALEX_API_KEY:
+                                rec_dict["openalex_content_checked"] = True
+                        if prev_refs:
+                            rec_dict["cited_refs"] = prev_refs
+                        saved_inline_record = rec_dict
+                        saved = True
+                        logger.info("    saved abstract-only -> %s", label[:50])
+        except Exception as exc:
+            logger.debug("Abstract fallback check failed for %s: %s", key, exc)
+
+    if saved and saved_fulltext and saved_inline_record is None:
+        if not existing_rec or existing_rec.get("evidence_tier") != "full_text":
+            if not biblio and not (ref.get("abstract") and ref.get("citation_count") is not None):
+                try:
+                    biblio = fetch_bibliometrics_and_abstract(doi or ref.get("title") or key)
+                except Exception:
+                    biblio = {}
+            rec_dict = DownloadedPaper(
+                key=key,
+                path=record_path,
+                provider=provider,
+                fetched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                title=ref.get("title") or (biblio.get("title") if isinstance(biblio, dict) else None),
+                venue=(
+                    ref.get("venue")
+                    or ref.get("container")
+                    or ref.get("journal")
+                    or (biblio.get("venue") if isinstance(biblio, dict) else "")
+                    or ""
+                ).strip(),
+                raw_reference=ref.get("raw_reference"),
+                doi=doi or (normalise_doi(biblio.get("doi")) if isinstance(biblio, dict) else None),
+                arxiv_id=arxiv_id or (biblio.get("arxiv_id") if isinstance(biblio, dict) else None),
+                doi_source=how,
+                authoritative=is_authoritative(key),
+                cited_by=ref.get("source_file"),
+                xml_id=ref.get("xml_id"),
+                abstract=ref.get("abstract") or (biblio.get("abstract") if isinstance(biblio, dict) else "") or "",
+                citation_count=ref.get("citation_count") if ref.get("citation_count") is not None else ((biblio.get("citation_count") if isinstance(biblio, dict) and biblio.get("citation_count") is not None else 0)),
+                is_retracted=bool(ref.get("is_retracted", False) or (biblio.get("is_retracted", False) if isinstance(biblio, dict) else False)),
+                evidence_tier="full_text",
+            ).to_dict()
+            if prev_refs:
+                rec_dict["cited_refs"] = prev_refs
+            saved_inline_record = rec_dict
+
+    return {
+        "key": key,
+        "ref": ref,
+        "label": label,
+        "saved": saved,
+        "saved_fulltext": saved_fulltext,
+        "record": saved_inline_record,
+        "record_path": record_path,
+        "provider": provider,
+        "doi": doi,
+        "how": how,
+        "reasons": reasons,
+        "is_upgradable_abstract": is_upgradable_abstract,
+    }
+
+
+def fetch_papers(
+    source_file: str | None = None,
+    *,
+    source_files: list[str] | set[str] | None = None,
+    context_profile: dict | None = None,
+    max_papers: int | None = None,
+    workers: int | None = None,
+):
     references = _load_references()
+    scope_set: set[str] = set()
+    if source_files:
+        scope_set.update(str(sf) for sf in source_files if sf)
     if source_file:
-        scoped = [r for r in references if r.get("source_file") == source_file]
+        scope_set.add(str(source_file))
+    if scope_set:
+        scoped = [r for r in references if r.get("source_file") in scope_set]
         if scoped:
             references = scoped
     os.makedirs(PULLED_PDFS_DIR, exist_ok=True)
@@ -554,9 +1254,10 @@ def fetch_papers(source_file: str | None = None):
         failed = {}
 
     # One entry per distinct source, even when several papers cite it.
-    # Also record cross-paper (source_file, xml_id) links on already-downloaded entries
-    # so auditing a new paper immediately resolves references fetched by an earlier run.
-    unique = {}
+    # Also track multi-seed co-citation counts and cross-paper (source_file, xml_id) links.
+    unique: dict[str, dict] = {}
+    seed_sources_by_key: dict[str, set[str]] = {}
+    extra_cited_refs_by_key: dict[str, list[str]] = {}
     cited_links_dirty = False
     for ref in references:
         raw = ref.get("raw_reference") or ""
@@ -565,10 +1266,23 @@ def fetch_papers(source_file: str | None = None):
         key = source_key(ref)
         if not key:
             continue
-        unique.setdefault(key, ref)
-        existing = downloaded.get(key)
         src_file = ref.get("source_file")
         xid = ref.get("xml_id")
+        if src_file:
+            seed_sources_by_key.setdefault(key, set()).add(str(src_file))
+        if key not in unique:
+            unique[key] = ref
+        else:
+            # Preserve cross-seed citation links when multiple seeds cite the same new paper
+            if src_file and xid:
+                first_ref = unique[key]
+                if first_ref.get("source_file") != src_file or first_ref.get("xml_id") != xid:
+                    cref_key = f"{src_file}:{xid}"
+                    lst = extra_cited_refs_by_key.setdefault(key, [])
+                    if cref_key not in lst:
+                        lst.append(cref_key)
+
+        existing = downloaded.get(key)
         if isinstance(existing, dict) and src_file and xid:
             if existing.get("cited_by") != src_file or existing.get("xml_id") != xid:
                 cref_key = f"{src_file}:{xid}"
@@ -580,6 +1294,7 @@ def fetch_papers(source_file: str | None = None):
                     existing["cited_refs"] = cited_refs
                     cited_links_dirty = True
 
+    seed_cite_counts = {k: len(srcs) for k, srcs in seed_sources_by_key.items()}
     logger.info("%d references collapse to %d distinct sources.", len(references), len(unique))
 
     retryable = {
@@ -591,7 +1306,10 @@ def fetch_papers(source_file: str | None = None):
         if isinstance(record, dict)
         and record.get("evidence_tier") == "abstract_only"
         and not record.get("path")
-        and not record.get("oa_exhausted")
+        and (
+            not record.get("oa_exhausted")
+            or (bool(OPENALEX_API_KEY) and not record.get("openalex_content_checked"))
+        )
     }
     remaining = [
         (k, r) for k, r in unique.items()
@@ -603,10 +1321,99 @@ def fetch_papers(source_file: str | None = None):
     retrying = len(retryable & {k for k, _ in remaining})
     if retrying:
         logger.info("Retrying %d that previously failed for a transient reason.", retrying)
+
+    # Order by relevance + co-citation priority, and apply optional max_papers budget cap
+    remaining, deferred_count = rank_references_for_fetch(
+        remaining,
+        context_profile=context_profile,
+        seed_cite_counts=seed_cite_counts,
+        max_papers=max_papers,
+    )
+    if deferred_count:
+        logger.info(
+            "Triaged fetch queue to top %d references (%d lower-priority references deferred).",
+            len(remaining),
+            deferred_count,
+        )
+
     if cited_links_dirty and not remaining:
         _checkpoint(downloaded, failed)
 
     paper_index = PaperIndex.load(PAPER_INDEX_PATH)
+    effective_workers = max(1, int(workers if workers is not None else FETCH_WORKERS))
+    limiter = _DomainRateLimiter()
+
+    def _apply_outcome(completed_idx: int, outcome: dict) -> None:
+        key = outcome["key"]
+        ref = outcome["ref"]
+        label = outcome["label"]
+        saved = outcome["saved"]
+        saved_fulltext = outcome["saved_fulltext"]
+        rec_dict = outcome["record"]
+        provider = outcome["provider"]
+        reasons = outcome["reasons"]
+
+        if saved:
+            if rec_dict is not None:
+                extra_refs = extra_cited_refs_by_key.get(key)
+                if extra_refs:
+                    cited_refs = list(rec_dict.get("cited_refs") or [])
+                    for cr in extra_refs:
+                        if cr not in cited_refs:
+                            cited_refs.append(cr)
+                    rec_dict["cited_refs"] = cited_refs
+                downloaded[key] = rec_dict
+                failed.pop(key, None)
+                if saved_fulltext:
+                    if provider == "oa_pdf_url":
+                        pipeline_status.add_event(f"⬇️ Fetched OA PDF: {label[:50]}")
+                    else:
+                        logger.info("    saved -> %s", os.path.basename(outcome["record_path"]))
+                        pipeline_status.add_event(f"✅ Downloaded ({provider or 'oa'}): {label[:50]}")
+                else:
+                    pipeline_status.add_event(f"📄 Abstract-only: {label[:50]}")
+            pipeline_status.update_progress(
+                item_current=completed_idx,
+                item_total=len(remaining),
+                current_item_name=label,
+                detail=f"Downloaded {len(downloaded)} / Unavailable {len(failed)}",
+            )
+        elif outcome["is_upgradable_abstract"] and key in downloaded:
+            if not any(_is_retryable(r) for r in reasons):
+                downloaded[key]["oa_exhausted"] = True
+                if OPENALEX_API_KEY:
+                    downloaded[key]["openalex_content_checked"] = True
+            pipeline_status.update_progress(
+                item_current=completed_idx,
+                item_total=len(remaining),
+                current_item_name=label,
+                detail=f"Downloaded {len(downloaded)} / Unavailable {len(failed)}",
+            )
+        else:
+            reason_str = " | ".join(r for r in reasons if r) or "fetch failed"
+            record = {
+                "key": key,
+                "doi": outcome["doi"],
+                "doi_source": outcome["how"],
+                "authoritative": is_authoritative(key),
+                "title": ref.get("title"),
+                "container": ref.get("container") or ref.get("venue") or ref.get("journal"),
+                "cited_by": ref.get("source_file"),
+                "xml_id": ref.get("xml_id"),
+                "raw_reference": ref.get("raw_reference"),
+                "reason": reason_str,
+            }
+            failed[key] = record
+            logger.info("    unavailable: %s", record["reason"])
+            reason_short = reason_str[:35]
+            pipeline_status.add_event(f"⚠️ {label[:45]} ({reason_short})")
+            pipeline_status.update_progress(
+                item_current=completed_idx,
+                item_total=len(remaining),
+                current_item_name=label,
+                detail=f"Downloaded {len(downloaded)} / Unavailable {len(failed)}",
+            )
+
     standalone = not pipeline_status.get_status().get("active")
     with pipeline_status.track_stage(
         "fetch",
@@ -618,279 +1425,102 @@ def fetch_papers(source_file: str | None = None):
         mark_idle_on_exit=standalone,
         last_summary=f"+{len(downloaded)} papers fetched",
     ):
-        for i, (key, ref) in enumerate(remaining, start=1):
-            if pipeline_status.is_cancel_requested():
-                logger.info("Fetch cancelled by user via UI at paper %d/%d", i, len(remaining))
-                pipeline_status.add_event(f"⏹️ Fetch stopped by user ({len(downloaded)} downloaded)")
-                break
-
-            label = (ref.get("title") or ref.get("raw_reference") or key)[:70]
-            logger.info("[%d/%d] %s", i, len(remaining), label)
-            pipeline_status.update_progress(
-                item_current=i,
-                item_total=len(remaining),
-                current_item_name=label,
-                detail=f"Checking [{i}/{len(remaining)}]: {label[:50]} ({len(downloaded)} downloaded)",
+        if deferred_count:
+            pipeline_status.add_event(
+                f"🎯 Triaged to top {len(remaining)} references ({deferred_count} lower-priority deferred)"
             )
 
-            dest = os.path.join(PULLED_PDFS_DIR, filename_for(key))
-            record_path = dest
-            reasons = []
-            saved = False
-            saved_fulltext = False
-            doi = how = None
-            provider = None
-            arxiv_id = (
-                ref.get("arxiv_id")
-                or extract_arxiv_from_text(ref.get("doi"))
-                or extract_arxiv_from_text(ref.get("raw_reference"))
-            )
-
-            try:
-                doi, how = resolve_doi(ref)
-                if not arxiv_id and doi:
-                    arxiv_id = extract_arxiv_from_text(doi)
-
-                corpus_hit = paper_index.find_by_ids(doi=doi, arxiv_id=arxiv_id) if (doi or arxiv_id) else None
-                if not corpus_hit and ref.get("title") and ref.get("authors"):
-                    corpus_hit = paper_index.find_by_title_author(ref.get("title"), ref.get("authors") or ())
-                if corpus_hit and os.path.isfile(corpus_hit.path):
-                    saved = saved_fulltext = True
-                    provider = "corpus"
-                    record_path = corpus_hit.path
-                    logger.info("    already in corpus -> %s", corpus_hit.path)
-                elif is_saved_pdf(dest) and not (
-                    isinstance(downloaded.get(key), dict)
-                    and downloaded[key].get("evidence_tier") == "abstract_only"
-                    and not downloaded[key].get("path")
-                ):
-                    saved = saved_fulltext = True
-                    provider = "local_file"
-                    logger.info("    already on disk -> %s", os.path.basename(dest))
-                elif doi:
-                    saved, reason = try_unpaywall(doi, dest)
-                    if saved:
-                        saved_fulltext = True
-                        provider = "unpaywall"
-                    else:
-                        reasons.append(reason)
-                        time.sleep(UNPAYWALL_SLEEP)
-                else:
-                    reasons.append("no DOI resolved")
-
-                if not saved and (doi or ref.get("pmid")):
-                    saved, reason = try_europepmc(doi, ref, dest)
-                    if saved:
-                        saved_fulltext = True
-                        provider = "europepmc"
-                    else:
-                        reasons.append(reason)
-
-                if not saved:
-                    ref_for_arxiv = dict(ref, arxiv_id=arxiv_id) if arxiv_id and not ref.get("arxiv_id") else ref
-                    saved, reason = try_arxiv(ref_for_arxiv, dest)
-                    if saved:
-                        saved_fulltext = True
-                        provider = "arxiv"
-                    else:
-                        reasons.append(reason)
-                    time.sleep(ARXIV_RATE_LIMIT)
-
-            except Exception as exc:
-                logger.exception("Unhandled error on %s", key)
-                reasons.append(str(exc))
-
-            biblio = {}
-            if not saved:
-                try:
-                    biblio = fetch_bibliometrics_and_abstract(doi or ref.get("title") or key)
-                    if isinstance(biblio, dict):
-                        bib_doi = normalise_doi(biblio.get("doi"))
-                        bib_arxiv = biblio.get("arxiv_id")
-
-                        # Check if newly discovered DOI/arXiv matches an existing local corpus PDF
-                        if (bib_doi and bib_doi != doi) or (bib_arxiv and bib_arxiv != arxiv_id):
-                            c_hit = paper_index.find_by_ids(doi=bib_doi or doi, arxiv_id=bib_arxiv or arxiv_id)
-                            if c_hit and os.path.isfile(c_hit.path):
-                                saved = saved_fulltext = True
-                                provider = "corpus"
-                                record_path = c_hit.path
-                                doi = doi or bib_doi
-                                arxiv_id = arxiv_id or bib_arxiv
-                                logger.info("    matched corpus via OpenAlex/S2 IDs -> %s", c_hit.path)
-
-                        oa_urls = list(biblio.get("oa_pdf_urls") or [])
-                        if biblio.get("oa_pdf_url") and biblio["oa_pdf_url"] not in oa_urls:
-                            oa_urls.insert(0, biblio["oa_pdf_url"])
-
-                        if not saved and oa_urls:
-                            oa_reasons = []
-                            for oa_url in oa_urls:
-                                logger.info("    attempting direct OA PDF from bibliometrics: %s", oa_url[:60])
-                                ok, reason = download_pdf(oa_url, dest)
-                                if ok:
-                                    prev_refs = (downloaded.get(key) or {}).get("cited_refs") if isinstance(downloaded.get(key), dict) else None
-                                    rec_dict = DownloadedPaper(
-                                        key=key,
-                                        path=dest,
-                                        evidence_tier="full_text",
-                                        abstract=(biblio.get("abstract") or "").strip(),
-                                        is_retracted=bool(biblio.get("is_retracted", False)),
-                                        citation_count=biblio.get("citation_count") if biblio.get("citation_count") is not None else 0,
-                                        provider="oa_pdf_url",
-                                        fetched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                        title=ref.get("title") or biblio.get("title") or "",
-                                        venue=(ref.get("venue") or ref.get("container") or ref.get("journal") or biblio.get("venue") or "").strip(),
-                                        raw_reference=ref.get("raw_reference") or "",
-                                        doi=doi or bib_doi or biblio.get("doi"),
-                                        arxiv_id=arxiv_id or bib_arxiv,
-                                        doi_source=how or ("openalex" if bib_doi else None),
-                                        authoritative=is_authoritative(key),
-                                        cited_by=ref.get("source_file"),
-                                        xml_id=ref.get("xml_id"),
-                                    ).to_dict()
-                                    if prev_refs:
-                                        rec_dict["cited_refs"] = prev_refs
-                                    downloaded[key] = rec_dict
-                                    saved = saved_fulltext = True
-                                    failed.pop(key, None)
-                                    logger.info("    saved full text via OA URL -> %s", label[:50])
-                                    pipeline_status.add_event(f"⬇️ Fetched OA PDF: {label[:50]}")
-                                    break
-                                oa_reasons.append(reason)
-                            if not saved and oa_reasons:
-                                reasons.append(f"oa_pdf_url failed: {oa_reasons[0]}")
-
-                        # If OpenAlex/S2 uncovered a DOI or PMID we didn't have earlier, try Unpaywall/EuropePMC
-                        if not saved and bib_doi and not doi:
-                            doi = bib_doi
-                            how = how or "openalex"
-                            ok_u, r_u = try_unpaywall(doi, dest)
-                            if ok_u:
-                                saved = saved_fulltext = True
-                                provider = "unpaywall"
-                            else:
-                                ok_e, r_e = try_europepmc(doi, ref, dest)
-                                if ok_e:
-                                    saved = saved_fulltext = True
-                                    provider = "europepmc"
-
-                        if not saved:
-                            abstract_cand = (biblio.get("abstract") or "").strip()
-                            if len(abstract_cand) >= 50:
-                                prev_refs = (downloaded.get(key) or {}).get("cited_refs") if isinstance(downloaded.get(key), dict) else None
-                                rec_dict = DownloadedPaper(
-                                    key=key,
-                                    path=None,
-                                    evidence_tier="abstract_only",
-                                    abstract=abstract_cand,
-                                    is_retracted=bool(biblio.get("is_retracted", False)),
-                                    citation_count=biblio.get("citation_count") if biblio.get("citation_count") is not None else 0,
-                                    provider="openalex" if (doi or biblio.get("doi")) else "abstract_only",
-                                    fetched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                    title=ref.get("title") or biblio.get("title") or "",
-                                    venue=(ref.get("venue") or ref.get("container") or ref.get("journal") or biblio.get("venue") or "").strip(),
-                                    raw_reference=ref.get("raw_reference") or "",
-                                    doi=doi or bib_doi or biblio.get("doi"),
-                                    arxiv_id=arxiv_id or bib_arxiv,
-                                    doi_source=how,
-                                    authoritative=is_authoritative(key),
-                                    cited_by=ref.get("source_file"),
-                                    xml_id=ref.get("xml_id"),
-                                ).to_dict()
-                                if not any(_is_retryable(r) for r in reasons):
-                                    rec_dict["oa_exhausted"] = True
-                                if prev_refs:
-                                    rec_dict["cited_refs"] = prev_refs
-                                downloaded[key] = rec_dict
-                                saved = True
-                                failed.pop(key, None)
-                                logger.info("    saved abstract-only -> %s", label[:50])
-                                pipeline_status.add_event(f"📄 Abstract-only: {label[:50]}")
-                except Exception as exc:
-                    logger.debug("Abstract fallback check failed for %s: %s", key, exc)
-
-            if saved:
-                if saved_fulltext and (key not in downloaded or downloaded[key].get("evidence_tier") != "full_text"):
-                    prev_refs = (downloaded.get(key) or {}).get("cited_refs") if isinstance(downloaded.get(key), dict) else None
-                    if not biblio:
-                        try:
-                            biblio = fetch_bibliometrics_and_abstract(doi or ref.get("title") or key)
-                        except Exception:
-                            biblio = {}
-                    rec_dict = DownloadedPaper(
-                        key=key,
-                        path=record_path,
-                        provider=provider,
-                        fetched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        title=ref.get("title") or (biblio.get("title") if isinstance(biblio, dict) else None),
-                        venue=(
-                            ref.get("venue")
-                            or ref.get("container")
-                            or ref.get("journal")
-                            or (biblio.get("venue") if isinstance(biblio, dict) else "")
-                            or ""
-                        ).strip(),
-                        raw_reference=ref.get("raw_reference"),
-                        doi=doi or (normalise_doi(biblio.get("doi")) if isinstance(biblio, dict) else None),
-                        arxiv_id=arxiv_id or (biblio.get("arxiv_id") if isinstance(biblio, dict) else None),
-                        doi_source=how,
-                        authoritative=is_authoritative(key),
-                        cited_by=ref.get("source_file"),
-                        xml_id=ref.get("xml_id"),
-                        abstract=ref.get("abstract") or (biblio.get("abstract") if isinstance(biblio, dict) else "") or "",
-                        citation_count=ref.get("citation_count") if ref.get("citation_count") is not None else ((biblio.get("citation_count") if isinstance(biblio, dict) and biblio.get("citation_count") is not None else 0)),
-                        is_retracted=bool(ref.get("is_retracted", False) or (biblio.get("is_retracted", False) if isinstance(biblio, dict) else False)),
-                        evidence_tier="full_text",
-                    ).to_dict()
-                    if prev_refs:
-                        rec_dict["cited_refs"] = prev_refs
-                    downloaded[key] = rec_dict
-                    failed.pop(key, None)   # a retry that worked is no longer a failure
-                    logger.info("    saved -> %s", os.path.basename(record_path))
-                    pipeline_status.add_event(f"✅ Downloaded ({provider or 'oa'}): {label[:50]}")
+        if effective_workers <= 1 or len(remaining) <= 1:
+            for i, (key, ref) in enumerate(remaining, start=1):
+                if pipeline_status.is_cancel_requested():
+                    logger.info("Fetch cancelled by user via UI at paper %d/%d", i, len(remaining))
+                    pipeline_status.add_event(f"⏹️ Fetch stopped by user ({len(downloaded)} downloaded)")
+                    break
+                label = (ref.get("title") or ref.get("raw_reference") or key)[:70]
+                logger.info("[%d/%d] %s", i, len(remaining), label)
                 pipeline_status.update_progress(
                     item_current=i,
                     item_total=len(remaining),
                     current_item_name=label,
-                    detail=f"Downloaded {len(downloaded)} / Unavailable {len(failed)}",
+                    detail=f"Checking [{i}/{len(remaining)}]: {label[:50]} ({len(downloaded)} downloaded)",
                 )
-            elif key in upgradable_abstracts and key in downloaded:
-                if not any(_is_retryable(r) for r in reasons):
-                    downloaded[key]["oa_exhausted"] = True
-                pipeline_status.update_progress(
-                    item_current=i,
-                    item_total=len(remaining),
-                    current_item_name=label,
-                    detail=f"Downloaded {len(downloaded)} / Unavailable {len(failed)}",
+                outcome = _fetch_single_reference(
+                    key,
+                    ref,
+                    paper_index=paper_index,
+                    existing_rec=downloaded.get(key) if isinstance(downloaded.get(key), dict) else None,
+                    is_upgradable_abstract=(key in upgradable_abstracts),
+                    limiter=limiter,
                 )
-            else:
-                reason_str = " | ".join(r for r in reasons if r) or "fetch failed"
-                record = {
-                    "key": key,
-                    "doi": doi,
-                    "doi_source": how,
-                    "authoritative": is_authoritative(key),
-                    "title": ref.get("title"),
-                    "container": ref.get("container") or ref.get("venue") or ref.get("journal"),
-                    "cited_by": ref.get("source_file"),
-                    "xml_id": ref.get("xml_id"),
-                    "raw_reference": ref.get("raw_reference"),
-                    "reason": reason_str,
-                }
-                failed[key] = record
-                logger.info("    unavailable: %s", record["reason"])
-                reason_short = reason_str[:35]
-                pipeline_status.add_event(f"⚠️ {label[:45]} ({reason_short})")
-                pipeline_status.update_progress(
-                    item_current=i,
-                    item_total=len(remaining),
-                    current_item_name=label,
-                    detail=f"Downloaded {len(downloaded)} / Unavailable {len(failed)}",
-                )
+                _apply_outcome(i, outcome)
+                if i % 5 == 0 or i == len(remaining):
+                    _checkpoint(downloaded, failed)
+        else:
+            max_workers = min(effective_workers, len(remaining))
+            logger.info("Fetching %d references concurrently with %d workers.", len(remaining), max_workers)
+            completed = 0
+            # Submit in bounded waves so cancellation stops pending work promptly
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                in_flight: dict = {}
+                next_idx = 0
+                wave_limit = max_workers * 2
 
-            if i % 5 == 0 or i == len(remaining):
-                _checkpoint(downloaded, failed)
+                while next_idx < len(remaining) and len(in_flight) < wave_limit:
+                    if pipeline_status.is_cancel_requested():
+                        break
+                    key, ref = remaining[next_idx]
+                    next_idx += 1
+                    label = (ref.get("title") or ref.get("raw_reference") or key)[:70]
+                    logger.info("[%d/%d] %s", next_idx, len(remaining), label)
+                    fut = executor.submit(
+                        _fetch_single_reference,
+                        key,
+                        ref,
+                        paper_index=paper_index,
+                        existing_rec=dict(downloaded[key]) if isinstance(downloaded.get(key), dict) else None,
+                        is_upgradable_abstract=(key in upgradable_abstracts),
+                        limiter=limiter,
+                    )
+                    in_flight[fut] = key
+
+                while in_flight:
+                    done_futs = []
+                    for fut in as_completed(list(in_flight.keys())):
+                        done_futs.append(fut)
+                        break
+                    for fut in done_futs:
+                        in_flight.pop(fut, None)
+                        completed += 1
+                        outcome = fut.result()
+                        _apply_outcome(completed, outcome)
+                        if completed % 5 == 0 or completed == len(remaining):
+                            _checkpoint(downloaded, failed)
+
+                        if pipeline_status.is_cancel_requested():
+                            for pending in list(in_flight.keys()):
+                                pending.cancel()
+                            in_flight.clear()
+                            logger.info("Fetch cancelled by user via UI at paper %d/%d", completed, len(remaining))
+                            pipeline_status.add_event(f"⏹️ Fetch stopped by user ({len(downloaded)} downloaded)")
+                            break
+
+                        while next_idx < len(remaining) and len(in_flight) < wave_limit:
+                            if pipeline_status.is_cancel_requested():
+                                break
+                            key, ref = remaining[next_idx]
+                            next_idx += 1
+                            label = (ref.get("title") or ref.get("raw_reference") or key)[:70]
+                            logger.info("[%d/%d] %s", next_idx, len(remaining), label)
+                            nfut = executor.submit(
+                                _fetch_single_reference,
+                                key,
+                                ref,
+                                paper_index=paper_index,
+                                existing_rec=dict(downloaded[key]) if isinstance(downloaded.get(key), dict) else None,
+                                is_upgradable_abstract=(key in upgradable_abstracts),
+                                limiter=limiter,
+                            )
+                            in_flight[nfut] = key
 
         _checkpoint(downloaded, failed)
 
@@ -960,6 +1590,10 @@ def backfill_failed_downloads(
             for oa_url in oa_urls:
                 ok, _ = download_pdf(oa_url, dest_path)
                 if ok:
+                    id_ok, _ = _verify_downloaded_pdf(dest_path, rec)
+                    if not id_ok:
+                        continue
+                    url_provider = "openalex_content" if "content.openalex.org/" in oa_url.lower() else "oa_pdf_url"
                     downloaded[key] = DownloadedPaper(
                         key=key,
                         path=dest_path,
@@ -967,7 +1601,7 @@ def backfill_failed_downloads(
                         abstract=(biblio.get("abstract") or "").strip(),
                         is_retracted=bool(biblio.get("is_retracted", False)),
                         citation_count=biblio.get("citation_count") or 0,
-                        provider="oa_pdf_url",
+                        provider=url_provider,
                         fetched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         title=title or biblio.get("title") or "",
                         venue=(rec.get("venue") or rec.get("container") or biblio.get("venue") or "").strip(),
@@ -1024,5 +1658,10 @@ fetch_missing_citations = fetch_papers
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Agent 2 — Reference fetcher")
+    parser.add_argument("--source-file", default=None, help="Restrict fetch to references cited by this seed filename.")
+    parser.add_argument("--workers", type=int, default=None, help="Concurrent fetch workers (default: FETCH_WORKERS).")
+    parser.add_argument("--max-papers", type=int, default=None, help="Max top-ranked references to fetch (0 = unlimited).")
+    args = parser.parse_args()
     pipeline_status.clear_cancel_request()
-    fetch_papers()
+    fetch_papers(source_file=args.source_file, workers=args.workers, max_papers=args.max_papers)

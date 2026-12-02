@@ -10,7 +10,7 @@ Usage:
 """
 
 import os
-import pickle
+import threading
 
 try:
     import lancedb
@@ -22,18 +22,15 @@ from research_assistant.config import (
     EMBED_MODEL,
     LANCEDB_PATH,
     LANCE_TABLE_NAME,
-    LANCE_SUMMARY_TABLE_NAME,
 )
 from research_assistant.shared.log import get_logger
-from research_assistant.shared.tokenize import TOKENIZER_VERSION
 
 logger = get_logger("db")
 
-# One process, one copy of the corpus in memory. The synthesis path calls
-# hybrid_search once per shortlisted paper, and each call used to page the
-# whole collection out of Chroma and unpickle 13 MB — per query, per paper.
-# Keyed on the pickle's mtime so a rebuild (ingest) invalidates it.
+# One process, one copy of the corpus handle in memory.
+# Keyed on LanceDB table version mtime so a rebuild (ingest) invalidates it.
 _cache: dict = {}
+_cache_lock = threading.Lock()
 
 
 def open_lance_store(path=None):
@@ -44,7 +41,9 @@ def open_lance_store(path=None):
 
 def is_lance_ready() -> bool:
     """Check if LanceDB is enabled and has the main table initialized."""
-    if lancedb is None or not os.path.exists(LANCEDB_PATH):
+    if lancedb is None:
+        return False
+    if "://" not in str(LANCEDB_PATH) and not os.path.exists(LANCEDB_PATH):
         return False
     try:
         from research_assistant.shared.lance_store import get_lance_connection, list_table_names
@@ -56,7 +55,7 @@ def is_lance_ready() -> bool:
 
 
 class LanceSequenceProxy:
-    """Lazy zero-copy sequence proxy over a LanceDB table with chunked prefetch cache."""
+    """Thread-safe lazy zero-copy sequence proxy over a LanceDB table with chunked prefetch cache."""
 
     def __init__(self, table_adapter, field_name: str, cache_size: int = 256):
         self.table_adapter = table_adapter
@@ -64,6 +63,7 @@ class LanceSequenceProxy:
         self._cache_start = -1
         self._cache_data = []
         self._chunk_size = cache_size
+        self._lock = threading.Lock()
 
     def __len__(self) -> int:
         return self.table_adapter.count()
@@ -88,13 +88,15 @@ class LanceSequenceProxy:
         if not (0 <= idx < total):
             raise IndexError(f"Index {idx} out of range (length {total})")
 
-        if not (self._cache_start <= idx < self._cache_start + len(self._cache_data)):
-            self._fetch_chunk(idx)
+        with self._lock:
+            if not (self._cache_start <= idx < self._cache_start + len(self._cache_data)):
+                self._fetch_chunk(idx)
 
-        offset = idx - self._cache_start
-        if not (0 <= offset < len(self._cache_data)):
-            raise IndexError(f"Index {idx} out of range")
-        r = self._cache_data[offset]
+            offset = idx - self._cache_start
+            if not (0 <= offset < len(self._cache_data)):
+                raise IndexError(f"Index {idx} out of range")
+            r = self._cache_data[offset]
+
         if self.field_name == "metadata":
             from research_assistant.shared.lance_store import row_to_metadata
             return row_to_metadata(r)
@@ -116,10 +118,11 @@ class LanceBM25Proxy:
 
 def _cache_key():
     lance_mtime = None
-    if os.path.exists(LANCEDB_PATH):
+    table_name = LANCE_TABLE_NAME or COLLECTION_NAME
+    if "://" not in str(LANCEDB_PATH) and os.path.exists(LANCEDB_PATH):
         try:
             candidates = [os.path.getmtime(LANCEDB_PATH)]
-            table_dir = os.path.join(LANCEDB_PATH, f"{COLLECTION_NAME}.lance")
+            table_dir = os.path.join(LANCEDB_PATH, f"{table_name}.lance")
             if os.path.exists(table_dir):
                 candidates.append(os.path.getmtime(table_dir))
                 versions_dir = os.path.join(table_dir, "_versions")
@@ -139,7 +142,7 @@ def _cache_key():
             lance_mtime = max(candidates) if candidates else None
         except OSError:
             pass
-    return (LANCEDB_PATH, COLLECTION_NAME, EMBED_MODEL, lance_mtime)
+    return (LANCEDB_PATH, table_name, EMBED_MODEL, lance_mtime)
 
 
 class StoreUnavailable(RuntimeError):
@@ -172,11 +175,12 @@ _build_cache: dict = {}
 
 def _current_build():
     """The configured embedder's build id, looked up once per process."""
-    if "build" not in _build_cache:
-        from research_assistant.shared.llm import get_embeddings
+    with _cache_lock:
+        if "build" not in _build_cache:
+            from research_assistant.shared.llm import get_embeddings
 
-        _build_cache["build"] = getattr(get_embeddings(), "build_id", lambda: None)()
-    return _build_cache["build"]
+            _build_cache["build"] = getattr(get_embeddings(), "build_id", lambda: None)()
+        return _build_cache["build"]
 
 
 def check_embedder(collection) -> None:
@@ -209,29 +213,31 @@ def check_embedder(collection) -> None:
 
 
 def clear_search_cache() -> None:
-    _cache.clear()
+    with _cache_lock:
+        _cache.clear()
 
 
 def load_search_resources():
-    """Load and cache LanceDB search table and proxies."""
+    """Load and cache LanceDB search table and proxies (thread-safe)."""
     key = _cache_key()
-    if key not in _cache:
-        _cache.clear()
-        client = open_store()
-        try:
-            table = client.get_collection(LANCE_TABLE_NAME)
-        except Exception as e:
-            logger.error("Collection '%s' not found in LanceDB at '%s': %s", LANCE_TABLE_NAME, LANCEDB_PATH, e)
-            raise RuntimeError(f"Database not initialized. Please ingest papers first: {e}") from e
-        
-        check_embedder(table)
-        _cache[key] = (
-            table,
-            LanceBM25Proxy(),
-            LanceSequenceProxy(table, "text"),
-            LanceSequenceProxy(table, "metadata"),
-        )
-    return _cache[key]
+    with _cache_lock:
+        if key not in _cache:
+            _cache.clear()
+            client = open_store()
+            try:
+                table = client.get_collection(LANCE_TABLE_NAME)
+            except Exception as e:
+                logger.error("Collection '%s' not found in LanceDB at '%s': %s", LANCE_TABLE_NAME, LANCEDB_PATH, e)
+                raise RuntimeError(f"Database not initialized. Please ingest papers first: {e}") from e
+
+            check_embedder(table)
+            _cache[key] = (
+                table,
+                LanceBM25Proxy(),
+                LanceSequenceProxy(table, "text"),
+                LanceSequenceProxy(table, "metadata"),
+            )
+        return _cache[key]
 
 
 def get_max_chunk_index(collection) -> int:

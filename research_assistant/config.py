@@ -36,16 +36,27 @@ def load_env_files(paths: list[str], protected: frozenset[str],
 PACKAGE_ROOT = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(PACKAGE_ROOT)
 
-# What the process was started with. Real environment > DATA_DIR/.env > project .env.
+# What the process was started with. Real environment > DATA_DIR/.env > project .env > ~/.env.
 # CITATION_DISABLE_DOTENV=1 skips every .env file (the test suite sets it).
 _REAL_ENV = globals().get("_REAL_ENV") or frozenset(os.environ)
 _DOTENV_ENABLED = os.environ.get("CITATION_DISABLE_DOTENV") != "1"
 _DOTENV_LOADED_KEYS: set[str] = set()
 _AUTO_SET_MODEL_ENV_KEYS: set[str] = set()
 
+
+def _home_dotenv_paths() -> list[str]:
+    home = os.environ.get("HOME")
+    if not home:
+        return []
+    cand = os.path.join(home, ".env")
+    if os.path.abspath(cand) == os.path.abspath(os.path.join(PROJECT_ROOT, ".env")):
+        return []
+    return [cand]
+
+
 if _DOTENV_ENABLED:
     _before_proj_env = dict(os.environ)
-    load_env_files([os.path.join(PROJECT_ROOT, ".env")], _REAL_ENV)
+    load_env_files([*_home_dotenv_paths(), os.path.join(PROJECT_ROOT, ".env")], _REAL_ENV)
     for _k, _v in os.environ.items():
         if _k not in _REAL_ENV and _before_proj_env.get(_k) != _v:
             _DOTENV_LOADED_KEYS.add(_k)
@@ -64,7 +75,7 @@ if _DOTENV_ENABLED:
 
 
 def _dotenv_paths() -> list[str]:
-    return [os.path.join(PROJECT_ROOT, ".env"), os.path.join(DATA_DIR, ".env")]
+    return [*_home_dotenv_paths(), os.path.join(PROJECT_ROOT, ".env"), os.path.join(DATA_DIR, ".env")]
 
 
 def _dotenv_signature(paths: list[str]) -> tuple:
@@ -134,15 +145,19 @@ LLM_BACKEND     = LLM_BACKEND.lower()
 DEFAULT_OLLAMA_MODEL = "gemma4:e2b"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_EMBED_MODEL  = "embeddinggemma-2"
+DEFAULT_GEMINI_EMBED_MODEL = "gemini-embedding-001"
 # Hosted Gemini models offered in the UI model pickers, cheapest first.
 GEMINI_CHAT_MODELS = (DEFAULT_GEMINI_MODEL, "gemini-3.5-pro")
+# True when running inside Google Cloud Run (K_SERVICE is injected by the runtime).
+IS_CLOUD_RUN = bool(os.environ.get("K_SERVICE"))
 # Spelling used by installs from before 2026-11-02, when the default was the
 # MLX build; an env var still holding either spelling means "use the default".
 _LEGACY_DEFAULT_OLLAMA_MODELS = (DEFAULT_OLLAMA_MODEL, f"{DEFAULT_OLLAMA_MODEL}-mlx")
 
 # When Gemini is used, default to the official Google OpenAI-compatible endpoint
-# and gemini-3.5-flash-lite, but keep EMBED_BACKEND="ollama" by default so existing
-# 25k chunks in ChromaDB work without re-indexing.
+# and gemini-3.5-flash-lite, but keep EMBED_BACKEND="ollama" by default locally so
+# existing chunks work without re-indexing. On Cloud Run (no local Ollama daemon
+# unless OLLAMA_HOST is explicitly set), default to hosted Gemini embeddings.
 LLM_REQUEST_TIMEOUT = _env_int("LLM_REQUEST_TIMEOUT", 60)
 
 # Seconds an Ollama request may take before the client gives up. Without one a
@@ -154,7 +169,12 @@ OLLAMA_REQUEST_TIMEOUT = _env_int("CITATION_OLLAMA_TIMEOUT", 600)
 if (LLM_BACKEND == "openai" or GEMINI_API_KEY) and GEMINI_API_KEY:
     _default_base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
     _default_llm_model = DEFAULT_GEMINI_MODEL
-    _default_embed_backend = "ollama"
+    if IS_CLOUD_RUN and not os.environ.get("OLLAMA_HOST"):
+        _default_embed_backend = "openai"
+        _default_embed_model = DEFAULT_GEMINI_EMBED_MODEL
+    else:
+        _default_embed_backend = "ollama"
+        _default_embed_model = DEFAULT_EMBED_MODEL
     if os.environ.get("CITATION_LLM_MODEL") in (None, "", *_LEGACY_DEFAULT_OLLAMA_MODELS):
         os.environ["CITATION_LLM_MODEL"] = _default_llm_model
         _AUTO_SET_MODEL_ENV_KEYS.add("CITATION_LLM_MODEL")
@@ -165,6 +185,7 @@ else:
     _default_base_url = "https://router.huggingface.co/v1"
     _default_llm_model = DEFAULT_OLLAMA_MODEL
     _default_embed_backend = LLM_BACKEND
+    _default_embed_model = DEFAULT_EMBED_MODEL
 
 EMBED_BACKEND   = os.environ.get("CITATION_EMBED_BACKEND", _default_embed_backend).lower()
 
@@ -189,7 +210,7 @@ OLLAMA_CHAT_MODELS = (
 # embeddinggemma-2 embeds text and images into one space, which is what lets a
 # text query find a figure. Any other embedder indexes text only (no figure
 # images) and must be set together with a fresh CITATION_INDEX_VERSION.
-EMBED_MODEL     = os.environ.get("CITATION_EMBED_MODEL", DEFAULT_EMBED_MODEL)
+EMBED_MODEL     = os.environ.get("CITATION_EMBED_MODEL", _default_embed_model)
 EMBED_IMAGES    = EMBED_BACKEND == "ollama" and EMBED_MODEL.startswith("embeddinggemma-2")
 
 
@@ -333,13 +354,22 @@ JUDGEMENT_TOP_K       = _env_int("CITATION_JUDGEMENT_TOP_K", 3)
 JUDGEMENT_ESCALATE_TOP_K     = _env_int("CITATION_JUDGEMENT_ESCALATE_TOP_K", 6)
 JUDGEMENT_NEIGHBOUR_WINDOW   = _env_int("CITATION_JUDGEMENT_NEIGHBOUR_WINDOW", 1)
 JUDGEMENT_EVIDENCE_MAX_CHARS = _env_int("CITATION_JUDGEMENT_EVIDENCE_MAX_CHARS", 6000)
+# Wider full-text evidence budgets. Short papers (e.g. 4-9 page PRL/Nature/PNAS/Optica
+# articles up to JUDGEMENT_SHORT_PAPER_MAX_CHARS) are fed in full reading order so
+# retrieval misses cannot drop a key definition or equation. Local Ollama runs are
+# dynamically capped inside effective_evidence_max_chars() so num_ctx is never overflowed.
+JUDGEMENT_SHORT_PAPER_MIN_CHARS = _env_int("CITATION_JUDGEMENT_SHORT_PAPER_MIN_CHARS", 1500)
+JUDGEMENT_SHORT_PAPER_MAX_CHARS = _env_int("CITATION_JUDGEMENT_SHORT_PAPER_MAX_CHARS", 45000)
+JUDGEMENT_PASS1_MAX_CHARS       = _env_int("CITATION_JUDGEMENT_PASS1_MAX_CHARS", 12000)
+JUDGEMENT_ESCALATE_MAX_CHARS    = _env_int("CITATION_JUDGEMENT_ESCALATE_MAX_CHARS", 24000)
 # The V1.6 rubric is ~5,400 tokens and a full evidence block adds ~1,500 more,
 # so the old 4096 no longer held even the prompt: Ollama truncates it —
 # silently, from the tail, where the worked examples and the output schema
 # live — and the model answers with a bare code fence that fails to parse.
-# 12288 leaves room for the rubric, full evidence and a context block; a test
-# pins the invariant. Ignored by the openai backend.
-JUDGEMENT_OLLAMA_OPTIONS = {"num_ctx": _env_int("CITATION_JUDGEMENT_NUM_CTX", 12288)}
+# 24576 leaves headroom for the ~5.4k-token rubric plus full short-paper text
+# (up to JUDGEMENT_SHORT_PAPER_MAX_CHARS) on local Ollama models like gemma4:e2b
+# without silent truncation. Ignored by the openai backend.
+JUDGEMENT_OLLAMA_OPTIONS = {"num_ctx": _env_int("CITATION_JUDGEMENT_NUM_CTX", 24576)}
 # Claims judged per seed-paper audit. The cap bounds cost and runtime;
 # set to 0 (or a negative value) for unlimited claims so audits never cut off.
 # 100 covers comprehensive seed audits; prioritise_claims orders the spend.
@@ -377,6 +407,9 @@ CITATION_AUDIT_CONTEXTUALIZE_QUERIES = _env_bool("CITATION_AUDIT_CONTEXTUALIZE_Q
 # Optional advisory pass scanning uncited body sentences for factual claims that may need attribution.
 CITATION_AUDIT_CHECK_UNCITED = _env_bool("CITATION_AUDIT_CHECK_UNCITED", False)
 CITATION_AUDIT_MAX_UNCITED_SENTENCES = _env_int("CITATION_AUDIT_MAX_UNCITED_SENTENCES", 60)
+# CrossRef/OpenAlex bibliography metadata verification pass (detects wrong venues,
+# years, missing co-authors, and unverified/potentially fabricated references).
+CITATION_AUDIT_VERIFY_BIBLIOGRAPHY = _env_bool("CITATION_AUDIT_VERIFY_BIBLIOGRAPHY", True)
 
 
 # ─── Search Tunables ──────────────────────────────────────────────────────────
@@ -484,6 +517,7 @@ SEARCH_PROVIDERS  = os.environ.get(
     "CITATION_SEARCH_PROVIDERS", "arxiv,openalex,semanticscholar"
 ).split(",")
 SEARCH_LIMIT      = 15    # Candidates to rank through looking for an OA PDF
+SEED_TOP_K        = max(1, _env_int("CITATION_SEED_TOP_K", 1))  # Seeds to download per query
 USE_CROSS_ENCODER = _env_bool("CITATION_USE_CROSS_ENCODER", False)
 CROSS_ENCODER_MODEL = os.environ.get(
     "CITATION_CROSS_ENCODER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2"
@@ -492,9 +526,11 @@ CROSS_ENCODER_LOCAL_DIR = os.environ.get(
     "CITATION_CROSS_ENCODER_LOCAL_DIR", os.path.join(DATA_DIR, "models", "cross-encoder")
 )
 
-OPENALEX_URL      = "https://api.openalex.org/works"
+OPENALEX_URL         = "https://api.openalex.org/works"
+OPENALEX_CONTENT_URL = "https://content.openalex.org"
 # OpenAlex gives requests that supply a contact address the faster "polite"
-# pool. Reuses the same address Unpaywall needs; None means send no mailto.
+# pool, and OPENALEX_API_KEY unlocks dedicated rate limits (30 req/s, $1/day free
+# tier) plus full-text PDF downloads from content.openalex.org.
 OPENALEX_MAILTO   = os.environ.get("OPENALEX_MAILTO") or UNPAYWALL_EMAIL
 OPENALEX_API_KEY  = os.environ.get("OPENALEX_API_KEY") or None
 
@@ -530,6 +566,8 @@ OCR_MODEL_DIR            = os.environ.get("CITATION_OCR_MODEL_DIR", os.path.join
 MAX_CITATION_LEN   = 500   # Skip citations longer than this (likely malformed)
 ARXIV_RATE_LIMIT   = 3     # Seconds between arXiv requests
 UNPAYWALL_SLEEP    = 0.5   # Courtesy sleep after Unpaywall downloads
+FETCH_WORKERS      = max(1, _env_int("CITATION_FETCH_WORKERS", 4))   # Concurrent reference fetch workers
+FETCH_MAX_PAPERS   = max(0, _env_int("CITATION_FETCH_MAX_PAPERS", 0)) # 0 = unlimited; >0 = top-N by relevance
 
 
 # ─── Live .env Refresh ───────────────────────────────────────────────────────
