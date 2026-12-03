@@ -3,12 +3,13 @@ and cloud multi-user UI guardrails (sidebar badge, GROBID controls, Metrics tab)
 """
 from __future__ import annotations
 
+import base64
 import os
 import sys
 import threading
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from research_assistant import config
 from research_assistant.shared import pipeline_status, run_jobs
@@ -40,6 +41,17 @@ def _sidebar_badge_script():
 
     with st.sidebar:
         common._render_sidebar_user_badge()
+
+
+def _auth_and_sidebar_script():
+    import streamlit as st
+    from research_assistant.ui import common
+
+    ok = common._check_auth()
+    st.session_state["_auth_ok"] = ok
+    if ok:
+        with st.sidebar:
+            common._render_sidebar_user_badge()
 
 
 def _grobid_controls_script():
@@ -115,6 +127,68 @@ class TestMultiuserHelpers(unittest.TestCase):
 
             fake_st.session_state["current_user_display"] = ""
             self.assertEqual(common.get_current_user(), ("alice-smith", "alice-smith"))
+
+
+class TestAuthCookieCrypto(unittest.TestCase):
+    def test_cookie_roundtrip_and_never_embeds_raw_password(self):
+        secret = "super-sensitive-team-passphrase-99"
+        token = common.create_auth_cookie(
+            "alice-smith",
+            "Alice Smith",
+            secret,
+            ttl_seconds=common.AUTH_COOKIE_TTL_SECONDS,
+            now=1_700_000_000,
+        )
+        self.assertNotIn(secret, token)
+        payload_b64, _sig = token.split(".", 1)
+        padded = payload_b64 + ("=" * (-len(payload_b64) % 4))
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        self.assertNotIn(secret, decoded)
+
+        verified = common.verify_auth_cookie(token, secret, now=1_700_000_000 + 3600)
+        self.assertEqual(verified, ("alice-smith", "Alice Smith"))
+
+    def test_cookie_rejects_tampered_payload_signature_rotated_secret_and_expiry(self):
+        secret = "team-secret-v1"
+        issued = 1_700_000_000
+        token = common.create_auth_cookie(
+            "alice-smith",
+            "Alice Smith",
+            secret,
+            ttl_seconds=600,
+            now=issued,
+        )
+        payload_b64, sig = token.split(".", 1)
+
+        # Valid 1s before expiry; rejected at exact expiry and after
+        self.assertEqual(
+            common.verify_auth_cookie(token, secret, now=issued + 599),
+            ("alice-smith", "Alice Smith"),
+        )
+        self.assertIsNone(common.verify_auth_cookie(token, secret, now=issued + 600))
+        self.assertIsNone(common.verify_auth_cookie(token, secret, now=issued + 9999))
+
+        # Rotated APP_PASSWORD invalidates existing cookies
+        self.assertIsNone(common.verify_auth_cookie(token, "team-secret-v2", now=issued + 10))
+
+        # Tampered signature rejected
+        flipped_char = "0" if sig[-1] != "0" else "1"
+        tampered_sig_token = f"{payload_b64}.{sig[:-1]}{flipped_char}"
+        self.assertIsNone(common.verify_auth_cookie(tampered_sig_token, secret, now=issued + 10))
+
+        # Tampered payload with original signature rejected
+        other_token = common.create_auth_cookie("bob-jones", "Bob Jones", secret, ttl_seconds=600, now=issued)
+        other_payload_b64, _ = other_token.split(".", 1)
+        forged = f"{other_payload_b64}.{sig}"
+        self.assertIsNone(common.verify_auth_cookie(forged, secret, now=issued + 10))
+
+        # Malformed inputs rejected safely
+        for bad in (None, "", "   ", "not-a-token", "abc.def", f"{payload_b64}.{'z' * 64}"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(common.verify_auth_cookie(bad, secret, now=issued + 10))
+
+        with self.assertRaises(ValueError):
+            common._build_cookie_iframe_html("bad;injected=1", 600)
 
 
 @unittest.skipUnless(HAVE_STREAMLIT, "needs streamlit")
@@ -303,11 +377,128 @@ class TestLoginAndSwitchUser(unittest.TestCase):
         ):
             self.assertNotIn(cleared_key, at.session_state)
         self.assertNotIn("job", at.query_params)
+        self.assertTrue(at.session_state["_logged_out_clear_cookie"])
         self.assertEqual(job.state, "running")
         gate.set()
         if job.thread is not None:
             job.thread.join(timeout=5)
         self.assertEqual(job.state, "done")
+
+    def test_login_issues_pending_cookie_and_refresh_auto_restores_session(self):
+        import streamlit as st
+        from streamlit.testing.v1 import AppTest
+
+        emitted: list[tuple[str, int]] = []
+        real_emit = common._emit_cookie_iframe
+        with patch.dict(os.environ, {"APP_PASSWORD": "team-secret"}, clear=False), \
+             patch.object(
+                 common,
+                 "_emit_cookie_iframe",
+                 side_effect=lambda val, ttl: (emitted.append((val, ttl)), real_emit(val, ttl))[1],
+             ):
+            at = _run_app_test(AppTest.from_function(_auth_gate_script))
+            self.assertFalse(at.session_state["_auth_ok"])
+            self.assertEqual(emitted, [])
+
+            at.text_input[0].set_value("Alice Smith")
+            at.text_input[1].set_value("team-secret")
+            at.button[0].click()
+            at = _run_app_test(at)
+            self.assertEqual([e.value for e in at.exception], [])
+            self.assertTrue(at.session_state["_auth_ok"])
+            issued_token = at.session_state["_pending_auth_cookie"]
+            self.assertEqual(
+                common.verify_auth_cookie(issued_token, "team-secret"),
+                ("alice-smith", "Alice Smith"),
+            )
+            self.assertEqual(emitted, [(issued_token, common.AUTH_COOKIE_TTL_SECONDS)])
+
+        # Simulate browser refresh (brand-new AppTest session carrying st.context.cookies)
+        with patch.dict(os.environ, {"APP_PASSWORD": "team-secret"}, clear=False), \
+             patch.object(
+                 type(st.context),
+                 "cookies",
+                 new_callable=PropertyMock,
+                 return_value={common.AUTH_COOKIE_NAME: issued_token},
+             ):
+            at_refresh = _run_app_test(AppTest.from_function(_auth_gate_script))
+
+        self.assertEqual([e.value for e in at_refresh.exception], [])
+        self.assertTrue(at_refresh.session_state["_auth_ok"])
+        self.assertTrue(at_refresh.session_state["authenticated"])
+        self.assertEqual(at_refresh.session_state["current_user"], "alice-smith")
+        self.assertEqual(at_refresh.session_state["current_user_display"], "Alice Smith")
+        self.assertEqual(len(at_refresh.text_input), 0)
+
+    def test_rotated_password_rejects_old_cookie_and_clears_browser_cookie(self):
+        import streamlit as st
+        from streamlit.testing.v1 import AppTest
+
+        old_token = common.create_auth_cookie("alice-smith", "Alice Smith", "old-team-secret")
+        emitted: list[tuple[str, int]] = []
+        real_emit = common._emit_cookie_iframe
+        with patch.dict(os.environ, {"APP_PASSWORD": "new-rotated-secret"}, clear=False), \
+             patch.object(
+                 type(st.context),
+                 "cookies",
+                 new_callable=PropertyMock,
+                 return_value={common.AUTH_COOKIE_NAME: old_token},
+             ), \
+             patch.object(
+                 common,
+                 "_emit_cookie_iframe",
+                 side_effect=lambda val, ttl: (emitted.append((val, ttl)), real_emit(val, ttl))[1],
+             ):
+            at = _run_app_test(AppTest.from_function(_auth_gate_script))
+
+        self.assertEqual([e.value for e in at.exception], [])
+        self.assertFalse(at.session_state["_auth_ok"])
+        self.assertEqual([ti.label for ti in at.text_input], ["Your Name", "Access Code"])
+        self.assertEqual(emitted, [("", 0)])
+
+    def test_switch_user_blocks_stale_websocket_cookie_and_allows_relogin(self):
+        import streamlit as st
+        from streamlit.testing.v1 import AppTest
+
+        alice_token = common.create_auth_cookie("alice-smith", "Alice Smith", "team-secret")
+        with patch.dict(os.environ, {"APP_PASSWORD": "team-secret"}, clear=False), \
+             patch.object(
+                 type(st.context),
+                 "cookies",
+                 new_callable=PropertyMock,
+                 return_value={common.AUTH_COOKIE_NAME: alice_token},
+             ):
+            # Initial page load auto-logs Alice in from cookie
+            at = _run_app_test(AppTest.from_function(_auth_and_sidebar_script))
+            self.assertEqual([e.value for e in at.exception], [])
+            self.assertTrue(at.session_state["_auth_ok"])
+            self.assertEqual(at.session_state["current_user"], "alice-smith")
+
+            # Clicking Switch user on the SAME WebSocket (where st.context.cookies still holds alice_token)
+            # must NOT auto-re-authenticate Alice; it must show the login form and emit Max-Age=0 clear iframe.
+            switch_btn = next(b for b in at.sidebar.button if b.label == "Switch user")
+            switch_btn.click()
+            at = _run_app_test(at)
+            self.assertEqual([e.value for e in at.exception], [])
+            self.assertFalse(at.session_state["_auth_ok"])
+            self.assertTrue(at.session_state["_logged_out_clear_cookie"])
+            self.assertEqual([ti.label for ti in at.text_input], ["Your Name", "Access Code"])
+
+            # Now Bob signs in on that same page -> authenticated as Bob with Bob's new cookie queued
+            at.text_input[0].set_value("Bob Jones")
+            at.text_input[1].set_value("team-secret")
+            at.button[0].click()
+            at = _run_app_test(at)
+            self.assertEqual([e.value for e in at.exception], [])
+            self.assertTrue(at.session_state["_auth_ok"])
+            self.assertNotIn("_logged_out_clear_cookie", at.session_state)
+            self.assertEqual(at.session_state["current_user"], "bob-jones")
+            self.assertEqual(at.session_state["current_user_display"], "Bob Jones")
+            bob_token = at.session_state["_pending_auth_cookie"]
+            self.assertEqual(
+                common.verify_auth_cookie(bob_token, "team-secret"),
+                ("bob-jones", "Bob Jones"),
+            )
 
 
 @unittest.skipUnless(HAVE_STREAMLIT, "needs streamlit")

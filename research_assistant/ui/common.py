@@ -2,20 +2,30 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 import re
 import tempfile
+import time
 
 import streamlit as st
 
 from research_assistant import config
 from research_assistant.shared import pipeline_status
 
+AUTH_COOKIE_NAME = "marvin_auth"
+AUTH_COOKIE_TTL_SECONDS = 7 * 24 * 3600
+_AUTH_COOKIE_IFRAME_ALT = "Marvin session sync"
+_AUTH_COOKIE_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+\.[0-9a-f]{64}")
+
 _SESSION_CLEAR_KEYS = (
     "authenticated",
     "current_user",
     "current_user_display",
+    "_pending_auth_cookie",
     "active_job",
     "active_job_origin",
     "audit_result",
@@ -75,6 +85,145 @@ def get_current_user() -> tuple[str, str]:
     return ("local", "Local User")
 
 
+def _sign_cookie_payload(payload_b64: str, secret: str) -> str:
+    clean_secret = str(secret).strip()
+    key = f"marvin-auth-v1:{clean_secret}".encode("utf-8")
+    return hmac.new(key, payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def create_auth_cookie(
+    slug: str,
+    display: str,
+    secret: str,
+    *,
+    ttl_seconds: int = AUTH_COOKIE_TTL_SECONDS,
+    now: float | None = None,
+) -> str:
+    """Create a 7-day HMAC-SHA256 signed session cookie without storing the raw password."""
+    norm_slug, _ = normalise_user_name(slug)
+    _, norm_display = normalise_user_name(display or slug)
+    if not norm_slug:
+        raise ValueError("Cannot issue auth cookie for empty user slug")
+    clean_secret = str(secret or "").strip()
+    if not clean_secret:
+        raise ValueError("Cannot issue auth cookie with empty secret")
+    issued_at = int(now if now is not None else time.time())
+    exp = issued_at + max(1, int(ttl_seconds))
+    payload_bytes = json.dumps(
+        {"v": 1, "u": norm_slug, "d": norm_display or norm_slug, "exp": exp},
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("ascii")
+    payload_b64 = base64.urlsafe_b64encode(payload_bytes).decode("ascii").rstrip("=")
+    sig = _sign_cookie_payload(payload_b64, clean_secret)
+    return f"{payload_b64}.{sig}"
+
+
+def verify_auth_cookie(
+    token: str | None,
+    secret: str,
+    *,
+    now: float | None = None,
+) -> tuple[str, str] | None:
+    """Verify an HMAC-SHA256 signed session cookie and return (slug, display) or None."""
+    if not token or not isinstance(token, str):
+        return None
+    clean_secret = str(secret or "").strip()
+    if not clean_secret:
+        return None
+    cleaned = token.strip()
+    if not _AUTH_COOKIE_TOKEN_RE.fullmatch(cleaned):
+        return None
+    payload_b64, sig = cleaned.split(".", 1)
+    expected_sig = _sign_cookie_payload(payload_b64, clean_secret)
+    if not hmac.compare_digest(expected_sig, sig):
+        return None
+    padded = payload_b64 + ("=" * (-len(payload_b64) % 4))
+    try:
+        raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("v") != 1:
+        return None
+    exp = data.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, int):
+        return None
+    current_ts = int(now if now is not None else time.time())
+    if exp <= current_ts:
+        return None
+    norm_slug, _ = normalise_user_name(str(data.get("u") or ""))
+    _, norm_display = normalise_user_name(str(data.get("d") or "") or norm_slug)
+    if not norm_slug:
+        return None
+    return norm_slug, norm_display or norm_slug
+
+
+def _read_request_cookies() -> dict[str, str]:
+    try:
+        ctx = getattr(st, "context", None)
+        cookies = getattr(ctx, "cookies", None)
+        if cookies is None:
+            return {}
+        return {str(k): str(v) for k, v in dict(cookies).items()}
+    except Exception:
+        return {}
+
+
+def _build_cookie_iframe_html(cookie_value: str, max_age: int) -> str:
+    safe_val = str(cookie_value or "").strip()
+    if safe_val and not _AUTH_COOKIE_TOKEN_RE.fullmatch(safe_val):
+        raise ValueError("Refusing to emit malformed auth cookie token")
+    ttl = max(0, int(max_age))
+    expires_part = "; Expires=Thu, 01 Jan 1970 00:00:00 GMT" if ttl == 0 else ""
+    cookie_prefix = f"{AUTH_COOKIE_NAME}={safe_val}; Path=/; Max-Age={ttl}{expires_part}; SameSite=Lax"
+    js_prefix = json.dumps(cookie_prefix)
+    return (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        "<style>html,body{margin:0;padding:0;overflow:hidden;background:transparent;}</style>"
+        "</head><body><script>"
+        "(function(){"
+        f"var base={js_prefix};"
+        "try{"
+        "var isHttps=(window.parent&&window.parent.location&&window.parent.location.protocol==='https:');"
+        "var full=base+(isHttps?'; Secure':'');"
+        "if(window.parent&&window.parent.document){window.parent.document.cookie=full;return;}"
+        "}catch(e){}"
+        "try{"
+        "var fullLocal=base+(window.location.protocol==='https:'?'; Secure':'');"
+        "document.cookie=fullLocal;"
+        "}catch(e2){}"
+        "})();"
+        "</script></body></html>"
+    )
+
+
+def _emit_cookie_iframe(cookie_value: str, max_age: int) -> None:
+    html_doc = _build_cookie_iframe_html(cookie_value, max_age)
+    st.markdown(
+        "<style>"
+        'div[data-testid="stElementContainer"]:has(iframe[title="Marvin session sync"]) {'
+        " position: fixed; bottom: 0; right: 0; width: 1px; height: 1px;"
+        " opacity: 0; pointer-events: none; overflow: hidden; margin: 0; padding: 0;"
+        "}"
+        "</style>",
+        unsafe_allow_html=True,
+    )
+    iframe_fn = getattr(st, "iframe", None)
+    if callable(iframe_fn):
+        iframe_fn(html_doc, height=1, tab_index=-1, alt=_AUTH_COOKIE_IFRAME_ALT)
+
+
+def _sync_auth_cookie() -> None:
+    pending = st.session_state.get("_pending_auth_cookie")
+    if not pending or not isinstance(pending, str):
+        return
+    if _read_request_cookies().get(AUTH_COOKIE_NAME) == pending:
+        st.session_state.pop("_pending_auth_cookie", None)
+        return
+    _emit_cookie_iframe(pending, AUTH_COOKIE_TTL_SECONDS)
+
+
 def _clear_user_session_state() -> None:
     """Clear this browser session's auth, active job pointer, and tab state without cancelling server jobs."""
     for key in _SESSION_CLEAR_KEYS:
@@ -82,6 +231,7 @@ def _clear_user_session_state() -> None:
     for key in list(st.session_state.keys()):
         if isinstance(key, str) and key.startswith(_SESSION_CLEAR_PREFIXES):
             st.session_state.pop(key, None)
+    st.session_state["_logged_out_clear_cookie"] = True
     st.query_params.pop("job", None)
 
 
@@ -96,8 +246,26 @@ def _check_auth() -> bool:
 
     if not app_pwd or not str(app_pwd).strip():
         return True
+
+    clean_pwd = str(app_pwd).strip()
     if st.session_state.get("authenticated", False) and st.session_state.get("current_user"):
+        _sync_auth_cookie()
         return True
+
+    logged_out = bool(st.session_state.get("_logged_out_clear_cookie", False))
+    cookie_token = _read_request_cookies().get(AUTH_COOKIE_NAME)
+
+    if logged_out:
+        _emit_cookie_iframe("", 0)
+    elif cookie_token:
+        verified = verify_auth_cookie(cookie_token, clean_pwd)
+        if verified is not None:
+            slug, display = verified
+            st.session_state["authenticated"] = True
+            st.session_state["current_user"] = slug
+            st.session_state["current_user_display"] = display
+            return True
+        _emit_cookie_iframe("", 0)
 
     st.markdown("### Marvin — Sign in")
     st.caption(
@@ -111,10 +279,14 @@ def _check_auth() -> bool:
             slug, display = normalise_user_name(entered_name)
             if not slug:
                 st.error("Please enter your name (letters or numbers) before unlocking.")
-            elif (entered or "").strip() == str(app_pwd).strip():
+            elif (entered or "").strip() == clean_pwd:
+                st.session_state.pop("_logged_out_clear_cookie", None)
                 st.session_state["authenticated"] = True
                 st.session_state["current_user"] = slug
                 st.session_state["current_user_display"] = display
+                st.session_state["_pending_auth_cookie"] = create_auth_cookie(
+                    slug, display, clean_pwd
+                )
                 st.rerun()
             else:
                 st.error("Invalid access code. Please verify the code and try again.")
