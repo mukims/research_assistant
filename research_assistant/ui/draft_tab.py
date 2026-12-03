@@ -118,16 +118,47 @@ def _start_draft_job(kind: Literal["cite", "verify"], text_or_path: str) -> str 
     return job_id
 
 
+def summarize_draft_takeaway(totals: dict) -> str:
+    """Plain-English verification summary for a cited draft without numeric metric boxes."""
+    if not isinstance(totals, dict):
+        return "Verification completed."
+    flagged = int(totals.get("Contradicts", 0) or 0) + int(totals.get("Does not support", 0) or 0)
+    unclear = int(totals.get("Unclear / insufficient evidence", 0) or 0)
+    supported = int(totals.get("Supports", 0) or 0) + int(totals.get("Partially supports", 0) or 0)
+    total = int(totals.get("total", 0) or 0)
+    judged = int(totals.get("judged", 0) or 0)
+    not_judged = max(0, total - judged)
+
+    if total == 0:
+        return "No citations were found in this draft to verify."
+    if judged == 0 and not_judged > 0:
+        return (
+            "None of the inserted citations could be matched against sources currently in the library — "
+            "open the verification report below for details."
+        )
+    if flagged > 0:
+        return (
+            "Some inserted citations conflict with or are not backed by the cited source text and should be reviewed first."
+        )
+    if unclear > 0 or not_judged > 0:
+        if supported > 0:
+            return (
+                "No contradicted or unsupported citations were flagged; verified claims match the source text, "
+                "with a subset requiring manual inspection."
+            )
+        return "Retrieved excerpts were inconclusive for the checked citations — review the report below manually."
+    return "All checked citations match primary passages in the shared library, with no unsupported claims flagged."
+
+
 def render_draft_tab(chunks):
     """Tab: cite and verify a whole draft. `chunks` is the corpus size shown in the sidebar."""
-    st.subheader("✍️ Cite a Research Draft")
+    st.subheader("Cite and verify a draft")
     st.caption(
-        "Upload a draft (.txt, .md or .tex) or paste it below. A .tex file is read as its body text, with "
-        "existing \\cite keys kept. Every sentence that makes a factual claim "
-        "is checked against your indexed corpus, cited where a source supports it, and verified for accuracy."
+        "Upload a draft (.txt, .md or .tex) or paste text below. Existing \\cite keys are preserved, "
+        "factual claims are grounded against your shared library, and inserted citations can be verified."
     )
     if chunks == 0:
-        st.info("No corpus yet — build one in **Citation auditor** or **Research idea** first.", icon="📭")
+        st.info("No corpus yet — add papers in **Audit paper**, **Explore topic**, or **Library** first.")
 
     # A running or just-finished citing/verification job (this session's, or one
     # found in the URL after a refresh) is shown here instead of the form.
@@ -145,21 +176,17 @@ def render_draft_tab(chunks):
             else:
                 text = read_draft("pasted.txt", pasted.encode("utf-8"))
         except DraftInputError as exc:
-            st.error(str(exc), icon="⚠️")
+            st.error(str(exc))
         else:
             if _start_draft_job("cite", text):
                 st.rerun()
 
     written = st.session_state.get("batch_result")
     if written is None and "batch_result" in st.session_state:
-        # Only a job that finished and wrote nothing lands here: run_batch_citer
-        # returns None when it aborted before writing. A job that failed is
-        # reported by _handle_job_state and never sets batch_result.
         st.error(
             "The citation-need check could not be aligned to the draft's "
             "sentences, so nothing was written. Try again, or shorten the draft "
-            "if the model keeps truncating its reply.",
-            icon="⚠️",
+            "if the model keeps truncating its reply."
         )
     elif written:
         with open(written, encoding="utf-8") as fh:
@@ -173,8 +200,8 @@ def render_draft_tab(chunks):
         if os.path.exists(mapping_path):
             with open(mapping_path, encoding="utf-8") as fh:
                 mapping = json.load(fh)
-            st.markdown(f"**Sources cited** — {len(mapping)}")
-            st.json(mapping, expanded=False)
+            with st.expander("Cited source mapping", expanded=False):
+                st.json(mapping, expanded=False)
 
         report_path = sidecar_path(written, "_report.md")
         if os.path.exists(report_path):
@@ -185,75 +212,95 @@ def render_draft_tab(chunks):
 
         st.divider()
         st.caption(
-            "Verification re-checks every inserted citation against the source "
-            "it cites — one model call per citation, so a long draft is not free."
+            "Verification re-checks every inserted citation against the source it cites."
         )
         if st.button("Verify citations", key="verify_citations"):
             if _start_draft_job("verify", written):
                 st.rerun()
 
-        # Named `verification`, not `report`: a few lines above, `report` is
-        # already bound to the text of agent 5's _report.md in this same block.
-        #
-        # Keyed by `written` (the current draft's path) rather than a bare
-        # "verification" key: a fresh draft gets a fresh tempfile path every
-        # run (see the NamedTemporaryFile above), so a result cached under
-        # another draft's key is never looked up here, and a failed run for
-        # this draft simply never populates this draft's key. Either way,
-        # nothing renders that wasn't computed for this exact draft.
         verification = st.session_state.get(f"verification:{written}")
         if verification:
-            totals = verification["totals"]
+            totals = verification.get("totals") or {}
             needs_review = sum(
                 totals.get(j, 0)
-                for j in ("Contradicts", "Does not support",
-                          "Unclear / insufficient evidence")
+                for j in ("Contradicts", "Does not support", "Unclear / insufficient evidence")
             )
-            # Without this tile the four verdict counts do not add up to
-            # "Checked", and the difference — orphaned keys, sources no longer
-            # in the corpus, failed retrieval, failed or unusable model calls —
-            # is invisible. A corpus re-ingested since the draft was cited
-            # returns every citation `unresolved`, which would otherwise read
-            # as "120 checked, nothing flagged".
-            not_judged = totals["total"] - totals["judged"]
-            cols = st.columns(5)
-            cols[0].metric("Checked", totals["total"])
-            cols[1].metric("Supports", totals.get("Supports", 0))
-            cols[2].metric("Partially", totals.get("Partially supports", 0))
-            cols[3].metric("Need review", needs_review)
-            cols[4].metric("Not judged", not_judged)
+            not_judged = max(0, int(totals.get("total", 0) or 0) - int(totals.get("judged", 0) or 0))
 
-            md_path = sidecar_path(written, "_verification.md")
-            json_path = sidecar_path(written, "_verification.json")
-            if os.path.exists(md_path):
-                with open(md_path, encoding="utf-8") as fh:
-                    report_md = fh.read()
+            with st.container(border=True):
+                md_path = sidecar_path(written, "_verification.md")
+                json_path = sidecar_path(written, "_verification.json")
                 c_ver_h, c_ver_dl_md, c_ver_dl_json = st.columns([3, 1, 1])
                 with c_ver_h:
-                    st.markdown("##### 📋 Full Verification Report")
-                with c_ver_dl_md:
-                    st.download_button(
-                        "📥 Download Report (.md)",
-                        data=report_md,
-                        file_name=os.path.basename(md_path),
-                        mime="text/markdown",
-                        key=f"dl_verif_md_{os.path.basename(written)}",
-                        help="Download verification report in Markdown",
-                    )
-                if os.path.exists(json_path):
-                    with open(json_path, encoding="utf-8") as jfh:
-                        report_json = jfh.read()
-                    with c_ver_dl_json:
+                    st.markdown("##### Draft verification")
+                    st.markdown(summarize_draft_takeaway(totals))
+                if os.path.exists(md_path):
+                    with open(md_path, encoding="utf-8") as fh:
+                        report_md = fh.read()
+                    with c_ver_dl_md:
                         st.download_button(
-                            "📥 Download Data (.json)",
-                            data=report_json,
-                            file_name=os.path.basename(json_path),
-                            mime="application/json",
-                            key=f"dl_verif_json_{os.path.basename(written)}",
-                            help="Download raw JSON verification results",
+                            "Export Report (.md)",
+                            data=report_md,
+                            file_name=os.path.basename(md_path),
+                            mime="text/markdown",
+                            key=f"dl_verif_md_{os.path.basename(written)}",
+                            help="Download verification report in Markdown",
                         )
-                # Open the report whenever anything is wrong — a run that
-                # judged nothing is exactly when the reader needs it.
-                with st.expander("Full verification report",
-                                 expanded=needs_review > 0 or not_judged > 0):
-                    st.markdown(report_md)
+                    if os.path.exists(json_path):
+                        with open(json_path, encoding="utf-8") as jfh:
+                            report_json = jfh.read()
+                        with c_ver_dl_json:
+                            st.download_button(
+                                "Export Data (.json)",
+                                data=report_json,
+                                file_name=os.path.basename(json_path),
+                                mime="application/json",
+                                key=f"dl_verif_json_{os.path.basename(written)}",
+                                help="Download raw JSON verification results",
+                            )
+
+                verif_items = verification.get("results") if isinstance(verification.get("results"), list) else []
+                if verif_items:
+                    att = [r for r in verif_items if isinstance(r, dict) and r.get("judgement") in ("Contradicts", "Does not support")]
+                    supp = [r for r in verif_items if isinstance(r, dict) and r.get("judgement") in ("Supports", "Partially supports")]
+                    other = [r for r in verif_items if isinstance(r, dict) and r not in att and r not in supp]
+                    v_buckets = []
+                    if att:
+                        v_buckets.append(("Needs attention", att))
+                    if supp:
+                        v_buckets.append(("Verified & supported", supp))
+                    if other:
+                        v_buckets.append(("Inconclusive / unassessed", other))
+                    if len(v_buckets) > 1:
+                        v_buckets.append(("All checked citations", [r for r in verif_items if isinstance(r, dict)]))
+                    if v_buckets:
+                        v_labels = [lbl for lbl, _ in v_buckets]
+                        v_choice = st.selectbox(
+                            "Filter verified citations",
+                            options=v_labels,
+                            index=0,
+                            key=f"draft_verif_filter_{os.path.basename(written)}",
+                        )
+                        chosen_rows = dict(v_buckets).get(v_choice, v_buckets[0][1])
+                        for row in chosen_rows:
+                            with st.container(border=True):
+                                verdict_lbl = row.get("judgement") or row.get("outcome") or "Unassessed"
+                                cite_lbl = row.get("citation") or row.get("key") or "Source"
+                                st.markdown(f"**{verdict_lbl}** · {cite_lbl}")
+                                d_left, d_right = st.columns(2)
+                                with d_left:
+                                    st.caption("Draft statement")
+                                    st.markdown(f"> {row.get('sentence') or row.get('claim') or '—'}")
+                                with d_right:
+                                    st.caption("Passage in cited paper")
+                                    span = row.get("supporting_span") or row.get("evidence") or "No passage retrieved."
+                                    st.markdown(f"> {str(span)[:500]}")
+                                if row.get("reason"):
+                                    st.caption(f"Takeaway: {row['reason']}")
+
+                if os.path.exists(md_path):
+                    with st.expander(
+                        "Full verification report",
+                        expanded=(not verif_items) and (needs_review > 0 or not_judged > 0),
+                    ):
+                        st.markdown(report_md)

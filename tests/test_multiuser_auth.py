@@ -342,7 +342,7 @@ class TestCloudUIGuardrails(unittest.TestCase):
                     at = _run_app_test(AppTest.from_function(_grobid_controls_script))
 
                 labels = [b.label for b in at.button]
-                self.assertIn("🩺 Check GROBID Status", labels)
+                self.assertIn("Check service health", labels)
                 self.assertNotIn("⏹️ Stop", labels)
                 self.assertNotIn("🔄 Restart", labels)
                 self.assertNotIn("▶️ Start GROBID", labels)
@@ -456,12 +456,12 @@ class TestCloudUIGuardrails(unittest.TestCase):
                     tab_labels = [t.label for t in at.tabs]
                     self.assertEqual(
                         tab_labels,
-                        ["📁 Multi-File / ZIP Upload", "🌐 Paste DOIs / arXiv IDs / URLs"],
+                        ["Multi-file / ZIP upload", "Paste DOIs / arXiv IDs / URLs"],
                     )
-                    self.assertNotIn("📂 Scan Local Directory", tab_labels)
+                    self.assertNotIn("Scan local directory", tab_labels)
                     self.assertNotIn("Local folder path on machine", [ti.label for ti in at.text_input])
 
-                    ingest_btn = next(b for b in at.button if b.label == "🚀 Ingest Documents into Database")
+                    ingest_btn = next(b for b in at.button if b.label == "Add to shared library")
                     ingest_btn.click()
                     at = _run_app_test(at)
                     self.assertEqual([e.value for e in at.exception], [])
@@ -482,9 +482,9 @@ class TestCloudUIGuardrails(unittest.TestCase):
         self.assertEqual(
             tab_labels,
             [
-                "📁 Multi-File / ZIP Upload",
-                "📂 Scan Local Directory",
-                "🌐 Paste DOIs / arXiv IDs / URLs",
+                "Multi-file / ZIP upload",
+                "Scan local directory",
+                "Paste DOIs / arXiv IDs / URLs",
             ],
         )
         self.assertIn("Local folder path on machine", [ti.label for ti in at.text_input])
@@ -502,16 +502,16 @@ class TestCloudUIGuardrails(unittest.TestCase):
         self.assertEqual(page["exceptions"], [])
         self.assertEqual(
             page["sidebar_subheaders"],
-            ["Pipeline Status", "Corpus", "Backend", "Server & Services"],
+            ["My runs", "Shared library", "System health"],
         )
-        self.assertIn("🩺 Check GROBID Status", page["sidebar_buttons"])
+        self.assertIn("Check service health", page["sidebar_buttons"])
         self.assertNotIn("⏹️ Stop", page["sidebar_buttons"])
         self.assertNotIn("🔄 Restart", page["sidebar_buttons"])
         self.assertNotIn("▶️ Start GROBID", page["sidebar_buttons"])
         self.assertNotIn("Clear live log", page["all_buttons"])
-        self.assertIn("📁 Multi-File / ZIP Upload", page["tabs"])
-        self.assertIn("🌐 Paste DOIs / arXiv IDs / URLs", page["tabs"])
-        self.assertNotIn("📂 Scan Local Directory", page["tabs"])
+        self.assertIn("Multi-file / ZIP upload", page["tabs"])
+        self.assertIn("Paste DOIs / arXiv IDs / URLs", page["tabs"])
+        self.assertNotIn("Scan local directory", page["tabs"])
 
 
 if __name__ == "__main__":

@@ -46,6 +46,7 @@ from research_assistant.ui.common import (
     _corpus_stats,
     _render_sidebar_backend_controls,
     _render_sidebar_user_badge,
+    is_cloud_multiuser_mode,
 )
 from research_assistant.ui.corpus_tab import render_corpus_tab
 from research_assistant.ui.draft_tab import render_draft_tab
@@ -58,7 +59,7 @@ from research_assistant.ui.preflight import render_preflight_banner, render_pref
 from research_assistant.ui.transfer_tab import render_transfer_tab
 from research_assistant.ui.status import _render_live_pipeline_status, _render_sidebar_pipeline_status
 
-st.set_page_config(page_title="Marvin the Citebot", page_icon="🤖", layout="wide")
+st.set_page_config(page_title="Marvin", layout="wide")
 os.makedirs(config.DATA_DIR, exist_ok=True)
 
 if not _check_auth():
@@ -69,41 +70,36 @@ if not _check_auth():
 st.markdown(
     """
     <style>
-    /* Marvin Modern Theme Enhancements */
+    /* Marvin Editorial Workspace Theme */
+    .block-container {
+        padding-top: 2rem;
+        padding-bottom: 3rem;
+        max-width: 1180px;
+    }
     .stTabs [data-baseweb="tab-list"] {
-        gap: 8px;
-        border-bottom: 1px solid rgba(128, 128, 128, 0.2);
+        gap: 6px;
+        border-bottom: 1px solid rgba(128, 128, 128, 0.18);
         padding-bottom: 4px;
     }
     .stTabs [data-baseweb="tab"] {
-        border-radius: 8px 8px 0 0;
-        padding: 8px 16px;
+        border-radius: 6px 6px 0 0;
+        padding: 8px 14px;
         font-weight: 500;
-        transition: all 0.2s ease;
+        font-size: 0.92rem;
+        transition: all 0.15s ease;
     }
     .stTabs [aria-selected="true"] {
         font-weight: 600;
-        border-bottom: 2px solid #6366f1;
-    }
-    div[data-testid="stMetric"] {
-        background: rgba(128, 128, 128, 0.05);
-        border: 1px solid rgba(128, 128, 128, 0.15);
-        border-radius: 12px;
-        padding: 12px 16px;
-        transition: transform 0.15s ease, box-shadow 0.15s ease;
-    }
-    div[data-testid="stMetric"]:hover {
-        transform: translateY(-1px);
-        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
+        border-bottom: 2px solid #4f46e5;
     }
     .stButton > button {
-        border-radius: 10px;
+        border-radius: 8px;
         font-weight: 500;
         transition: all 0.15s ease;
     }
     div[data-testid="stExpander"] {
-        border-radius: 12px;
-        border: 1px solid rgba(128, 128, 128, 0.15);
+        border-radius: 10px;
+        border: 1px solid rgba(128, 128, 128, 0.16);
     }
     </style>
     """,
@@ -111,46 +107,52 @@ st.markdown(
 )
 
 
-
 # ─── Sidebar ────────────────────────────────────────────────────────────────
+
+cloud_mode = is_cloud_multiuser_mode()
+chunks, papers = _corpus_stats()
 
 with st.sidebar:
     _render_sidebar_user_badge()
-    st.subheader("Pipeline Status")
+    st.subheader("My runs")
     _render_sidebar_pipeline_status()
     st.divider()
 
-    st.subheader("Corpus")
-    chunks, papers = _corpus_stats()
-    c1, c2 = st.columns(2)
-    c1.metric("Papers", papers)
-    c2.metric("Chunks", chunks)
+    st.subheader("Shared library")
+    st.caption(f"Indexed literature · **{papers:,} papers**")
+    st.divider()
 
-    st.subheader("Backend")
-    _render_sidebar_backend_controls()
-
-    st.subheader("Server & Services")
-    _render_grobid_controls()
-    # This session's pick (set just above by the picker); config holds only the default.
-    if (st.session_state.get("llm_backend") or config.LLM_BACKEND) == "openai" and not config.OPENAI_API_KEY:
-        st.error("No OPENAI_API_KEY / GEMINI_API_KEY / HF_TOKEN set.", icon="🚫")
-    render_preflight_sidebar()
+    if cloud_mode:
+        st.session_state.setdefault("chat_model", config.CHAT_MODEL)
+        st.session_state.setdefault("chat_backend", config.LLM_BACKEND)
+        st.session_state.setdefault("llm_model", config.LLM_MODEL)
+        st.session_state.setdefault("llm_backend", config.LLM_BACKEND)
+        st.subheader("System health")
+        _render_grobid_controls()
+    else:
+        st.subheader("Backend")
+        _render_sidebar_backend_controls()
+        st.divider()
+        st.subheader("System health")
+        _render_grobid_controls()
+        if (st.session_state.get("llm_backend") or config.LLM_BACKEND) == "openai" and not config.OPENAI_API_KEY:
+            st.error("No OPENAI_API_KEY / GEMINI_API_KEY / HF_TOKEN set.")
+        render_preflight_sidebar()
 
 
 # ─── Main ───────────────────────────────────────────────────────────────────
 
 render_preflight_banner()
 
-st.title("🤖 Marvin the Citebot")
+st.title("Marvin")
 st.caption(
-    "Autonomous AI Research Assistant. Give it a research idea → "
-    "it builds a corpus from the literature and tells you what's already been done. "
-    "Or hand it a paper to audit its citations against the evidence."
+    "Audit manuscript citations against primary sources, ground drafts in your shared literature library, "
+    "and explore prior work."
 )
 
 _render_docker_fallback_notice()
 
-(tab_audit, tab_draft, tab_idea, tab_chat, tab_corpus, tab_labs, tab_metrics, tab_help) = st.tabs(MAIN_TABS)
+(tab_audit, tab_draft, tab_idea, tab_chat, tab_corpus, tab_metrics, tab_guide_labs) = st.tabs(MAIN_TABS)
 
 with tab_audit:
     render_audit_tab()
@@ -167,18 +169,16 @@ with tab_chat:
 with tab_corpus:
     render_corpus_tab(chunks, papers)
 
-with tab_labs:
-    st.caption("Experimental. Treat what these produce as leads, not findings.")
-    lab_planner, lab_transfer = st.tabs(LAB_TABS)
-    with lab_planner:
-        _render_live_pipeline_status("tab_planner")
-        from research_assistant.tasks.ui import render_planner_tab
-        render_planner_tab()
-    with lab_transfer:
-        render_transfer_tab()
-
 with tab_metrics:
     render_metrics_tab()
 
-with tab_help:
-    render_help_tab()
+with tab_guide_labs:
+    sub_help, sub_planner, sub_transfer = st.tabs(["How to use", *LAB_TABS])
+    with sub_help:
+        render_help_tab()
+    with sub_planner:
+        _render_live_pipeline_status("tab_planner")
+        from research_assistant.tasks.ui import render_planner_tab
+        render_planner_tab()
+    with sub_transfer:
+        render_transfer_tab()

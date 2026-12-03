@@ -43,10 +43,10 @@ def _fmt_pct(val: float | None) -> str:
 
 
 def render_metrics_tab() -> None:
-    st.subheader("Tool Performance Metrics")
+    st.subheader("System performance")
     st.caption(
-        "Live latency, reliability, and quality telemetry across retrieval, validation, "
-        "ingestion, and other pipeline tasks — alongside the latest corpus & eval health snapshot."
+        "Read-only latency, reliability, and quality telemetry across retrieval, citation verification, "
+        "ingestion, and model calls."
     )
 
     cloud_mode = is_cloud_multiuser_mode()

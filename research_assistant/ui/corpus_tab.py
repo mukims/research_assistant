@@ -178,30 +178,17 @@ def render_corpus_tab(chunks: int, papers: int):
     _render_live_pipeline_status("tab_corpus")
 
     cloud_mode = is_cloud_multiuser_mode()
-    st.subheader("📚 Corpus Library & Batch Document Ingestor")
+    st.subheader("Shared library")
     if cloud_mode:
         st.caption(
-            "Dump research papers directly into the database. Ingest multiple PDFs or ZIP archives, "
-            "or fetch batches of arXiv IDs, DOIs, and URLs into the vector database and BM25 index."
+            "Add research papers to the shared library via PDF or ZIP upload, "
+            "or paste batches of DOIs, arXiv IDs, and open-access PDF links."
         )
     else:
         st.caption(
-            "Dump research papers directly into the database. Ingest multiple PDFs or ZIP archives, "
-            "scan local folders on disk, or fetch batches of arXiv IDs, DOIs, and URLs into the vector database and BM25 index."
+            "Add research papers to the library via PDF or ZIP upload, local folder scan, "
+            "or batches of DOIs, arXiv IDs, and open-access PDF links."
         )
-
-    # ─── Corpus Summary Metrics ───────────────────────────────────────────────
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Indexed Papers", papers)
-    m2.metric("Corpus Chunks", chunks)
-    m3.metric("Index Version", f"v{config.INDEX_VERSION}")
-    m4.metric("Embed Engine", f"{config.EMBED_MODEL}")
-
-    st.markdown("---")
-
-    # ─── Ingestion Source Tabs ────────────────────────────────────────────────
-    st.markdown("### 📥 Add Documents to Database")
-    st.caption("Choose an ingestion source below to bulk-index papers into your knowledge base.")
 
     uploaded_files = None
     folder_path = ""
@@ -210,15 +197,15 @@ def render_corpus_tab(chunks: int, papers: int):
 
     if cloud_mode:
         tab_upload, tab_urls = st.tabs([
-            "📁 Multi-File / ZIP Upload",
-            "🌐 Paste DOIs / arXiv IDs / URLs",
+            "Multi-file / ZIP upload",
+            "Paste DOIs / arXiv IDs / URLs",
         ])
         tab_dir = None
     else:
         tab_upload, tab_dir, tab_urls = st.tabs([
-            "📁 Multi-File / ZIP Upload",
-            "📂 Scan Local Directory",
-            "🌐 Paste DOIs / arXiv IDs / URLs",
+            "Multi-file / ZIP upload",
+            "Scan local directory",
+            "Paste DOIs / arXiv IDs / URLs",
         ])
 
     with tab_upload:
@@ -254,8 +241,7 @@ def render_corpus_tab(chunks: int, papers: int):
             help="Enter one identifier or URL per line to download and index in bulk.",
         )
 
-    # ─── Ingestion Options ────────────────────────────────────────────────────
-    with st.expander("⚙️ Batch Ingestion Settings", expanded=False):
+    with st.expander("Ingestion options", expanded=False):
         c_work, c_force = st.columns(2)
         workers = c_work.slider(
             "Worker processes (concurrency)",
@@ -282,8 +268,7 @@ def render_corpus_tab(chunks: int, papers: int):
             help="EasyOCR runs fast locally on device; Vision LLM provides enhanced transcription for handwritten notes and non-standard formulas.",
         )
 
-    # ─── Ingest Action ────────────────────────────────────────────────────────
-    if st.button("🚀 Ingest Documents into Database", type="primary", use_container_width=True):
+    if st.button("Add to shared library", type="primary", use_container_width=True):
         staged = []
 
         if uploaded_files:
@@ -422,17 +407,17 @@ def render_corpus_tab(chunks: int, papers: int):
     st.markdown("---")
 
     # ─── Corpus Explorer & Library Inspector ──────────────────────────────────
-    st.markdown("### 🔍 Corpus Library Explorer")
-    st.caption("Inspect and filter documents currently stored in your knowledge base.")
+    st.markdown("##### Browse indexed papers")
+    st.caption("Filter papers stored in the shared library by title, author, filename, or identifier.")
 
     ingested_map = manifest.load()
     if not ingested_map:
-        st.info("No documents indexed in database yet. Use the upload or folder scan tools above to build your corpus.", icon="📭")
+        st.info("No papers indexed in the library yet. Use the upload or identifier tools above to add papers.")
         return
 
     filter_query = st.text_input(
-        "Filter indexed documents",
-        placeholder="Search by title, filename, or DOI…",
+        "Filter indexed papers",
+        placeholder="Search by title, author, filename, or DOI…",
         key="corpus_search_filter",
     ).strip().lower()
 
@@ -444,7 +429,8 @@ def render_corpus_tab(chunks: int, papers: int):
         filter_query=filter_query,
     )
 
-    st.markdown(f"**Showing {len(doc_records)} of {len(ingested_map)} indexed document(s)**")
+    if filter_query:
+        st.caption(f"Matching papers: {len(doc_records)}")
 
     if doc_records:
         for idx, rec in enumerate(doc_records[:100]):

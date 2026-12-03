@@ -252,11 +252,11 @@ def _render_job_progress(job_id: str):
             pos_str = f"#{pos} in fair queue" if pos is not None else "in fair queue"
             col_hdr, col_btn = st.columns([3, 1])
             with col_hdr:
-                st.markdown(f"#### ⏳ Queued — {pos_str}: `{job.label}`")
+                st.markdown(f"##### Queued — {pos_str}: `{job.label}`")
             with col_btn:
                 if is_owner:
                     if st.button(
-                        "⏹️ Stop / Cancel my run",
+                        "Stop / Cancel my run",
                         key=f"job_cancel_btn_{job_id}",
                         type="secondary",
                         use_container_width=True,
@@ -264,7 +264,7 @@ def _render_job_progress(job_id: str):
                         run_jobs.cancel_job(job_id, reason=f"Cancelled by {user_slug}")
                         st.rerun(scope="app")
                 else:
-                    st.caption(f"👤 {getattr(job, 'owner_display', '') or job_owner}")
+                    st.caption(f"Owner: {getattr(job, 'owner_display', '') or job_owner}")
             lane_lbl = "read-only" if getattr(job, "lane", "pipeline") == "readonly" else "pipeline"
             st.caption(
                 f"Waiting for an available {lane_lbl} slot in the fair per-user queue. "
@@ -274,11 +274,11 @@ def _render_job_progress(job_id: str):
 
         col_hdr, col_btn = st.columns([3, 1])
         with col_hdr:
-            st.markdown(f"#### ⏳ Running: `{job.label}`")
+            st.markdown(f"##### Running: `{job.label}`")
         with col_btn:
             if is_owner:
                 if st.button(
-                    "⏹️ Stop / Cancel my run",
+                    "Stop / Cancel my run",
                     key=f"job_cancel_btn_{job_id}",
                     type="secondary",
                     use_container_width=True,
@@ -286,7 +286,7 @@ def _render_job_progress(job_id: str):
                     run_jobs.cancel_job(job_id, reason=f"Stopped by {user_slug}")
                     st.rerun(scope="app")
             else:
-                st.caption(f"👤 {getattr(job, 'owner_display', '') or job_owner}")
+                st.caption(f"Owner: {getattr(job, 'owner_display', '') or job_owner}")
         if job.origin == "draft":
             # Not a pipeline run: pipeline_status has no steps for it, and its
             # progress bar would show another run's stage.
@@ -314,9 +314,9 @@ def _render_job_progress(job_id: str):
         else:
             st.progress(min(1.0, max(0.0, step / max(1, total))), text=f"Step {step}/{total}: {stage}")
         if status.get("detail"):
-            st.caption(f"⚙️ {status['detail']}")
+            st.caption(status["detail"])
         if status.get("recent_events"):
-            with st.expander("📋 Live Activity Log", expanded=False):
+            with st.expander("Activity log", expanded=False):
                 for ev in reversed(status["recent_events"][-8:]):
                     st.write(ev)
         if job.snapshot:
@@ -366,19 +366,19 @@ def _render_interrupted_run_prompt(
 
     with st.container(border=True):
         if state == "failed":
-            st.error(f"❌ **Citation Audit Error**: {reason}", icon="❌")
+            st.error(f"**Citation audit error**: {reason}")
         else:
-            st.warning(f"⏹️ **Citation Audit Interrupted**: {reason}", icon="⏹️")
+            st.warning(f"**Citation audit interrupted**: {reason}")
 
         if seed_file_path:
-            st.caption(f"📄 Paper: `{os.path.basename(seed_file_path)}`")
+            st.caption(f"Paper: `{os.path.basename(seed_file_path)}`")
 
         st.markdown("##### What would you like to do?")
-        st.write("Would you like to restart the pipeline from the beginning for this paper, or move onto a new paper?")
+        st.write("Restart the pipeline from the beginning for this paper, or start with a new paper.")
 
         c_restart, c_new = st.columns(2)
         with c_restart:
-            if st.button("🔄 Restart Pipeline from Beginning", type="primary", use_container_width=True, key=f"btn_restart_{job_id or 'interrupted'}"):
+            if st.button("Restart Pipeline from Beginning", type="primary", use_container_width=True, key=f"btn_restart_{job_id or 'interrupted'}"):
                 if job_id and run_jobs.is_job_unwinding(job_id):
                     st.warning("Previous run is still stopping; please wait a moment and try again.", icon="⏳")
                 else:
@@ -424,7 +424,7 @@ def _render_interrupted_run_prompt(
                         st.rerun(scope="app")
 
         with c_new:
-            if st.button("📄 Move onto a New Paper", use_container_width=True, key=f"btn_new_{job_id or 'interrupted'}"):
+            if st.button("Move onto a New Paper", use_container_width=True, key=f"btn_new_{job_id or 'interrupted'}"):
                 if job_id and run_jobs.is_job_unwinding(job_id):
                     st.warning("Previous run is still stopping; please wait a moment and try again.", icon="⏳")
                 else:
@@ -546,7 +546,7 @@ def _render_recent_runs(origin: str) -> None:
     with st.container(border=True):
         col_hdr, col_tog = st.columns([3, 1])
         with col_hdr:
-            st.markdown("###### 🗂️ Recent runs on this server")
+            st.markdown("###### Recent runs")
         with col_tog:
             show_team = st.toggle("Show team runs", value=False, key=f"show_team_runs_{origin}")
         runs = all_runs if show_team else run_jobs.list_runs(origin=origin, owner=user_slug)

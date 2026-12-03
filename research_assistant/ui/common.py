@@ -99,10 +99,9 @@ def _check_auth() -> bool:
     if st.session_state.get("authenticated", False) and st.session_state.get("current_user"):
         return True
 
-    st.markdown("### 🔐 Marvin the Citebot — Access Verification")
+    st.markdown("### Marvin — Sign in")
     st.caption(
-        "This research instance is currently protected during review. "
-        "Please enter your name and the access code to continue."
+        "Enter your name and the team access code to open the shared research workspace."
     )
     with st.form("auth_form", clear_on_submit=False):
         entered_name = st.text_input("Your Name", placeholder="e.g. Alice Smith")
@@ -111,14 +110,14 @@ def _check_auth() -> bool:
         if submitted:
             slug, display = normalise_user_name(entered_name)
             if not slug:
-                st.error("Please enter your name (letters or numbers) before unlocking.", icon="🚫")
+                st.error("Please enter your name (letters or numbers) before unlocking.")
             elif (entered or "").strip() == str(app_pwd).strip():
                 st.session_state["authenticated"] = True
                 st.session_state["current_user"] = slug
                 st.session_state["current_user_display"] = display
                 st.rerun()
             else:
-                st.error("Invalid access code. Please verify the code and try again.", icon="🚫")
+                st.error("Invalid access code. Please verify the code and try again.")
     return False
 
 
@@ -128,7 +127,8 @@ def _render_sidebar_user_badge() -> None:
     if not has_auth and not is_cloud_multiuser_mode():
         return
     _slug, display = get_current_user()
-    st.markdown(f"👤 **{display}**")
+    st.caption("Signed in as")
+    st.markdown(f"**{display}**")
     if has_auth:
         if st.button("Switch user", key="sidebar_switch_user_btn", use_container_width=True):
             _clear_user_session_state()

@@ -1,18 +1,17 @@
 """Tab labels for the page, in display order (app.py lays them out).
 
-The auditor leads because it is the mature product. The planner and technique
-transfer are experimental, so they sit one level down under Labs.
+Core research workflows and read-only performance telemetry sit on the primary
+bar; reference documentation and experimental tools sit together under Guide & Labs.
 """
 
 MAIN_TABS = [
-    "Citation auditor",
-    "Cite a draft",
-    "Research idea",
+    "Audit paper",
+    "Cite draft",
+    "Explore topic",
     "Research chat",
-    "Corpus library",
-    "Labs",
+    "Library",
     "Performance",
-    "How to use",
+    "Guide & Labs",
 ]
 
 LAB_TABS = [

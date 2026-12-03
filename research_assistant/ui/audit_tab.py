@@ -110,15 +110,22 @@ def _record_staged_downloads(staged: list[dict]) -> None:
         atomic_write_json(config.DOWNLOADED_JSON_PATH, dl_manifest, ensure_ascii=False)
 
 
+class _NullContext:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
 def render_audit_tab():
     """Tab: audit the citations of an uploaded manuscript against its references."""
     _render_live_pipeline_status("tab_audit")
 
-    st.subheader("📄 Seed Paper Citation Auditor")
+    st.subheader("Audit a manuscript")
     st.caption(
-        "Upload a research manuscript (PDF or ZIP). The pipeline parses in-text citations with GROBID, "
-        "retrieves open-access references from Unpaywall, Europe PMC, and arXiv, and audits each citation "
-        "against the source text using Rubric V1.6."
+        "Upload a research manuscript (PDF or ZIP) to extract in-text citations, retrieve open-access references, "
+        "and verify every claim against primary passages."
     )
 
     with st.form("upload_papers_form"):
@@ -129,19 +136,22 @@ def render_audit_tab():
             help="Upload one PDF to audit its citations, or several PDFs (or a .zip archive) to add to your library. "
             "The button you press decides which.",
         )
-        pdf_query = st.text_input(
-            "Research topic / question (optional)",
-            placeholder="e.g. computational modeling of lipid nanocarriers (leave blank to infer from papers)",
-            help="If provided, used to synthesize an answer across the papers at the end.",
-        )
-        c1, c2, c3 = st.columns(3)
-        ask = c1.toggle("Synthesize answer", value=True, help="Formulate related-work synthesis.")
-        force = c2.toggle("Force re-run", value=False)
-        enable_ocr = c3.toggle(
-            "Enable OCR",
-            value=True,
-            help="Enable OCR for scanned papers or notes without a digital text layer.",
-        )
+        exp_fn = getattr(st, "expander", None)
+        opts_ctx = exp_fn("Options", expanded=False) if callable(exp_fn) else _NullContext()
+        with opts_ctx:
+            pdf_query = st.text_input(
+                "Research topic / question (optional)",
+                placeholder="e.g. computational modeling of lipid nanocarriers (leave blank to infer from paper)",
+                help="If provided, used to synthesize an answer across the papers.",
+            )
+            c1, c2, c3 = st.columns(3)
+            ask = c1.toggle("Synthesize answer", value=True, help="Formulate related-work synthesis.")
+            force = c2.toggle("Force re-run", value=False)
+            enable_ocr = c3.toggle(
+                "Enable OCR",
+                value=True,
+                help="Enable OCR for scanned papers or notes without a digital text layer.",
+            )
         b1, b2, _ = st.columns([1, 1, 2])
         submitted_audit = b1.form_submit_button(
             "Audit this paper",
@@ -415,9 +425,9 @@ def render_audit_tab():
         _render_recent_runs("audit")
         st.markdown("---")
         st.markdown(
-            "#### 🔍 How Seed Paper Citation Auditing Works\n\n"
-            "1. **Upload your paper** (.pdf) or drop multiple papers (.zip).\n"
-            "2. **Reference Mining**: GROBID extracts all in-text citation markers (`[14]`, `(Smith et al., 2020)`) and maps them to the bibliography.\n"
-            "3. **Open-Access Retrieval**: Unpaywall, Europe PMC, and arXiv download full-text PDFs of the cited literature.\n"
-            "4. **Scientific Claim Audit**: Every citation is independently audited against the source text to verify if the cited evidence actually backs up the claim."
+            "##### How manuscript auditing works\n\n"
+            "1. **Upload a manuscript** (`.pdf`) or add a batch of papers (`.zip`).\n"
+            "2. **Reference extraction**: In-text citation markers are matched against the bibliography.\n"
+            "3. **Open-access retrieval**: Full-text PDFs of cited works are fetched into the shared library.\n"
+            "4. **Claim verification**: Every statement is checked side-by-side against passages in the cited paper."
         )

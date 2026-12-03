@@ -904,8 +904,8 @@ class TestScopedQueueUIWidgets(_QueueTestBase):
         at2.session_state["current_user_display"] = "Alice"
         at2 = _run_app_test(at2)
         self.assertEqual([e.value for e in at2.exception], [])
-        self.assertIn("⏹️ Stop Pipeline", [b.label for b in at2.sidebar.button])
-        self.assertIn("⏹️ Stop Pipeline", [b.label for b in at2.button])
+        self.assertIn("Stop Pipeline", [b.label for b in at2.sidebar.button])
+        self.assertIn("Stop Pipeline", [b.label for b in at2.button])
 
         gate.set()
         _wait_state(j_bob, ("done",))
