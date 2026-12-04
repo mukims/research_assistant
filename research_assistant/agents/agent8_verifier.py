@@ -27,6 +27,9 @@ from datetime import datetime
 
 from research_assistant.shared.claim_text import (
     _cite_keys,
+    cite_token,
+    describe_citation_locus,
+    format_judge_claim,
     split_into_sentences,
 )
 from research_assistant.config import (
@@ -161,40 +164,72 @@ def citation_pairs(sentences: list, key_to_source: dict) -> list:
                 "boundary? Both verdicts will be about the combined claim.",
                 index + 1, len(keys), len(claim.split()),
             )
+        tok_cites: dict[int, dict] = {}
+        key_tokens: dict[str, list[int]] = {}
+        tok_sent = sentence
+        if len(keys) >= 2:
+            tok_counter = 0
+
+            def _to_tokens(m):
+                nonlocal tok_counter
+                raw_inner = m.group(0)
+                is_paren = not raw_inner.lstrip().startswith("\\citet")
+                ordered_inner = [k.strip() for k in m.group(0).split("{", 1)[-1].rstrip("}").split(",") if k.strip()]
+                reps = []
+                for sub_k in ordered_inner:
+                    n = tok_counter
+                    tok_counter += 1
+                    tok_cites[n] = {"txt": sub_k, "parenthetical": is_paren}
+                    key_tokens.setdefault(sub_k, []).append(n)
+                    reps.append(cite_token(n))
+                return " " + " ".join(reps) + " "
+
+            tok_sent = _CITE_RE.sub(_to_tokens, sentence)
+
         for key in sorted(keys):
             source = key_to_source.get(key)
             pair_context = context
+            focal_sentence = None
+            target_clause = None
+            attribution_mode = "single"
             if len(keys) >= 2:
-                def _mark_key(m):
-                    raw_inner = m.group(0)
-                    inner_keys = _cite_keys(raw_inner)
-                    if key in inner_keys:
-                        others = sorted(inner_keys - {key})
-                        other_sfx = f" (grouped with {', '.join(others)})" if others else ""
-                        return f"[THIS CITATION: {key}{other_sfx}]"
-                    return f"[{','.join(sorted(inner_keys))}]"
-
-                focal_sent = tidy_punctuation(_CITE_RE.sub(_mark_key, sentence))
-                focal_ctx = " ".join(p for p in (before, f"«{focal_sent}»", after) if p)
-                cite_groups = list(_CITE_RE.finditer(sentence))
-                if len(cite_groups) >= 2:
-                    note = (
-                        f"[Target Citation Attribution: This sentence cites references at {len(cite_groups)} "
-                        f"distinct positions. Evaluate ONLY the sub-clause or item anchored by "
-                        f"[THIS CITATION: {key}], not sibling clauses anchored by other citations.]"
+                matching_ns = key_tokens.get(key) or []
+                if len(matching_ns) == 1:
+                    locus = describe_citation_locus(tok_sent, matching_ns[0], tok_cites)
+                    focal_sentence = tidy_punctuation(locus["focal_sentence"])
+                    target_clause = locus["target_clause"]
+                    attribution_mode = locus["mode"]
+                    focal_ctx = " ".join(p for p in (before, f"«{focal_sentence}»", after) if p)
+                    pair_context = (
+                        f"{focal_ctx}\n{locus['attribution_note']}"
+                        if locus["attribution_note"]
+                        else focal_ctx
                     )
                 else:
+                    def _mark_key(m):
+                        raw_inner = m.group(0)
+                        inner_keys = _cite_keys(raw_inner)
+                        if key in inner_keys:
+                            others = sorted(inner_keys - {key})
+                            other_sfx = f" (grouped with {', '.join(others)})" if others else ""
+                            return f"[THIS CITATION: {key}{other_sfx}]"
+                        return f"[{','.join(sorted(inner_keys))}]"
+
+                    focal_sentence = tidy_punctuation(_CITE_RE.sub(_mark_key, sentence))
+                    attribution_mode = "multi_locus" if len(list(_CITE_RE.finditer(sentence))) >= 2 else "cluster"
+                    focal_ctx = " ".join(p for p in (before, f"«{focal_sentence}»", after) if p)
                     note = (
-                        f"[Target Citation Attribution: [THIS CITATION: {key}] is 1 of {len(keys)} "
-                        "references cited together at this position. If the sentence explicitly enumerates "
-                        "distinct examples (e.g. 'such as A, B, and C'), evaluate the example addressed "
-                        "by this reference; otherwise evaluate the full claim scope as usual.]"
+                        f"[Target Citation Attribution: Evaluate ONLY the assertions anchored by "
+                        f"[THIS CITATION: {key}], not sibling clauses anchored by other citations.]"
                     )
-                pair_context = f"{focal_ctx}\n{note}"
+                    pair_context = f"{focal_ctx}\n{note}"
             pairs.append({
                 "sentence_index": index,
                 "sentence": sentence,
                 "claim": claim,
+                "focal_sentence": focal_sentence,
+                "target_clause": target_clause,
+                "attribution_mode": attribution_mode,
                 "context": pair_context,
                 "cite_key": key,
                 "citation_source": source,
@@ -339,6 +374,13 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
             logger.info(" -> key %s is not in the mapping.", entry["cite_key"])
             return entry
 
+        judge_claim = format_judge_claim(
+            entry["claim"],
+            focal_sentence=entry.get("focal_sentence"),
+            attribution_mode=entry.get("attribution_mode") or "single",
+            target_clause=entry.get("target_clause"),
+        )
+
         # 1. Replayed evidence path (ground truth from citation acceptance)
         replayed = _replayed_for(entry)
         if replayed and replayed.get("evidence"):
@@ -351,7 +393,7 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
                 enrich_item_bibliometrics(entry, hit_meta=replayed["metadata"])
             entry["escalated"] = False
             try:
-                verdict = _judge_once(entry["claim"], entry["evidence"], context=entry.get("context"))
+                verdict = _judge_once(judge_claim, entry["evidence"], context=entry.get("context"))
             except JudgementParseError as exc:
                 entry["outcome"] = "parse_failed"
                 entry["raw"] = exc.raw
@@ -379,7 +421,13 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
             logger.info(" -> source resolves to no documents in the corpus.")
             return entry
 
-        search_query = entry.get("search_query") or entry["claim"]
+        raw_tc = entry.get("target_clause") or ""
+        default_query = (
+            (raw_tc if len(raw_tc.split()) >= 4 else f"{raw_tc} — {entry['claim']}")
+            if raw_tc
+            else entry["claim"]
+        )
+        search_query = entry.get("search_query") or default_query
         entry["search_query"] = search_query
         try:
             hits = hybrid_search(
@@ -502,7 +550,7 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
             entry["evidence_scope"] = "retrieved_chunks"
         entry["escalated"] = False
         try:
-            verdict = _judge_once(entry["claim"], entry["evidence"], context=entry.get("context"))
+            verdict = _judge_once(judge_claim, entry["evidence"], context=entry.get("context"))
             # Escalation
             if not full_paper_used and escalate_k and len(hits) > top_k and needs_escalation(verdict):
                 entry["first_judgement"] = verdict["judgement"]
@@ -517,7 +565,7 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
                 entry["escalated"] = True
                 logger.info(" -> %s on %d hit(s), sufficiency %s — judging again with %d hit(s).",
                             verdict["judgement"], top_k, verdict["evidence_sufficiency"], entry["evidence_hits"])
-                verdict = _judge_once(entry["claim"], entry["evidence"], context=entry.get("context"))
+                verdict = _judge_once(judge_claim, entry["evidence"], context=entry.get("context"))
 
             # Second Judge Pass: for Unclear verdicts or Low confidence
             if CITATION_JUDGEMENT_SECOND_PASS and (
@@ -546,7 +594,7 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
                 combined_ctx = f"{adjudication_context}\n\n[Note: {adjudication_note}]".strip()
                 logger.info(" -> Second-pass adjudication triggered for %s (%s confidence)",
                             verdict.get("judgement"), verdict.get("confidence"))
-                verdict2 = _judge_once(entry["claim"], entry["evidence"], context=combined_ctx)
+                verdict2 = _judge_once(judge_claim, entry["evidence"], context=combined_ctx)
                 if verdict2.get("judgement"):
                     entry["first_pass_verdict"] = verdict.get("judgement")
                     entry["first_pass_confidence"] = verdict.get("confidence")

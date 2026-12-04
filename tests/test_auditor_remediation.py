@@ -458,11 +458,89 @@ class TestStep4MultiCitationAttribution(unittest.TestCase):
 
         self.assertEqual(loc1["mode"], "multi_locus")
         self.assertIn("seismology", loc1["target_clause"])
+        self.assertNotIn("medical imaging", loc1["target_clause"])
         self.assertNotIn("quantum devices", loc1["target_clause"])
 
         self.assertEqual(loc2["mode"], "multi_locus")
         self.assertIn("quantum devices", loc2["target_clause"])
         self.assertNotIn("seismology", loc2["target_clause"])
+
+    def test_describe_citation_locus_handles_one_word_lists_and_narrative_subjects(self):
+        cites_list = {0: {"txt": "[1]"}, 1: {"txt": "[2]"}, 2: {"txt": "[3]"}}
+        sent_list = "Tabular data appears in healthcare ⟦C0⟧, finance ⟦C1⟧, and psychology ⟦C2⟧."
+        self.assertEqual(describe_citation_locus(sent_list, 1, cites_list)["target_clause"], "finance")
+        self.assertEqual(describe_citation_locus(sent_list, 2, cites_list)["target_clause"], "psychology")
+
+        cites_narr = {0: {"txt": "[2]"}, 1: {"txt": "[3]"}}
+        sent_narr = "Büttiker ⟦C0⟧ showed conductance quantization, whereas Landauer ⟦C1⟧ derived transmission."
+        loc_n0 = describe_citation_locus(sent_narr, 0, cites_narr)
+        self.assertIn("conductance quantization", loc_n0["target_clause"])
+        self.assertNotIn("Landauer", loc_n0["target_clause"])
+
+    def test_multi_citation_claim_passed_to_judge_preserves_inline_anchor_and_target_clause(self):
+        from research_assistant.judgement import judge as judge_mod
+        from research_assistant.shared.claim_text import format_judge_claim
+        from research_assistant.shared.seed_audit import _judge_claim_entry
+
+        # 1. Single citation leaves claim untouched
+        self.assertEqual(
+            format_judge_claim("Graphene is metallic.", "Graphene is metallic [5].", "single", None),
+            "Graphene is metallic.",
+        )
+
+        # 2. Multi-locus citation injects [THIS CITATION: ...] and anchored target clause into **Claim:**
+        item = {
+            "claim": "Inverse problems are used in medical imaging and seismology.",
+            "focal_sentence": "Inverse problems are used in medical imaging [THIS CITATION: 4] and seismology [5].",
+            "target_clause": "Inverse problems are used in medical imaging",
+            "attribution_mode": "multi_locus",
+            "document": "natterer2001.pdf",
+            "context": "«Inverse problems are used in medical imaging [THIS CITATION: 4] and seismology [5].»",
+        }
+        hits = [{"text": "Medical tomography solves inverse problems.", "metadata": {"document": "natterer2001.pdf"}}]
+        seen_claims = []
+
+        def _capture_judge(claim_arg, evidence_arg, context=None):
+            seen_claims.append((claim_arg, context))
+            return _fake_supports_verdict("Medical tomography solves inverse problems.")
+
+        with (
+            patch("research_assistant.shared.seed_audit.hybrid_search", return_value=hits),
+            patch("research_assistant.shared.seed_audit._judge_once", side_effect=_capture_judge),
+        ):
+            _judge_claim_entry(item, object(), None, [], [], top_k=1, escalate_k=0)
+
+        self.assertEqual(len(seen_claims), 1)
+        sent_claim, _ = seen_claims[0]
+        self.assertIn("[THIS CITATION: 4]", sent_claim)
+        self.assertIn("[5]", sent_claim)
+        self.assertIn('Anchored Target Clause for [THIS CITATION]: "Inverse problems are used in medical imaging"', sent_claim)
+        # Saved report record keeps clean prose claim
+        self.assertEqual(item["claim"], "Inverse problems are used in medical imaging and seismology.")
+
+        # 3. Context header no longer contradicts multi-locus scoping, and assertion_drift strips tags cleanly
+        prompt = judge_mod.build_prompt(sent_claim, "Medical tomography solves inverse problems.", context=item["context"])
+        self.assertIn("evaluate ONLY the assertion anchored by [THIS CITATION:", prompt)
+        self.assertNotIn("judge only that sentence", prompt)
+
+        enforced = judge_mod.enforce_rubric(
+            {
+                "slots": {
+                    "finding": {"assertion": "inverse problems are used in medical imaging", "verdict": "Supports"},
+                    "scope": {"assertion": "medical imaging", "verdict": "Supports"},
+                    "strength": {"assertion": "used", "verdict": "Not applicable"},
+                },
+                "judgement": "Supports",
+                "evidence_sufficiency": "sufficient",
+                "confidence": "High",
+                "supporting_span": "Medical tomography solves inverse problems.",
+                "reason": "Supported.",
+            },
+            "Medical tomography solves inverse problems.",
+            claim=sent_claim,
+        )
+        self.assertEqual(enforced["rubric_violations"], [])
+        self.assertEqual(enforced["confidence"], "High")
 
     def test_describe_citation_locus_identifies_contiguous_clusters_and_single_cites(self):
         cites_cluster = {0: {"txt": "[13,"}, 1: {"txt": "14,"}, 2: {"txt": "15]"}}
@@ -477,6 +555,65 @@ class TestStep4MultiCitationAttribution(unittest.TestCase):
         loc_s = describe_citation_locus(sent_single, 0, cites_single)
         self.assertEqual(loc_s["mode"], "single")
         self.assertIsNone(loc_s["attribution_note"])
+
+    def test_display_equation_page_wrap_and_list_marker_stitching(self):
+        from bs4 import BeautifulSoup
+
+        tei = """<?xml version="1.0" encoding="UTF-8"?>
+        <TEI xmlns="http://www.tei-c.org/ns/1.0">
+          <text>
+            <body>
+              <div>
+                <head>1. Theory</head>
+                <p><s>A Type 1 flat plane occurs when the convexity condition holds:</s></p>
+                <formula>2E(N) &lt; E(N+1) + E(N-1), (4)</formula>
+                <p><s>where N = 1 in spin-polarized dimers <ref type="bibr" target="#b0">[1]</ref>.</s>
+                   <s>Subsequent paragraphs stay separate.</s></p>
+                <p><s>1.</s> <s>compute Hubbard U via linear response <ref type="bibr" target="#b1">[2]</ref>.</s></p>
+                <p><s>Without finite doping, no steep transition to a metallic</s></p>
+              </div>
+              <div>
+                <p><s>state is observed in wide ribbons <ref type="bibr" target="#b0">[1]</ref>.</s></p>
+              </div>
+              <div>
+                <head>2. Methods</head>
+                <p><s>lowercase after a real section head is never stitched <ref type="bibr" target="#b1">[2]</ref>.</s></p>
+              </div>
+            </body>
+            <back>
+              <listBibl>
+                <biblStruct xml:id="b0"><analytic><title>Paper A</title></analytic></biblStruct>
+                <biblStruct xml:id="b1"><analytic><title>Paper B</title></analytic></biblStruct>
+              </listBibl>
+            </back>
+          </text>
+        </TEI>
+        """
+        claims = extract_seed_citation_claims(BeautifulSoup(tei, "xml"))
+        self.assertEqual(len(claims), 4)
+
+        # 1. Display equation + lowercase "where ..." stitched into one clean non-fragment sentence
+        c_eq = claims[0]
+        self.assertIn("convexity condition holds:", c_eq["claim"])
+        self.assertIn("2E(N) < E(N+1) + E(N-1)", c_eq["claim"])
+        self.assertIn("where N = 1 in spin-polarized dimers.", c_eq["claim"])
+        self.assertNotIn("Subsequent paragraphs", c_eq["claim"])
+        self.assertNotIn("fragment", c_eq["claim_quality"])
+
+        # 2. Standalone "1." list prefix merged onto lowercase body
+        c_list = claims[1]
+        self.assertTrue(c_list["claim"].startswith("1. compute Hubbard U"))
+        self.assertNotIn("fragment", c_list["claim_quality"])
+
+        # 3. Headless page-break <div> wrap stitched cleanly
+        c_wrap = claims[2]
+        self.assertIn("transition to a metallic state is observed", c_wrap["claim"])
+        self.assertNotIn("fragment", c_wrap["claim_quality"])
+
+        # 4. Real <head> boundary blocks stitching across sections
+        c_head = claims[3]
+        self.assertTrue(c_head["claim"].startswith("lowercase after a real section head"))
+        self.assertIn("fragment", c_head["claim_quality"])
 
 
 class TestStep5IntraPaperRetrievalAndReranking(unittest.TestCase):

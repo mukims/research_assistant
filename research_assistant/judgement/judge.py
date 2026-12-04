@@ -195,6 +195,17 @@ def _content_words(text: str) -> set:
     return {_stem(w) for w in _WORD_RE.findall(text) if w not in _DRIFT_STOPWORDS}
 
 
+_CLAIM_ANNOTATION_LINE_RE = re.compile(r"\n\[Anchored Target Clause for \[THIS CITATION\]:.*\]\s*$", re.DOTALL)
+_INLINE_FOCAL_TAG_RE = re.compile(r"\[THIS CITATION:[^\]]*\]")
+
+
+def _strip_claim_annotations(claim: str) -> str:
+    """Remove inline multi-citation attribution tags before computing word overlap."""
+    cleaned = _CLAIM_ANNOTATION_LINE_RE.sub("", claim or "")
+    cleaned = _INLINE_FOCAL_TAG_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
 def assertion_drift(assertion: str, *sources: str) -> float | None:
     """Fraction of the assertion's content words that occur in any of the
     *sources* (after NFKC folding and light stemming). None when the
@@ -248,7 +259,8 @@ def enforce_rubric(result: dict, evidence: str, claim: str | None = None) -> dic
         if slots[name]["verdict"] not in SLOT_VOCAB[name]
     ]
     if claim:
-        for name, sources in (("finding", (claim,)), ("scope", (claim, evidence))):
+        clean_claim = _strip_claim_annotations(claim)
+        for name, sources in (("finding", (clean_claim,)), ("scope", (clean_claim, evidence))):
             overlap = assertion_drift(str(slots[name].get("assertion") or ""), *sources)
             if overlap is not None and overlap < DRIFT_MIN_OVERLAP:
                 violations.append(
@@ -347,6 +359,14 @@ _CONTEXT_HEADER = (
     "and tables its paragraph points at, and the sentences around it; the claim is the sentence "
     "between « and »; judge only that sentence, and use the rest only to resolve what its words "
     "refer to — never as evidence):\n"
+)
+
+_MULTI_CITE_CONTEXT_HEADER = (
+    "**Context** (from the citing paper: the section the claim sits in, the captions of figures "
+    "and tables its paragraph points at, and the surrounding sentences with the citing sentence "
+    "between « and »; evaluate ONLY the assertion anchored by [THIS CITATION: …] rather than "
+    "sibling clauses, and use surrounding context only to resolve what its words refer to — "
+    "never as evidence):\n"
 )
 
 ARTIFACT_CAPTION_CHARS = 200
@@ -457,7 +477,15 @@ def compose_context(
 def build_prompt(claim: str, citation_evidence: str, context: str | None = None) -> str:
     """Fill the prompt input template. The context block is present only when
     there is context, so the six regression cases render exactly as before."""
-    context_block = f"{_CONTEXT_HEADER}{context.strip()}\n\n" if context and context.strip() else ""
+    if context and context.strip():
+        header = (
+            _MULTI_CITE_CONTEXT_HEADER
+            if ("[THIS CITATION:" in context or "[THIS CITATION:" in (claim or ""))
+            else _CONTEXT_HEADER
+        )
+        context_block = f"{header}{context.strip()}\n\n"
+    else:
+        context_block = ""
     return (
         PROMPT_TEMPLATE
         .replace("{{CONTEXT_BLOCK}}", context_block)

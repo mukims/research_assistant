@@ -23,6 +23,7 @@ from research_assistant.shared.claim_text import (
     clean_text,
     describe_citation_locus,
     expand_numeric_cite_markers,
+    format_judge_claim,
     is_non_citation_ref,
     is_numeric_cite,
     paragraph_sentences,
@@ -171,6 +172,84 @@ def _build_number_map(body, bib_by_id: dict) -> dict[int, dict]:
 
 
 AUDIT_SCHEMA_VERSION = 2
+
+_FORMULA_PUA_RE = re.compile(r"[\uf000-\uf8ff]+")
+_FORMULA_EQ_LABEL_RE = re.compile(r"[\.,;]?\s*\(\s*[A-Za-z0-9\.\-]+\s*\)\s*$")
+_LOWER_CONT_RE = re.compile(r"^[a-zà-öø-ÿ]")
+
+
+def _clean_formula_bridge(formulas: list) -> str:
+    """Format intermediate TEI <formula> nodes for inline sentence stitching."""
+    parts = []
+    for f_node in formulas:
+        raw = _FORMULA_PUA_RE.sub(" ", clean_text(f_node))
+        raw = _FORMULA_EQ_LABEL_RE.sub("", " ".join(raw.split())).rstrip(" .")
+        if raw:
+            parts.append(raw)
+    joined = " ".join(parts).strip()
+    return joined if len(joined) <= 140 else ""
+
+
+def _stitch_split_paragraphs(body) -> None:
+    """Rejoin sentences that GROBID split across a display <formula> or page break.
+
+    Walks <p>, <formula>, and <head> in document order: when a <p> ends without
+    terminal punctuation (.!?) and the next <p> (with no <head> in between)
+    opens with a lowercase continuation ("where …", "for …", "state is …"),
+    stitches the intermediate formula (if compact) and the leading continuation
+    sentence onto the preceding <p> while preserving live <ref> tags.
+    """
+    active_p = None
+    pending_formulas: list = []
+
+    for node in list(body.find_all(["p", "head", "formula"])):
+        name = getattr(node, "name", None)
+        if name == "head":
+            if node.find_parent(["figure", "table", "note"]) is None:
+                active_p = None
+                pending_formulas = []
+            continue
+        if name == "formula":
+            if active_p is not None and node.find_parent("p") is None:
+                pending_formulas.append(node)
+            continue
+        if name != "p" or node.find_parent(["figure", "table", "note"]) is not None:
+            continue
+
+        if active_p is not None:
+            t1 = clean_text(active_p)
+            t2 = clean_text(node)
+            if t1 and t2 and t1[-1] not in ".!?" and _LOWER_CONT_RE.match(t2):
+                bridge = _clean_formula_bridge(pending_formulas)
+                sep = f" {bridge} " if bridge else " "
+                s1 = active_p.find_all("s")
+                s2 = node.find_all("s")
+                if s1 and s2:
+                    target_s = s1[-1]
+                    first_s2 = s2[0]
+                    target_s.append(sep)
+                    for child in list(first_s2.contents):
+                        target_s.append(child.extract())
+                    first_s2.decompose()
+                    pending_formulas = []
+                    if not clean_text(node):
+                        node.decompose()
+                    else:
+                        active_p = node
+                    continue
+                # At least one side lacks <s> segmentation: unwrap <s> so
+                # split_into_sentences segments the merged paragraph cleanly.
+                for st in (*s1, *s2):
+                    st.unwrap()
+                active_p.append(sep)
+                for child in list(node.contents):
+                    active_p.append(child.extract())
+                node.decompose()
+                pending_formulas = []
+                continue
+
+        active_p = node
+        pending_formulas = []
 
 _GENERIC_TITLE_LEAD_WORDS = frozenset({
     "a", "an", "the", "on", "in", "of", "to", "for", "towards", "toward", "beyond", "rethinking",
@@ -561,6 +640,8 @@ def extract_seed_citation_claims(
                 continue
             idx_r += 1
 
+    _stitch_split_paragraphs(body)
+
     for p_idx, p in enumerate(body.find_all("p")):
         if not p.find("ref", type="bibr"):
             continue
@@ -741,6 +822,7 @@ def extract_seed_citation_claims(
                 paragraph_claims.append({
                     "sentence": display[s_idx],
                     "claim": claim_text,
+                    "focal_sentence": locus["focal_sentence"],
                     "target_clause": locus["target_clause"],
                     "attribution_mode": locus["mode"],
                     "cite_text": cite["txt"],
@@ -908,7 +990,13 @@ def _judge_claim_entry(
 
     retrieve_k = max(top_k, escalate_k if escalate_k > top_k else 0)
     pool_k = max(12, retrieve_k) if top_k >= 2 else retrieve_k
-    search_query = item.get("search_query") or item.get("target_clause") or item["claim"]
+    raw_tc = item.get("target_clause") or ""
+    default_query = (
+        (raw_tc if len(raw_tc.split()) >= 4 else f"{raw_tc} — {item['claim']}")
+        if raw_tc
+        else item["claim"]
+    )
+    search_query = item.get("search_query") or default_query
     item["search_query"] = search_query
 
     try:
@@ -1087,8 +1175,15 @@ def _judge_claim_entry(
                 citing_paper_note=citing_note,
             )
 
+    judge_claim = format_judge_claim(
+        item["claim"],
+        focal_sentence=item.get("focal_sentence"),
+        attribution_mode=item.get("attribution_mode") or "single",
+        target_clause=item.get("target_clause"),
+    )
+
     try:
-        verdict = _judge_once(item["claim"], item["evidence"], context=claim_context)
+        verdict = _judge_once(judge_claim, item["evidence"], context=claim_context)
         if not full_paper_used and escalate_k and needs_escalation(verdict):
             # Also merge keyword-relaxed chunks on escalation so body-section evidence is not missed
             kw_esc = _extract_claim_keywords(item.get("claim", ""), (item.get("ref") or {}).get("title", ""))
@@ -1126,7 +1221,7 @@ def _judge_claim_entry(
                 item["evidence"] = assemble_evidence(hits[:eff_esc_k], esc_max_chars)
                 _provenance(eff_esc_k)
                 item["escalated"] = True
-                verdict = _judge_once(item["claim"], item["evidence"], context=claim_context)
+                verdict = _judge_once(judge_claim, item["evidence"], context=claim_context)
 
         # Second Judge Pass: for Unclear verdicts or Low confidence
         if CITATION_JUDGEMENT_SECOND_PASS and (
@@ -1149,7 +1244,7 @@ def _judge_claim_entry(
             )
             second_ctx = f"{adjudication_context}{adjudication_note}".strip()
             try:
-                second_verdict = _judge_once(item["claim"], item["evidence"], context=second_ctx)
+                second_verdict = _judge_once(judge_claim, item["evidence"], context=second_ctx)
                 if isinstance(second_verdict, dict) and second_verdict.get("judgement"):
                     item["second_judge_verdict"] = second_verdict.get("judgement")
                     item["second_judge_confidence"] = second_verdict.get("confidence")
@@ -1599,7 +1694,7 @@ _AUTHOR_DISCOURSE_RE = re.compile(
 def extract_uncited_candidate_sentences(tei_source, max_sentences: int = CITATION_AUDIT_MAX_UNCITED_SENTENCES) -> list[dict]:
     """Extract clean, uncited body sentences that may state prior-work or empirical facts without attribution."""
     if isinstance(tei_source, BeautifulSoup):
-        soup = tei_source
+        soup = BeautifulSoup(str(tei_source), "xml")
     else:
         if not tei_source or not os.path.exists(tei_source):
             return []
@@ -1610,12 +1705,11 @@ def extract_uncited_candidate_sentences(tei_source, max_sentences: int = CITATIO
     if not body:
         return []
 
+    _stitch_split_paragraphs(body)
+
     candidates: list[dict] = []
     seen_sents: set[str] = set()
     for p_idx, p in enumerate(body.find_all("p")):
-        p_copy = BeautifulSoup(str(p), "xml").find("p")
-        if p_copy is None:
-            continue
         p_id = p.get("xml:id") or p.get("id") or f"p_{p_idx}"
         section = _paragraph_section(p)
         if section in {"acknowledgements", "references", "appendix"}:
@@ -1623,7 +1717,7 @@ def extract_uncited_candidate_sentences(tei_source, max_sentences: int = CITATIO
         heading = section_breadcrumb(p)
 
         # Mark any bibr ref that is a real citation so sentences carrying citations are skipped
-        for ref in p_copy.find_all("ref", type="bibr"):
+        for ref in p.find_all("ref", type="bibr"):
             txt = clean_text(ref)
             target = (ref.get("target") or "").lstrip("#")
             if is_non_citation_ref(txt, has_valid_target=bool(target)):
@@ -1631,7 +1725,7 @@ def extract_uncited_candidate_sentences(tei_source, max_sentences: int = CITATIO
             else:
                 ref.replace_with(" __HAS_CITE__ ")
 
-        for sent in paragraph_sentences(p_copy):
+        for sent in paragraph_sentences(p):
             if "__HAS_CITE__" in sent:
                 continue
             cleaned = tidy_punctuation(sent)
@@ -1933,7 +2027,20 @@ def audit_seed_citations(
         workers = max(1, min(workers, len(claims_to_judge))) if claims_to_judge else 1
 
         if workers <= 1:
-            for i, item in enumerate(claims_to_judge, 1):
+            # Group claims by cited document while preserving first-seen document order
+            # and relative claim order within each document. This maximizes Ollama
+            # KV-cache prefix reuse (rubric + full cited paper) across repeated citations
+            # to the same PDF without altering the final report's all_results ordering.
+            doc_first_idx: dict[str, int] = {}
+            for pos, item in enumerate(claims_to_judge):
+                doc_key = item.get("document") or ""
+                if doc_key not in doc_first_idx:
+                    doc_first_idx[doc_key] = pos
+            execution_order = sorted(
+                claims_to_judge,
+                key=lambda item: doc_first_idx[item.get("document") or ""],
+            )
+            for i, item in enumerate(execution_order, 1):
                 if pipeline_status.is_cancel_requested():
                     logger.info("Citation audit halted by cancellation request at item %d/%d", i, len(claims_to_judge))
                     aborted = {"reason": "User requested cancellation", "after_attempted": i - 1}

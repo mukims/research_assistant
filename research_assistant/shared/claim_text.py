@@ -61,14 +61,37 @@ def clean_text(node) -> str:
     return " ".join(text.split()).strip()
 
 
+_STANDALONE_LIST_MARKER_RE = re.compile(
+    r"^\s*(?:\(?[0-9]{1,2}[\.\)]|\([a-zA-Z]\)|\([ivxIVX]{1,4}\)|[•\-–])\s*$"
+)
+
+
+def _merge_list_markers(sents: list[str]) -> list[str]:
+    """Rejoin standalone list prefixes (e.g. ``<s>1.</s>`` + ``<s>compute …</s>``)
+    that GROBID splits into a separate leading ``<s>``."""
+    out: list[str] = []
+    i = 0
+    while i < len(sents):
+        cur = sents[i]
+        if i + 1 < len(sents) and _STANDALONE_LIST_MARKER_RE.match(cur):
+            out.append(f"{cur.strip()} {sents[i + 1].lstrip()}")
+            i += 2
+        else:
+            out.append(cur)
+            i += 1
+    return out
+
+
 def paragraph_sentences(p) -> list[str]:
     """GROBID's own <s> segmentation when the paragraph has it; the regex
     splitter otherwise. get_text() on a <p> glues "</s><s>" with no space,
     which is why the regex must never be the first choice."""
     s_tags = p.find_all("s")
     if s_tags:
-        return [t for t in (clean_text(s) for s in s_tags) if t]
-    return [t for t in split_into_sentences(clean_text(p)) if t]
+        raw = [t for t in (clean_text(s) for s in s_tags) if t]
+    else:
+        raw = [t for t in split_into_sentences(clean_text(p)) if t]
+    return _merge_list_markers(raw)
 
 
 _NUMERIC_CITE_RE = re.compile(r"^(?:refs?\.?|references?)?\s*[\[\(]?\s*\d+[\d,;\s\-–—\]\)]*$", re.IGNORECASE)
@@ -243,8 +266,9 @@ def render_claim(sentence: str, cites: dict[int, dict]) -> str:
     ``Ref. N`` / ``Ref. [N]``) kept as their own text."""
     def _sub(match):
         n = int(match.group(1))
-        txt = ((cites.get(n) or {}).get("txt", "") or "").strip()
-        if not txt or txt.startswith("(") or is_parenthetical(sentence, match.group(0)):
+        cite_entry = cites.get(n) or {}
+        txt = (cite_entry.get("txt", "") or "").strip()
+        if not txt or cite_entry.get("parenthetical") or txt.startswith("(") or is_parenthetical(sentence, match.group(0)):
             return ""
         if _REF_PREFIX_RE.match(txt):
             return txt
@@ -515,16 +539,25 @@ def describe_citation_locus(sentence: str, target_n: int, cites: dict[int, dict]
             0,
         )
         start_pos = seg_clusters[t_cidx - 1][-1].end() if t_cidx > 0 else 0
-        # If the citation sits at the end of its item (postfix "[2]"), cut right after its cluster;
-        # if it is a narrative subject near the start ("Büttiker [2] showed..."), extend to next cluster.
+        next_start = seg_clusters[t_cidx + 1][0].start() if t_cidx + 1 < len(seg_clusters) else len(chosen_seg)
+        # If the citation sits at the end of its item (postfix "[2]", including 1-word
+        # coordinate items like ", finance [2]" or "and seismology [5]"), cut right after
+        # its cluster; if it is a narrative subject near the start ("Büttiker [2] showed..."),
+        # extend to the next cluster.
         before_in_item = render_claim(chosen_seg[start_pos:seg_clusters[t_cidx][0].start()], cites).strip(" ,;.")
-        if len(before_in_item.split()) >= 2:
-            end_pos = seg_clusters[t_cidx][-1].end()
-        else:
-            end_pos = seg_clusters[t_cidx + 1][0].start() if t_cidx + 1 < len(seg_clusters) else len(chosen_seg)
+        after_in_item = render_claim(chosen_seg[seg_clusters[t_cidx][-1].end():next_start], cites).strip()
+        after_content = re.sub(
+            r"^\s*(?:[,;:.]|\s)*(?:(?:and|or|as well as)\b.*)?$",
+            "",
+            after_in_item,
+            flags=re.IGNORECASE,
+        ).strip()
+        has_before_word = bool(re.search(r"[A-Za-z0-9]{2,}", before_in_item))
+        is_postfix = has_before_word and (len(before_in_item.split()) >= 2 or not after_content)
+        end_pos = seg_clusters[t_cidx][-1].end() if is_postfix else next_start
         cand_phrase = render_claim(chosen_seg[start_pos:end_pos], cites)
         cand_phrase = re.sub(r"^\s*(?:,\s*)?(?:and|or|as well as)\s+", "", cand_phrase, flags=re.IGNORECASE).strip(" ,;.")
-        if len(cand_phrase.split()) >= 2:
+        if re.search(r"[A-Za-z]{3,}", cand_phrase):
             local_phrase = cand_phrase
 
     note = (
@@ -538,6 +571,27 @@ def describe_citation_locus(sentence: str, target_n: int, cites: dict[int, dict]
         "target_clause": local_phrase or None,
         "attribution_note": note,
     }
+
+
+def format_judge_claim(
+    claim: str,
+    focal_sentence: str | None = None,
+    attribution_mode: str = "single",
+    target_clause: str | None = None,
+) -> str:
+    """Format the ``**Claim:**`` text handed to the LLM judge.
+
+    Single-citation sentences keep their clean markerless *claim* unchanged.
+    Multi-citation sentences retain ``[THIS CITATION: ...]`` and sibling markers
+    inline so positional attribution is preserved inside ``**Claim:**`` itself,
+    and ``multi_locus`` sentences explicitly append the anchored sub-clause.
+    """
+    if not focal_sentence or attribution_mode == "single" or "[THIS CITATION:" not in focal_sentence:
+        return claim
+    focal_clean = tidy_punctuation(focal_sentence)
+    if attribution_mode == "multi_locus" and target_clause:
+        return f'{focal_clean}\n[Anchored Target Clause for [THIS CITATION]: "{target_clause}"]'
+    return focal_clean
 
 
 # ─── Citation key extraction & punctuation restoration ───────────────────────

@@ -332,6 +332,63 @@ class TestUpgradeRegressions(unittest.TestCase):
         self.assertEqual(parsed["judgement"], "Supports")
         self.assertIn(r"\cos(\pi\chi)", parsed["supporting_span"])
 
+    def test_prompt_places_claim_before_citation_evidence_to_prevent_claim_echoing(self):
+        from research_assistant.judgement.judge import build_prompt
+
+        prompt = build_prompt(
+            "claim text",
+            "FULL CITED PAPER TEXT",
+            context="Before. «claim text» After.",
+        )
+        self.assertLess(prompt.index("**Context"), prompt.index("**Claim:**"))
+        self.assertLess(prompt.index("**Claim:**"), prompt.index("**Citation Evidence:**"))
+        self.assertLess(prompt.index("claim text"), prompt.index("FULL CITED PAPER TEXT"))
+
+    def test_ollama_chat_promotes_think_option_to_top_level_kwarg(self):
+        fake_client = MagicMock()
+        fake_resp = MagicMock()
+        fake_resp.message.content = "ok"
+        fake_resp.prompt_eval_count = 10
+        fake_resp.eval_count = 5
+        fake_resp.model = "gemma4:e2b"
+        fake_client.chat.return_value = fake_resp
+
+        with patch.object(llm, "_ollama_client", return_value=fake_client):
+            res = llm._ollama_chat(
+                [{"role": "user", "content": "hi"}],
+                "gemma4:e2b",
+                images=None,
+                options={"num_ctx": 24576, "think": False},
+            )
+        self.assertEqual(res.content, "ok")
+        call_kwargs = fake_client.chat.call_args.kwargs
+        self.assertIs(call_kwargs["think"], False)
+        self.assertNotIn("think", call_kwargs["options"])
+        self.assertEqual(call_kwargs["options"]["num_ctx"], 24576)
+
+    def test_ollama_chat_falls_back_if_client_rejects_think_kwarg(self):
+        calls = []
+
+        class _LegacyClient:
+            def chat(self, model, messages, stream=False, options=None):
+                calls.append((model, options))
+                resp = MagicMock()
+                resp.message.content = "legacy ok"
+                resp.prompt_eval_count = 1
+                resp.eval_count = 1
+                resp.model = model
+                return resp
+
+        with patch.object(llm, "_ollama_client", return_value=_LegacyClient()):
+            res = llm._ollama_chat(
+                [{"role": "user", "content": "hi"}],
+                "gemma4:e2b",
+                images=None,
+                think=False,
+            )
+        self.assertEqual(res.content, "legacy ok")
+        self.assertEqual(len(calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

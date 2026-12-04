@@ -369,7 +369,20 @@ JUDGEMENT_ESCALATE_MAX_CHARS    = _env_int("CITATION_JUDGEMENT_ESCALATE_MAX_CHAR
 # 24576 leaves headroom for the ~5.4k-token rubric plus full short-paper text
 # (up to JUDGEMENT_SHORT_PAPER_MAX_CHARS) on local Ollama models like gemma4:e2b
 # without silent truncation. Ignored by the openai backend.
+# Optional Ollama thinking toggle (CITATION_JUDGEMENT_OLLAMA_THINK=0/1).
+# Default None preserves each model's native behavior — critical for gemma4:e2b,
+# which requires thinking enabled to ground verbatim supporting_span quotes
+# instead of echoing the claim, while remaining compatible with non-thinking models
+# like qwen2.5:7b.
+_raw_ollama_think = os.environ.get("CITATION_JUDGEMENT_OLLAMA_THINK", "").strip().lower()
+JUDGEMENT_OLLAMA_THINK = (
+    True if _raw_ollama_think in ("1", "true", "yes", "on")
+    else False if _raw_ollama_think in ("0", "false", "no", "off")
+    else None
+)
 JUDGEMENT_OLLAMA_OPTIONS = {"num_ctx": _env_int("CITATION_JUDGEMENT_NUM_CTX", 24576)}
+if JUDGEMENT_OLLAMA_THINK is not None:
+    JUDGEMENT_OLLAMA_OPTIONS["think"] = JUDGEMENT_OLLAMA_THINK
 # Claims judged per seed-paper audit. The cap bounds cost and runtime;
 # set to 0 (or a negative value) for unlimited claims so audits never cut off.
 # 100 covers comprehensive seed audits; prioritise_claims orders the spend.

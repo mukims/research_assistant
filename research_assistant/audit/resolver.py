@@ -13,6 +13,7 @@ from typing import Optional
 from research_assistant.config import (
     CITATION_AUDIT_CONTEXTUALIZE_QUERIES,
     DOWNLOADED_JSON_PATH,
+    JUDGEMENT_OLLAMA_THINK,
     PULLED_PDFS_DIR,
 )
 from research_assistant.shared.claim_text import clean_text, is_numeric_cite
@@ -793,7 +794,13 @@ def contextualize_citation_queries(claims: list[dict], model: str | None = None,
         )
 
         try:
-            res = chat([{"role": "user", "content": prompt}], model=model, temperature=0.0)
+            ctx_opts = {"think": JUDGEMENT_OLLAMA_THINK} if JUDGEMENT_OLLAMA_THINK is not None else None
+            res = chat(
+                [{"role": "user", "content": prompt}],
+                model=model,
+                temperature=0.0,
+                options=ctx_opts,
+            )
             raw = res.content.strip()
             if raw.startswith("```"):
                 raw = re.sub(r"^```(?:json)?\s*", "", raw)

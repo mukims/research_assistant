@@ -196,6 +196,7 @@ def chat(
     backend=None,
     response_format=None,
     schema=None,
+    think=None,
 ) -> ChatResult:
     """Run a chat completion.
 
@@ -246,7 +247,7 @@ def chat(
                 )
                 return _ollama_chat(
                     messages, fb_model, images, temperature, opts,
-                    response_format=response_format, schema=schema,
+                    response_format=response_format, schema=schema, think=think,
                 )
             try:
                 return _openai_chat(
@@ -266,13 +267,16 @@ def chat(
                 try:
                     return _ollama_chat(
                         messages, fb_model, images, temperature, opts,
-                        response_format=response_format, schema=schema,
+                        response_format=response_format, schema=schema, think=think,
                     )
                 except Exception as ollama_exc:
                     logger.warning("Local Ollama fallback (%s) also failed: %s", fb_model, ollama_exc)
                     raise exc
         if eff_backend == "ollama":
-            return _ollama_chat(messages, model, images, temperature, opts, response_format=response_format, schema=schema)
+            return _ollama_chat(
+                messages, model, images, temperature, opts,
+                response_format=response_format, schema=schema, think=think,
+            )
         raise ValueError(f"Unknown LLM_BACKEND {eff_backend!r} (expected 'ollama' or 'openai')")
 
 
@@ -284,6 +288,7 @@ def _ollama_chat(
     options=None,
     response_format=None,
     schema=None,
+    think=None,
 ) -> ChatResult:
     if images:
         messages = list(messages)
@@ -291,6 +296,8 @@ def _ollama_chat(
 
     # Copied, not mutated: callers pass a module-level config dict.
     opts = dict(options) if options is not None else {}
+    opt_think = opts.pop("think", None)
+    eff_think = think if think is not None else opt_think
     opts.setdefault("num_ctx", 4096)
     if opts.get("num_thread", 0) > 2:
         logger.warning("Clamping excessive num_thread %d to CPU-safe bound (1)", opts["num_thread"])
@@ -299,6 +306,8 @@ def _ollama_chat(
         opts["temperature"] = temperature
 
     kwargs: dict[str, Any] = {"model": model, "messages": messages, "stream": False, "options": opts}
+    if eff_think is not None:
+        kwargs["think"] = eff_think
     if schema is not None:
         if BaseModel is not None and isinstance(schema, type) and issubclass(schema, BaseModel):
             kwargs["format"] = schema.model_json_schema() if hasattr(schema, "model_json_schema") else schema.schema()
@@ -313,7 +322,14 @@ def _ollama_chat(
         elif response_format == "json":
             kwargs["format"] = "json"
 
-    resp = _ollama_client().chat(**kwargs)
+    try:
+        resp = _ollama_client().chat(**kwargs)
+    except TypeError:
+        if "think" in kwargs:
+            kwargs.pop("think")
+            resp = _ollama_client().chat(**kwargs)
+        else:
+            raise
     try:
         content = resp.message.content
     except AttributeError:
