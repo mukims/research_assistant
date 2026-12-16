@@ -144,8 +144,12 @@ LLM_BACKEND     = LLM_BACKEND.lower()
 # tests/test_defaults.py fails if either a doc or another module disagrees.
 DEFAULT_OLLAMA_MODEL = "gemma4:e2b"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_VERTEX_MODEL = "google/gemma-4-26b-a4b-it-maas"
 DEFAULT_EMBED_MODEL  = "embeddinggemma-2"
 DEFAULT_GEMINI_EMBED_MODEL = "gemini-embedding-001"
+HOSTED_BACKENDS      = ("openai", "vertex")
+VERTEX_PROJECT       = (os.environ.get("VERTEX_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip() or None
+VERTEX_LOCATION      = (os.environ.get("VERTEX_LOCATION") or "").strip() or "global"
 # Hosted Gemini models offered in the UI model pickers, cheapest first.
 GEMINI_CHAT_MODELS = (DEFAULT_GEMINI_MODEL, "gemini-3.5-pro")
 # True when running inside Google Cloud Run (K_SERVICE is injected by the runtime).
@@ -153,6 +157,14 @@ IS_CLOUD_RUN = bool(os.environ.get("K_SERVICE"))
 # Spelling used by installs from before 2026-11-02, when the default was the
 # MLX build; an env var still holding either spelling means "use the default".
 _LEGACY_DEFAULT_OLLAMA_MODELS = (DEFAULT_OLLAMA_MODEL, f"{DEFAULT_OLLAMA_MODEL}-mlx")
+
+
+def _resolve_model_var(name: str, default: str, ignore_legacy: bool) -> str:
+    raw = os.environ.get(name)
+    if raw is None or (ignore_legacy and (raw == "" or raw in _LEGACY_DEFAULT_OLLAMA_MODELS)):
+        return default
+    return raw
+
 
 # When Gemini is used, default to the official Google OpenAI-compatible endpoint
 # and gemini-3.5-flash-lite, but keep EMBED_BACKEND="ollama" by default locally so
@@ -166,7 +178,16 @@ LLM_REQUEST_TIMEOUT = _env_int("LLM_REQUEST_TIMEOUT", 60)
 # model plus a long judgement prompt on CPU legitimately takes minutes.
 OLLAMA_REQUEST_TIMEOUT = _env_int("CITATION_OLLAMA_TIMEOUT", 600)
 
-if LLM_BACKEND == "openai" and GEMINI_API_KEY:
+if LLM_BACKEND == "vertex":
+    _default_base_url = (
+        f"https://aiplatform.googleapis.com/v1/projects/{VERTEX_PROJECT}/locations/{VERTEX_LOCATION}/endpoints/openapi"
+        if VERTEX_PROJECT
+        else "https://router.huggingface.co/v1"
+    )
+    _default_llm_model = DEFAULT_VERTEX_MODEL
+    _default_embed_backend = "ollama"
+    _default_embed_model = DEFAULT_EMBED_MODEL
+elif LLM_BACKEND == "openai" and GEMINI_API_KEY:
     _default_base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
     _default_llm_model = DEFAULT_GEMINI_MODEL
     if IS_CLOUD_RUN and not os.environ.get("OLLAMA_HOST"):
@@ -197,8 +218,8 @@ else:
 HF_TOKEN        = os.environ.get("HF_TOKEN") or OPENAI_API_KEY
 
 # ─── Models ──────────────────────────────────────────────────────────────────
-LLM_MODEL       = os.environ.get("CITATION_LLM_MODEL", _default_llm_model)
-CHAT_MODEL      = os.environ.get("CITATION_CHAT_MODEL", _default_llm_model)
+LLM_MODEL       = _resolve_model_var("CITATION_LLM_MODEL", _default_llm_model, LLM_BACKEND == "vertex")
+CHAT_MODEL      = _resolve_model_var("CITATION_CHAT_MODEL", _default_llm_model, LLM_BACKEND == "vertex")
 OLLAMA_CHAT_MODELS = (
     DEFAULT_OLLAMA_MODEL,
     "llama3.2:latest",
@@ -221,7 +242,7 @@ CHAT_OLLAMA_OPTIONS = {
 TASK_OLLAMA_OPTIONS = {"num_ctx": _env_int("CITATION_TASK_NUM_CTX", 4096)}
 CHAT_WINDOW_TOKENS          = _env_int(
     "CITATION_CHAT_WINDOW_TOKENS",
-    32768 if LLM_BACKEND == "openai" else CHAT_OLLAMA_OPTIONS.get("num_ctx", 4096),
+    32768 if LLM_BACKEND in HOSTED_BACKENDS else CHAT_OLLAMA_OPTIONS.get("num_ctx", 4096),
 )
 CHAT_CONDENSE               = _env_bool("CITATION_CHAT_CONDENSE", True)
 CHAT_CONTEXT_MAX_CHARS      = _env_int("CITATION_CHAT_CONTEXT_MAX_CHARS", 7000)
@@ -326,8 +347,13 @@ SUMMARY_MAX_CHARS        = _env_int("CITATION_SUMMARY_MAX_CHARS", 8000)
 CITATION_CHECK_BATCH_SIZE = 20
 
 # ─── Agent 8 — Verifier (judgement) ──────────────────────────────────────────
-# Default citation check model: gemini-3.5-flash-lite when GEMINI_API_KEY is present
-_default_judgement_model = DEFAULT_GEMINI_MODEL if (LLM_BACKEND == "openai" and GEMINI_API_KEY) else None
+# Default citation check model: Gemma 4 MaaS in vertex mode, gemini-3.5-flash-lite in openai+Gemini mode
+if LLM_BACKEND == "vertex":
+    _default_judgement_model = DEFAULT_VERTEX_MODEL
+elif LLM_BACKEND == "openai" and GEMINI_API_KEY:
+    _default_judgement_model = DEFAULT_GEMINI_MODEL
+else:
+    _default_judgement_model = None
 JUDGEMENT_MODEL       = os.environ.get("CITATION_JUDGEMENT_MODEL") or _default_judgement_model or None
 # The judgement prompt is a rubric, not a generation task, and its regression
 # cases assert exact verdicts — sampling makes both meaningless.
@@ -498,6 +524,11 @@ PDF_COOLDOWN_SECONDS     = 30
 DRAFT_COOLDOWN_SECONDS   = 2
 MANUAL_COOLDOWN_SECONDS  = 5
 DEFAULT_WORKERS          = 1
+INGEST_WORKERS           = max(1, _env_int("CITATION_INGEST_WORKERS", 1))
+MAX_CONCURRENT_PIPELINES     = max(1, _env_int("CITATION_MAX_CONCURRENT_PIPELINES", 1))
+MAX_CONCURRENT_READONLY_JOBS = max(1, _env_int("CITATION_MAX_CONCURRENT_READONLY_JOBS", 5))
+MAX_QUEUED_JOBS_PER_USER     = max(1, _env_int("CITATION_MAX_QUEUED_JOBS_PER_USER", 3))
+LLM_MAX_RETRIES              = max(0, _env_int("CITATION_LLM_MAX_RETRIES", 5))
 
 # ─── Contact Address and User-Agent ──────────────────────────────────────────
 # Unpaywall requires a contact email on every request; OpenAlex and Crossref
@@ -587,6 +618,8 @@ FETCH_MAX_PAPERS   = max(0, _env_int("CITATION_FETCH_MAX_PAPERS", 0)) # 0 = unli
 _REFRESHABLE_ATTRS = (
     "GEMINI_API_KEY",
     "LLM_BACKEND",
+    "VERTEX_PROJECT",
+    "VERTEX_LOCATION",
     "EMBED_BACKEND",
     "OPENAI_BASE_URL",
     "OPENAI_API_KEY",
@@ -597,6 +630,11 @@ _REFRESHABLE_ATTRS = (
     "EMBED_IMAGES",
     "CHAT_WINDOW_TOKENS",
     "JUDGEMENT_MODEL",
+    "INGEST_WORKERS",
+    "MAX_CONCURRENT_PIPELINES",
+    "MAX_CONCURRENT_READONLY_JOBS",
+    "MAX_QUEUED_JOBS_PER_USER",
+    "LLM_MAX_RETRIES",
     "UNPAYWALL_EMAIL",
     "USER_AGENT",
     "OPENALEX_MAILTO",
@@ -607,20 +645,38 @@ _REFRESHABLE_ATTRS = (
 
 def _apply_env_settings() -> None:
     """Recompute credential, backend and contact settings from os.environ."""
-    global GEMINI_API_KEY, LLM_BACKEND, EMBED_BACKEND, OPENAI_BASE_URL, OPENAI_API_KEY
+    global GEMINI_API_KEY, LLM_BACKEND, VERTEX_PROJECT, VERTEX_LOCATION
+    global EMBED_BACKEND, OPENAI_BASE_URL, OPENAI_API_KEY
     global HF_TOKEN, LLM_MODEL, CHAT_MODEL, EMBED_MODEL, EMBED_IMAGES, CHAT_WINDOW_TOKENS
-    global JUDGEMENT_MODEL, UNPAYWALL_EMAIL, USER_AGENT, OPENALEX_MAILTO, OPENALEX_API_KEY, S2_API_KEY
+    global JUDGEMENT_MODEL, INGEST_WORKERS, UNPAYWALL_EMAIL, USER_AGENT, OPENALEX_MAILTO, OPENALEX_API_KEY, S2_API_KEY
+    global MAX_CONCURRENT_PIPELINES, MAX_CONCURRENT_READONLY_JOBS, MAX_QUEUED_JOBS_PER_USER, LLM_MAX_RETRIES
 
     GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    VERTEX_PROJECT = (os.environ.get("VERTEX_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip() or None
+    VERTEX_LOCATION = (os.environ.get("VERTEX_LOCATION") or "").strip() or "global"
     llm_backend = os.environ.get("LLM_BACKEND")
     if llm_backend is None:
         llm_backend = "openai" if GEMINI_API_KEY else "ollama"
     LLM_BACKEND = llm_backend.lower()
 
-    if LLM_BACKEND == "openai" and GEMINI_API_KEY:
+    if LLM_BACKEND == "vertex":
+        default_base_url = (
+            f"https://aiplatform.googleapis.com/v1/projects/{VERTEX_PROJECT}/locations/{VERTEX_LOCATION}/endpoints/openapi"
+            if VERTEX_PROJECT
+            else "https://router.huggingface.co/v1"
+        )
+        default_llm_model = DEFAULT_VERTEX_MODEL
+        default_embed_backend = "ollama"
+        default_embed_model = DEFAULT_EMBED_MODEL
+    elif LLM_BACKEND == "openai" and GEMINI_API_KEY:
         default_base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
         default_llm_model = DEFAULT_GEMINI_MODEL
-        default_embed_backend = "ollama"
+        if IS_CLOUD_RUN and not os.environ.get("OLLAMA_HOST"):
+            default_embed_backend = "openai"
+            default_embed_model = DEFAULT_GEMINI_EMBED_MODEL
+        else:
+            default_embed_backend = "ollama"
+            default_embed_model = DEFAULT_EMBED_MODEL
         if os.environ.get("CITATION_LLM_MODEL") in (None, "", *_LEGACY_DEFAULT_OLLAMA_MODELS):
             os.environ["CITATION_LLM_MODEL"] = default_llm_model
             _AUTO_SET_MODEL_ENV_KEYS.add("CITATION_LLM_MODEL")
@@ -631,6 +687,7 @@ def _apply_env_settings() -> None:
         default_base_url = "https://router.huggingface.co/v1"
         default_llm_model = DEFAULT_OLLAMA_MODEL
         default_embed_backend = LLM_BACKEND
+        default_embed_model = DEFAULT_EMBED_MODEL
 
     EMBED_BACKEND = os.environ.get("CITATION_EMBED_BACKEND", default_embed_backend).lower()
     OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL", default_base_url)
@@ -640,16 +697,26 @@ def _apply_env_settings() -> None:
         OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY") or os.environ.get("HF_TOKEN") or GEMINI_API_KEY
     HF_TOKEN = os.environ.get("HF_TOKEN") or OPENAI_API_KEY
 
-    LLM_MODEL = os.environ.get("CITATION_LLM_MODEL", default_llm_model)
-    CHAT_MODEL = os.environ.get("CITATION_CHAT_MODEL", default_llm_model)
-    EMBED_MODEL = os.environ.get("CITATION_EMBED_MODEL", DEFAULT_EMBED_MODEL)
+    LLM_MODEL = _resolve_model_var("CITATION_LLM_MODEL", default_llm_model, LLM_BACKEND == "vertex")
+    CHAT_MODEL = _resolve_model_var("CITATION_CHAT_MODEL", default_llm_model, LLM_BACKEND == "vertex")
+    EMBED_MODEL = os.environ.get("CITATION_EMBED_MODEL", default_embed_model)
     EMBED_IMAGES = EMBED_BACKEND == "ollama" and EMBED_MODEL.startswith("embeddinggemma-2")
     CHAT_WINDOW_TOKENS = _env_int(
         "CITATION_CHAT_WINDOW_TOKENS",
-        32768 if LLM_BACKEND == "openai" else CHAT_OLLAMA_OPTIONS.get("num_ctx", 4096),
+        32768 if LLM_BACKEND in HOSTED_BACKENDS else CHAT_OLLAMA_OPTIONS.get("num_ctx", 4096),
     )
-    default_judgement = DEFAULT_GEMINI_MODEL if (LLM_BACKEND == "openai" and GEMINI_API_KEY) else None
+    if LLM_BACKEND == "vertex":
+        default_judgement = DEFAULT_VERTEX_MODEL
+    elif LLM_BACKEND == "openai" and GEMINI_API_KEY:
+        default_judgement = DEFAULT_GEMINI_MODEL
+    else:
+        default_judgement = None
     JUDGEMENT_MODEL = os.environ.get("CITATION_JUDGEMENT_MODEL") or default_judgement or None
+    INGEST_WORKERS = max(1, _env_int("CITATION_INGEST_WORKERS", 1))
+    MAX_CONCURRENT_PIPELINES = max(1, _env_int("CITATION_MAX_CONCURRENT_PIPELINES", 1))
+    MAX_CONCURRENT_READONLY_JOBS = max(1, _env_int("CITATION_MAX_CONCURRENT_READONLY_JOBS", 5))
+    MAX_QUEUED_JOBS_PER_USER = max(1, _env_int("CITATION_MAX_QUEUED_JOBS_PER_USER", 3))
+    LLM_MAX_RETRIES = max(0, _env_int("CITATION_LLM_MAX_RETRIES", 5))
 
     UNPAYWALL_EMAIL = os.environ.get("UNPAYWALL_EMAIL") or None
     USER_AGENT = "research_assistant/0.2 (+" + PROJECT_URL + (
@@ -686,7 +753,12 @@ def _propagate_config_changes(old_values: dict[str, object]) -> None:
                     hdrs["User-Agent"] = changed["USER_AGENT"]
     llm_mod = sys.modules.get("research_assistant.shared.llm")
     if llm_mod is not None and hasattr(llm_mod, "_CLIENT_CACHE"):
-        llm_mod._CLIENT_CACHE.clear()
+        lock = getattr(llm_mod, "_CLIENT_CACHE_LOCK", None)
+        if lock is not None:
+            with lock:
+                llm_mod._CLIENT_CACHE.clear()
+        else:
+            llm_mod._CLIENT_CACHE.clear()
 
 
 def refresh_dotenv() -> bool:

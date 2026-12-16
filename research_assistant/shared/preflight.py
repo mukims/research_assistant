@@ -115,7 +115,7 @@ def run_checks(
     checks = []
     active_backend = (llm_backend or config.LLM_BACKEND).lower()
     active_chat_model = chat_model or config.CHAT_MODEL
-    uses_ollama_chat = active_backend != "openai"
+    uses_ollama_chat = active_backend not in config.HOSTED_BACKENDS
     uses_ollama_embed = config.EMBED_BACKEND == "ollama"
 
     tags = None
@@ -124,6 +124,16 @@ def run_checks(
     if uses_ollama_chat:
         checks.append(
             Check("Model backend", tags is not None, "Ollama is running" if tags is not None else why, "" if tags is not None else _BACKEND_FIX)
+        )
+    elif active_backend == "vertex":
+        proj = config.VERTEX_PROJECT
+        checks.append(
+            Check(
+                "Model backend",
+                bool(proj),
+                f"Vertex project: {proj}" if proj else "VERTEX_PROJECT is not set",
+                "" if proj else "Set VERTEX_PROJECT (or GOOGLE_CLOUD_PROJECT)",
+            )
         )
     else:
         has_key = bool(config.OPENAI_API_KEY)

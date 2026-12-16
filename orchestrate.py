@@ -76,6 +76,8 @@ class PipelineState(_Inputs, total=False):
     seed_paths: Optional[dict[str, str]]
     seed_top_k: Optional[int]
     fetch_max_papers: Optional[int]
+    fetched_keys: Optional[list[str]]
+    enable_ocr: Optional[bool]
     references_ok: bool
     extraction: Optional[dict]
     answer: Optional[dict]
@@ -171,15 +173,30 @@ def ingest_seed(state: PipelineState) -> dict:
         return {"stopped": "Pipeline stopped by user via UI"}
     _banner("ingest_seed — indexing the seed paper itself")
     label = state.get("seed_label") or os.path.basename(state.get("seed_path", "seed"))
-    seed_map = state.get("seed_paths") or {state["seed_path"]: label}
+    raw_seed_map = state.get("seed_paths") or {state["seed_path"]: label}
+    seed_map: dict[str, str] = {}
+    for p, lbl in raw_seed_map.items():
+        resolved = p
+        if p and not os.path.exists(p):
+            base = os.path.basename(p)
+            for sub in ("processed", "failed"):
+                cand = os.path.join(config.RAW_DIR, sub, base)
+                if os.path.exists(cand):
+                    resolved = cand
+                    break
+        seed_map[resolved] = lbl
+
+    ingest_kwargs = {
+        "workers": state.get("workers", 1),
+        "skip_ingested": not state.get("force", False),
+    }
+    if state.get("enable_ocr") is not None:
+        ingest_kwargs["enable_ocr"] = state["enable_ocr"]
+
     with pipeline_status.track_stage("ingest_seed", "Indexing seed paper", current_step=2, total_steps=5):
         pipeline_status.update_progress(current_item_name=label, detail=f"Indexing {len(seed_map)} seed paper(s): {label[:55]}")
         pipeline_status.add_event(f"📥 Indexing {len(seed_map)} seed paper(s): {label[:55]}")
-        ingest_pdfs(
-            seed_map,
-            workers=state.get("workers", 1),
-            skip_ingested=not state.get("force", False),
-        )
+        ingest_pdfs(seed_map, **ingest_kwargs)
         pipeline_status.add_event(f"✅ Seed paper(s) indexed: {label[:60]}")
         return {}
 
@@ -188,8 +205,19 @@ def extract(state: PipelineState) -> dict:
     if pipeline_status.is_cancel_requested():
         return {"stopped": "Pipeline stopped by user via UI"}
     _banner("extract — mining the seed's reference list")
+    seed_paths_map = state.get("seed_paths") or {}
+    target_pdfs = [p for p in seed_paths_map.keys() if p]
+    if not target_pdfs and state.get("seed_path"):
+        target_pdfs = [state["seed_path"]]
+
     with pipeline_status.track_stage("extract", "Extracting reference list", current_step=3, total_steps=5, detail="Mining reference list from seed paper"):
-        result = agent1_extractor.run_extractor()
+        if target_pdfs:
+            try:
+                result = agent1_extractor.run_extractor(target_pdfs=target_pdfs)
+            except TypeError:
+                result = agent1_extractor.run_extractor()
+        else:
+            result = agent1_extractor.run_extractor()
 
         if not result or not result.get("reference_count"):
             # Both strategies came up empty: GROBID down *and* no recognisable numbered
@@ -218,14 +246,16 @@ def fetch(state: PipelineState) -> dict:
     effective_max_papers = 0 if state.get("audit_citations") else state.get("fetch_max_papers")
     with pipeline_status.track_stage("fetch", "Fetching referenced papers", current_step=4, total_steps=5, detail="Downloading open-access reference PDFs"):
         try:
-            agent2_fetcher.fetch_papers(
+            fetched_keys = agent2_fetcher.fetch_papers(
                 source_file=seed_name if len(seed_names) <= 1 else None,
                 source_files=seed_names if len(seed_names) > 1 else None,
                 context_profile=state.get("context_profile"),
                 max_papers=effective_max_papers,
             )
         except TypeError:
-            agent2_fetcher.fetch_papers()
+            fetched_keys = agent2_fetcher.fetch_papers()
+        if fetched_keys is not None:
+            return {"fetched_keys": sorted(fetched_keys)}
         return {}
 
 
@@ -233,10 +263,15 @@ def ingest_refs(state: PipelineState) -> dict:
     if pipeline_status.is_cancel_requested():
         return {"stopped": "Pipeline stopped by user via UI"}
     _banner("ingest_refs — ingesting the reference PDFs (Agent 3)")
+    ingest_kwargs: dict = {
+        "workers": state.get("workers", 1),
+        "force": state.get("force", False),
+    }
+    if state.get("fetched_keys") is not None:
+        ingest_kwargs["target_keys"] = state["fetched_keys"]
+
     with pipeline_status.track_stage("ingest_refs", "Ingesting and summarizing papers", current_step=5, total_steps=5, detail="Ingesting referenced papers into corpus"):
-        agent3_ingestor.run_ingestor(
-            workers=state.get("workers", 1), force=state.get("force", False),
-        )
+        agent3_ingestor.run_ingestor(**ingest_kwargs)
         return {}
 
 

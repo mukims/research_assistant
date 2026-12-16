@@ -5,19 +5,22 @@ import os
 import shutil
 import tempfile
 import time
+import uuid
 from typing import Literal
 
 import streamlit as st
 
 from research_assistant import config
-from research_assistant.shared import pipeline_status
+from research_assistant.shared import pipeline_status, run_jobs
 from research_assistant.shared.atomic import atomic_write_json
 from research_assistant.shared.log import get_logger
+from research_assistant.shared.paper_index import download_manifests_lock
 from research_assistant.ui.audit import _start_audit_job
 from research_assistant.ui.common import (
     _corpus_stats,
     _get_resources_mtime,
     get_cached_search_resources,
+    get_current_user,
 )
 from research_assistant.ui.jobs import _handle_job_state, _render_recent_runs, _start_pipeline_job
 from research_assistant.ui.results import _render_build
@@ -83,15 +86,46 @@ def _stage_for_action(
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _record_staged_downloads(staged: list[dict]) -> None:
+    """Merge staged upload records into DOWNLOADED_JSON_PATH under download_manifests_lock."""
+    with download_manifests_lock():
+        dl_manifest: dict = {}
+        if os.path.exists(config.DOWNLOADED_JSON_PATH):
+            with open(config.DOWNLOADED_JSON_PATH, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                dl_manifest = loaded
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        for p in staged:
+            k = p.get("key") or os.path.basename(p["path"])
+            dl_manifest[k] = {
+                "key": k,
+                "title": p.get("title") or os.path.basename(p["path"]),
+                "doi": p.get("doi"),
+                "arxiv_id": p.get("arxiv_id"),
+                "path": p["path"],
+                "source": "upload",
+                "fetched_at": now_iso,
+            }
+        atomic_write_json(config.DOWNLOADED_JSON_PATH, dl_manifest, ensure_ascii=False)
+
+
+class _NullContext:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
 def render_audit_tab():
     """Tab: audit the citations of an uploaded manuscript against its references."""
     _render_live_pipeline_status("tab_audit")
 
-    st.subheader("📄 Seed Paper Citation Auditor")
+    st.subheader("Audit a manuscript")
     st.caption(
-        "Upload a research manuscript (PDF or ZIP). The pipeline parses in-text citations with GROBID, "
-        "retrieves open-access references from Unpaywall, Europe PMC, and arXiv, and audits each citation "
-        "against the source text using Rubric V1.6."
+        "Upload a research manuscript (PDF or ZIP) to extract in-text citations, retrieve open-access references, "
+        "and verify every claim against primary passages."
     )
 
     with st.form("upload_papers_form"):
@@ -102,19 +136,22 @@ def render_audit_tab():
             help="Upload one PDF to audit its citations, or several PDFs (or a .zip archive) to add to your library. "
             "The button you press decides which.",
         )
-        pdf_query = st.text_input(
-            "Research topic / question (optional)",
-            placeholder="e.g. computational modeling of lipid nanocarriers (leave blank to infer from papers)",
-            help="If provided, used to synthesize an answer across the papers at the end.",
-        )
-        c1, c2, c3 = st.columns(3)
-        ask = c1.toggle("Synthesize answer", value=True, help="Formulate related-work synthesis.")
-        force = c2.toggle("Force re-run", value=False)
-        enable_ocr = c3.toggle(
-            "Enable OCR",
-            value=True,
-            help="Enable OCR for scanned papers or notes without a digital text layer.",
-        )
+        exp_fn = getattr(st, "expander", None)
+        opts_ctx = exp_fn("Options", expanded=False) if callable(exp_fn) else _NullContext()
+        with opts_ctx:
+            pdf_query = st.text_input(
+                "Research topic / question (optional)",
+                placeholder="e.g. computational modeling of lipid nanocarriers (leave blank to infer from paper)",
+                help="If provided, used to synthesize an answer across the papers.",
+            )
+            c1, c2, c3 = st.columns(3)
+            ask = c1.toggle("Synthesize answer", value=True, help="Formulate related-work synthesis.")
+            force = c2.toggle("Force re-run", value=False)
+            enable_ocr = c3.toggle(
+                "Enable OCR",
+                value=True,
+                help="Enable OCR for scanned papers or notes without a digital text layer.",
+            )
         b1, b2, _ = st.columns([1, 1, 2])
         submitted_audit = b1.form_submit_button(
             "Audit this paper",
@@ -271,27 +308,41 @@ def render_audit_tab():
                         except Exception:
                             pass
 
-                    pipeline_status.register_progress_callback(_on_batch_progress)
+                    user_slug, user_display = get_current_user()
+                    batch_id = f"batch-audit-{user_slug}-{uuid.uuid4().hex[:8]}"
+                    batch_progress.progress(0.0, text="Waiting for an available pipeline slot…")
 
-                    with pipeline_status.track_stage(
-                        "ingest_refs",
-                        "Batch Paper Ingestion",
-                        current_step=1,
-                        total_steps=1,
-                        item_total=len(candidates),
-                        detail=f"Batch ingesting {len(candidates)} papers",
-                    ):
-                        try:
-                            ingest_res = ingest_pdfs(
-                                candidates,
-                                workers=1,
-                                skip_ingested=not force,
-                                enable_ocr=enable_ocr,
-                            )
-                        finally:
-                            pipeline_status.unregister_progress_callback(_on_batch_progress)
+                    with pipeline_status.job_status_context(batch_id):
+                        with run_jobs.acquire_lane_slot(
+                            "pipeline",
+                            batch_id,
+                            owner=user_slug,
+                            owner_display=user_display,
+                            label="Batch Paper Ingestion",
+                        ):
+                            batch_progress.progress(0.0, text=f"Starting ingestion of {len(candidates)} papers…")
+                            pipeline_status.register_progress_callback(_on_batch_progress)
+                            try:
+                                with pipeline_status.track_stage(
+                                    "ingest_refs",
+                                    "Batch Paper Ingestion",
+                                    current_step=1,
+                                    total_steps=1,
+                                    item_total=len(candidates),
+                                    detail=f"Batch ingesting {len(candidates)} papers",
+                                    mark_idle_on_exit=True,
+                                    last_summary=f"Batch ingested {len(candidates)} paper(s)",
+                                ):
+                                    ingest_res = ingest_pdfs(
+                                        candidates,
+                                        workers=config.INGEST_WORKERS,
+                                        skip_ingested=not force,
+                                        enable_ocr=enable_ocr,
+                                    )
+                            finally:
+                                pipeline_status.unregister_progress_callback(_on_batch_progress)
 
-                    if pipeline_status.is_cancel_requested():
+                    if pipeline_status.is_cancel_requested(job_id=batch_id):
                         status.update(label="Batch ingestion stopped by user", state="error")
                         st.warning("Batch ingestion stopped by user.", icon="⏹️")
                     else:
@@ -313,23 +364,7 @@ def render_audit_tab():
                             )
 
                         try:
-                            dl_manifest = {}
-                            if os.path.exists(config.DOWNLOADED_JSON_PATH):
-                                with open(config.DOWNLOADED_JSON_PATH, "r", encoding="utf-8") as f:
-                                    dl_manifest = json.load(f)
-                            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                            for p in staged:
-                                k = p.get("key") or os.path.basename(p["path"])
-                                dl_manifest[k] = {
-                                    "key": k,
-                                    "title": p.get("title") or os.path.basename(p["path"]),
-                                    "doi": p.get("doi"),
-                                    "arxiv_id": p.get("arxiv_id"),
-                                    "path": p["path"],
-                                    "source": "upload",
-                                    "fetched_at": now_iso,
-                                }
-                            atomic_write_json(config.DOWNLOADED_JSON_PATH, dl_manifest, ensure_ascii=False)
+                            _record_staged_downloads(staged)
                         except Exception as e:
                             logger.warning("Could not update downloaded.json: %s", e)
 
@@ -360,18 +395,18 @@ def render_audit_tab():
 
                         status.update(label=f"Done — {len(staged)} paper(s) indexed!", state="complete")
 
-                    final = {
-                        "seed_path": staged[0]["path"] if staged else None,
-                        "seed_label": f"Uploaded collection ({len(staged)} papers)",
-                        "batch_uploaded": staged,
-                        "answer": answer,
-                    }
-                    effective_final_q = effective_q or "Uploaded paper collection"
-                    st.session_state["audit_result"] = final
-                    st.session_state["audit_query"] = effective_final_q
-                    st.session_state["build_result"] = final
-                    st.session_state["build_query"] = effective_final_q
-                    _corpus_stats.clear()
+                        final = {
+                            "seed_path": staged[0]["path"] if staged else None,
+                            "seed_label": f"Uploaded collection ({len(staged)} papers)",
+                            "batch_uploaded": staged,
+                            "answer": answer,
+                        }
+                        effective_final_q = effective_q or "Uploaded paper collection"
+                        st.session_state["audit_result"] = final
+                        st.session_state["audit_query"] = effective_final_q
+                        st.session_state["build_result"] = final
+                        st.session_state["build_query"] = effective_final_q
+                        _corpus_stats.clear()
 
     # A running job renders its own live view; a finished one is adopted
     # into session state here, so the read below must come after the call.
@@ -390,9 +425,9 @@ def render_audit_tab():
         _render_recent_runs("audit")
         st.markdown("---")
         st.markdown(
-            "#### 🔍 How Seed Paper Citation Auditing Works\n\n"
-            "1. **Upload your paper** (.pdf) or drop multiple papers (.zip).\n"
-            "2. **Reference Mining**: GROBID extracts all in-text citation markers (`[14]`, `(Smith et al., 2020)`) and maps them to the bibliography.\n"
-            "3. **Open-Access Retrieval**: Unpaywall, Europe PMC, and arXiv download full-text PDFs of the cited literature.\n"
-            "4. **Scientific Claim Audit**: Every citation is independently audited against the source text to verify if the cited evidence actually backs up the claim."
+            "##### How manuscript auditing works\n\n"
+            "1. **Upload a manuscript** (`.pdf`) or add a batch of papers (`.zip`).\n"
+            "2. **Reference extraction**: In-text citation markers are matched against the bibliography.\n"
+            "3. **Open-access retrieval**: Full-text PDFs of cited works are fetched into the shared library.\n"
+            "4. **Claim verification**: Every statement is checked side-by-side against passages in the cited paper."
         )

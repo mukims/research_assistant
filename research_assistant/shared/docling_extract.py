@@ -12,14 +12,18 @@ Converts full-text PDFs into canonical Document representations:
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import json
 import os
 import re
 import sys
+import tempfile
+import threading
 from typing import Optional, Tuple
 
 from research_assistant import config
+from research_assistant.shared.atomic import atomic_write
 from research_assistant.shared.extract import (
     Document,
     Figure,
@@ -41,6 +45,34 @@ logger = get_logger("docling_extract")
 
 _DIGITAL_CONVERTER = None
 _OCR_CONVERTER = None
+_CONVERTER_LOCK = threading.RLock()
+_ACTIVE_CONVERSIONS = 0
+
+
+def _reset_converters_at_fork() -> None:
+    """Reset converter lock and cached instances in forked child processes."""
+    global _DIGITAL_CONVERTER, _OCR_CONVERTER, _CONVERTER_LOCK, _ACTIVE_CONVERSIONS
+    _CONVERTER_LOCK = threading.RLock()
+    _ACTIVE_CONVERSIONS = 0
+    _DIGITAL_CONVERTER = None
+    _OCR_CONVERTER = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_converters_at_fork)
+
+
+@contextlib.contextmanager
+def _conversion_session():
+    """Track active in-process Docling conversions so sibling release_converters() does not clear live models."""
+    global _ACTIVE_CONVERSIONS
+    with _CONVERTER_LOCK:
+        _ACTIVE_CONVERSIONS += 1
+    try:
+        yield
+    finally:
+        with _CONVERTER_LOCK:
+            _ACTIVE_CONVERSIONS = max(0, _ACTIVE_CONVERSIONS - 1)
 
 
 def needs_ocr(pdf_path: str, min_chars_per_page: Optional[int] = None) -> bool:
@@ -117,9 +149,12 @@ def _trim_native_memory() -> None:
 def release_converters() -> None:
     """Release cached Docling converters and reclaim native/PyTorch memory."""
     global _DIGITAL_CONVERTER, _OCR_CONVERTER
-    had_converter = (_DIGITAL_CONVERTER is not None) or (_OCR_CONVERTER is not None)
-    _DIGITAL_CONVERTER = None
-    _OCR_CONVERTER = None
+    with _CONVERTER_LOCK:
+        if _ACTIVE_CONVERSIONS > 0:
+            return
+        had_converter = (_DIGITAL_CONVERTER is not None) or (_OCR_CONVERTER is not None)
+        _DIGITAL_CONVERTER = None
+        _OCR_CONVERTER = None
     if had_converter:
         _trim_native_memory()
 
@@ -166,65 +201,67 @@ def _pipeline_memory_kwargs() -> dict:
 def get_digital_converter():
     """Lazily instantiate the high-performance digital converter (no OCR)."""
     global _DIGITAL_CONVERTER
-    if _DIGITAL_CONVERTER is not None:
+    with _CONVERTER_LOCK:
+        if _DIGITAL_CONVERTER is not None:
+            return _DIGITAL_CONVERTER
+
+        from docling.datamodel.base_models import InputFormat
+        from docling.datamodel.pipeline_options import PdfPipelineOptions
+        from docling.document_converter import DocumentConverter, PdfFormatOption
+
+        opts = PdfPipelineOptions(
+            do_ocr=False,
+            do_table_structure=config.DOCLING_DO_TABLE_STRUCTURE,
+            **_pipeline_memory_kwargs(),
+        )
+        _DIGITAL_CONVERTER = DocumentConverter(
+            format_options={
+                InputFormat.PDF: PdfFormatOption(
+                    pipeline_options=opts,
+                    backend=_pdf_backend_class(),
+                )
+            }
+        )
         return _DIGITAL_CONVERTER
-
-    from docling.datamodel.base_models import InputFormat
-    from docling.datamodel.pipeline_options import PdfPipelineOptions
-    from docling.document_converter import DocumentConverter, PdfFormatOption
-
-    opts = PdfPipelineOptions(
-        do_ocr=False,
-        do_table_structure=config.DOCLING_DO_TABLE_STRUCTURE,
-        **_pipeline_memory_kwargs(),
-    )
-    _DIGITAL_CONVERTER = DocumentConverter(
-        format_options={
-            InputFormat.PDF: PdfFormatOption(
-                pipeline_options=opts,
-                backend=_pdf_backend_class(),
-            )
-        }
-    )
-    return _DIGITAL_CONVERTER
 
 
 def get_ocr_converter():
     """Lazily instantiate the OCR-enabled converter."""
     global _OCR_CONVERTER
-    if _OCR_CONVERTER is not None:
-        return _OCR_CONVERTER
+    with _CONVERTER_LOCK:
+        if _OCR_CONVERTER is not None:
+            return _OCR_CONVERTER
 
-    from docling.datamodel.base_models import InputFormat
-    from docling.datamodel.pipeline_options import (
-        EasyOcrOptions,
-        OcrMacOptions,
-        PdfPipelineOptions,
-    )
-    from docling.document_converter import DocumentConverter, PdfFormatOption
-
-    if sys.platform == "darwin":
-        ocr_opts = OcrMacOptions(
-            lang=["en-US"], recognition="accurate", force_full_page_ocr=False
+        from docling.datamodel.base_models import InputFormat
+        from docling.datamodel.pipeline_options import (
+            EasyOcrOptions,
+            OcrMacOptions,
+            PdfPipelineOptions,
         )
-    else:
-        ocr_opts = EasyOcrOptions(lang=["en"], force_full_page_ocr=False)
+        from docling.document_converter import DocumentConverter, PdfFormatOption
 
-    opts = PdfPipelineOptions(
-        do_ocr=True,
-        ocr_options=ocr_opts,
-        do_table_structure=config.DOCLING_DO_TABLE_STRUCTURE,
-        **_pipeline_memory_kwargs(),
-    )
-    _OCR_CONVERTER = DocumentConverter(
-        format_options={
-            InputFormat.PDF: PdfFormatOption(
-                pipeline_options=opts,
-                backend=_pdf_backend_class(),
+        if sys.platform == "darwin":
+            ocr_opts = OcrMacOptions(
+                lang=["en-US"], recognition="accurate", force_full_page_ocr=False
             )
-        }
-    )
-    return _OCR_CONVERTER
+        else:
+            ocr_opts = EasyOcrOptions(lang=["en"], force_full_page_ocr=False)
+
+        opts = PdfPipelineOptions(
+            do_ocr=True,
+            ocr_options=ocr_opts,
+            do_table_structure=config.DOCLING_DO_TABLE_STRUCTURE,
+            **_pipeline_memory_kwargs(),
+        )
+        _OCR_CONVERTER = DocumentConverter(
+            format_options={
+                InputFormat.PDF: PdfFormatOption(
+                    pipeline_options=opts,
+                    backend=_pdf_backend_class(),
+                )
+            }
+        )
+        return _OCR_CONVERTER
 
 
 def _docling_cache_path(pdf_path: str) -> str:
@@ -305,66 +342,67 @@ def extract_docling(
             doc = None
 
     if doc is None:
-        converter = get_ocr_converter() if do_ocr else get_digital_converter()
-        extraction_mode = "docling_ocr" if do_ocr else "docling"
+        with _conversion_session():
+            converter = get_ocr_converter() if do_ocr else get_digital_converter()
+            extraction_mode = "docling_ocr" if do_ocr else "docling"
 
-        logger.info("Converting %s via %s…", os.path.basename(pdf_path), extraction_mode)
-        try:
-            conv_res = converter.convert(pdf_path)
-            doc = conv_res.document
-        except Exception as exc:
-            if not do_ocr and ocr_allowed:
-                if effective_ocr_engine == "vlm":
-                    from research_assistant.shared.ocr import extract_ocr
-
-                    logger.warning(
-                        "Digital Docling conversion failed for %s (%s) — retrying with Vision LLM OCR.",
-                        key,
-                        exc,
-                    )
-                    return extract_ocr(pdf_path, key=key, engine="vlm")
-                logger.warning("Digital Docling conversion failed for %s (%s) — retrying with OCR.", key, exc)
-                conv_res = get_ocr_converter().convert(pdf_path)
+            logger.info("Converting %s via %s…", os.path.basename(pdf_path), extraction_mode)
+            try:
+                conv_res = converter.convert(pdf_path)
                 doc = conv_res.document
-                extraction_mode = "docling_ocr"
-            elif do_ocr:
-                logger.warning("OCR Docling conversion failed for %s (%s) — falling back to digital converter.", key, exc)
-                conv_res = get_digital_converter().convert(pdf_path)
-                doc = conv_res.document
-                extraction_mode = "docling"
-            else:
-                raise
+            except Exception as exc:
+                if not do_ocr and ocr_allowed:
+                    if effective_ocr_engine == "vlm":
+                        from research_assistant.shared.ocr import extract_ocr
 
-        # Fallback check: if digital conversion returned zero texts, retry with OCR if permitted
-        if not do_ocr and ocr_allowed and len(doc.texts) == 0:
-            if effective_ocr_engine == "vlm":
-                from research_assistant.shared.ocr import extract_ocr
-
-                logger.info("Digital Docling produced 0 texts for %s — retrying with Vision LLM OCR…", key)
-                try:
-                    vlm_doc = extract_ocr(pdf_path, key=key, engine="vlm")
-                    if vlm_doc.abstract or any(s.paragraphs for s in vlm_doc.sections):
-                        return vlm_doc
-                except Exception as exc:
-                    logger.warning("Vision LLM OCR fallback conversion failed for %s: %s", key, exc)
-            else:
-                logger.info("Digital Docling produced 0 texts for %s — retrying with OCR…", key)
-                try:
+                        logger.warning(
+                            "Digital Docling conversion failed for %s (%s) — retrying with Vision LLM OCR.",
+                            key,
+                            exc,
+                        )
+                        return extract_ocr(pdf_path, key=key, engine="vlm")
+                    logger.warning("Digital Docling conversion failed for %s (%s) — retrying with OCR.", key, exc)
                     conv_res = get_ocr_converter().convert(pdf_path)
                     doc = conv_res.document
                     extraction_mode = "docling_ocr"
-                except Exception as exc:
-                    logger.warning("OCR fallback conversion failed for %s: %s", key, exc)
+                elif do_ocr:
+                    logger.warning("OCR Docling conversion failed for %s (%s) — falling back to digital converter.", key, exc)
+                    conv_res = get_digital_converter().convert(pdf_path)
+                    doc = conv_res.document
+                    extraction_mode = "docling"
+                else:
+                    raise
 
-        # Cache converted Docling document JSON for fast subsequent runs
-        try:
-            with open(cache_file, "w", encoding="utf-8") as fh:
-                json.dump(doc.model_dump(mode="json"), fh)
-        except Exception as exc:
-            logger.warning("Failed to write Docling cache for %s: %s", key, exc)
+            # Fallback check: if digital conversion returned zero texts, retry with OCR if permitted
+            if not do_ocr and ocr_allowed and len(doc.texts) == 0:
+                if effective_ocr_engine == "vlm":
+                    from research_assistant.shared.ocr import extract_ocr
 
-        conv_res = None
-        _trim_native_memory()
+                    logger.info("Digital Docling produced 0 texts for %s — retrying with Vision LLM OCR…", key)
+                    try:
+                        vlm_doc = extract_ocr(pdf_path, key=key, engine="vlm")
+                        if vlm_doc.abstract or any(s.paragraphs for s in vlm_doc.sections):
+                            return vlm_doc
+                    except Exception as exc:
+                        logger.warning("Vision LLM OCR fallback conversion failed for %s: %s", key, exc)
+                else:
+                    logger.info("Digital Docling produced 0 texts for %s — retrying with OCR…", key)
+                    try:
+                        conv_res = get_ocr_converter().convert(pdf_path)
+                        doc = conv_res.document
+                        extraction_mode = "docling_ocr"
+                    except Exception as exc:
+                        logger.warning("OCR fallback conversion failed for %s: %s", key, exc)
+
+            # Cache converted Docling document JSON for fast subsequent runs
+            try:
+                with atomic_write(cache_file) as fh:
+                    json.dump(doc.model_dump(mode="json"), fh)
+            except Exception as exc:
+                logger.warning("Failed to write Docling cache for %s: %s", key, exc)
+
+            conv_res = None
+            _trim_native_memory()
 
     # ─── 1. Map Body Sections & Paragraphs ────────────────────────────────────
     sections: list[Section] = []
@@ -658,7 +696,17 @@ def extract_docling(
                 if w >= min_px and h >= min_px and 0.08 < aspect < 12.0:
                     image_filename = f"{key}_p{page_0}_f{out_idx}.png"
                     out_path = os.path.join(images_dir, image_filename)
-                    im.save(out_path, format="PNG")
+                    fd, tmp_png = tempfile.mkstemp(dir=images_dir, suffix=".png.tmp")
+                    try:
+                        os.close(fd)
+                        im.save(tmp_png, format="PNG")
+                        os.replace(tmp_png, out_path)
+                    except BaseException:
+                        try:
+                            os.unlink(tmp_png)
+                        except OSError:
+                            pass
+                        raise
                 else:
                     bbox = None
             else:

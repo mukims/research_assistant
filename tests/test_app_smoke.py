@@ -28,10 +28,10 @@ class TestAppRenders(unittest.TestCase):
         self.assertTrue(set(LAB_TABS) <= set(self.page["tabs"]))
 
     def test_the_sidebar_has_its_four_sections(self):
-        self.assertEqual(self.page["sidebar_subheaders"], ["Pipeline Status", "Corpus", "Backend", "Server & Services"])
+        self.assertEqual(self.page["sidebar_subheaders"], ["My runs", "Shared library", "Backend", "System health"])
 
     def test_the_title_is_shown(self):
-        self.assertEqual(self.page["title"], ["🤖 Marvin the Citebot"])
+        self.assertEqual(self.page["title"], ["Marvin"])
 
     def test_the_corpus_size_reaches_the_tabs_that_need_it(self):
         # An empty corpus: the draft tab and the chat tab each say so. They get the count as an argument.

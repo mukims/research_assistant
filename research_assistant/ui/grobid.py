@@ -1,8 +1,9 @@
 """The sidebar's GROBID status and Start/Stop controls."""
 
-import os
-
 import streamlit as st
+
+from research_assistant import config
+from research_assistant.ui.common import is_cloud_multiuser_mode
 
 @st.cache_data(ttl=30, show_spinner=False)
 def _grobid_ok():
@@ -32,7 +33,7 @@ def _render_docker_fallback_notice():
     docker_ok, grobid_alive = _check_docker_and_grobid()
     if grobid_alive:
         return
-    if os.environ.get("K_SERVICE"):
+    if is_cloud_multiuser_mode():
         st.info(
             "ℹ️ **GROBID sidecar is not running**: reference extraction is using the built-in regex fallback.",
             icon="ℹ️",
@@ -83,6 +84,31 @@ def _render_grobid_controls():
         status = _cached_grobid_agent_status()
         st.session_state["grobid_server_state"] = status.state
 
+        managed_sidecar = is_cloud_multiuser_mode() and not (
+            status.docker_available and config.LLM_BACKEND != "vertex"
+        )
+
+        if managed_sidecar:
+            if status.state == "RUNNING":
+                st.caption("🟢 All services online")
+            elif status.state == "STARTING":
+                st.caption("🟡 Reference parser starting…")
+            else:
+                st.warning("Reference parser unavailable — using built-in fallback.")
+            if st.button("Check service health", key="btn_check_grobid_cloud", use_container_width=True, help="Probe managed GROBID sidecar health"):
+                _clear_grobid_cache()
+                new_status = agent.check_status()
+                st.session_state["grobid_server_state"] = new_status.state
+                if new_status.is_alive:
+                    st.session_state["grobid_feedback"] = ("success", "All services are online.")
+                else:
+                    st.session_state["grobid_feedback"] = (
+                        "warning" if new_status.state == "STARTING" else "info",
+                        new_status.message or "GROBID sidecar is unavailable; using regex fallback.",
+                    )
+                st.rerun()
+            return
+
         if status.state == "RUNNING":
             st.success(f"🟢 **GROBID Status: Running**\n\n`{status.server_url}`")
         elif status.state == "STARTING":
@@ -101,22 +127,7 @@ def _render_grobid_controls():
                 "Reference extraction falls back to regex without metadata (authors, years, DOIs)."
             )
 
-        managed_sidecar = bool(os.environ.get("K_SERVICE")) and not status.docker_available
-
-        if managed_sidecar:
-            if st.button("🩺 Check GROBID Status", key="btn_check_grobid_cloud", use_container_width=True, help="Probe managed GROBID sidecar health"):
-                _clear_grobid_cache()
-                new_status = agent.check_status()
-                st.session_state["grobid_server_state"] = new_status.state
-                if new_status.is_alive:
-                    st.session_state["grobid_feedback"] = ("success", f"GROBID is active at {new_status.server_url}.")
-                else:
-                    st.session_state["grobid_feedback"] = (
-                        "warning" if new_status.state == "STARTING" else "info",
-                        new_status.message or "GROBID sidecar is unavailable; using regex fallback.",
-                    )
-                st.rerun()
-        elif status.is_alive:
+        if status.is_alive:
             c_stop, c_restart, c_chk = st.columns([3, 3, 2])
             if c_stop.button("⏹️ Stop", key="btn_stop_grobid", use_container_width=True, help="Stop GROBID server"):
                 with st.spinner("Stopping GROBID server..."):

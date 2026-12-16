@@ -16,6 +16,7 @@ Provides:
 import contextlib
 import errno
 import json
+import multiprocessing
 import os
 import threading
 import time
@@ -78,6 +79,7 @@ from research_assistant.shared.dedupe_sweep import run_sweep
 from research_assistant.shared.paper_index import (
     PaperEntry,
     PaperIndex,
+    download_manifests_lock,
     edit,
     normalise_arxiv,
     repoint_manifest,
@@ -94,6 +96,20 @@ INGEST_LOCK_PATH = os.path.join(DATA_DIR, "ingest.lock")
 
 # Re-entrant so a caller already inside ingest_pdfs() does not deadlock itself.
 _ingest_thread_lock = threading.RLock()
+_ingest_lock_depth: int = 0
+_ingest_lock_handle = None
+
+
+def _reset_ingest_lock_at_fork() -> None:
+    """Reset ingest lock state in forked child processes so they acquire independent locks."""
+    global _ingest_thread_lock, _ingest_lock_depth, _ingest_lock_handle
+    _ingest_thread_lock = threading.RLock()
+    _ingest_lock_depth = 0
+    _ingest_lock_handle = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_ingest_lock_at_fork)
 
 
 @contextlib.contextmanager
@@ -114,40 +130,61 @@ def _ingest_lock():
     processes sharing a DATA_DIR. On a platform without fcntl the in-process
     lock still applies.
     """
+    global _ingest_lock_depth, _ingest_lock_handle
     with _ingest_thread_lock:
-        if fcntl is None:
+        if _ingest_lock_depth == 0 and fcntl is not None:
+            lock_path = INGEST_LOCK_PATH
+            os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+            handle = open(lock_path, "w")
+            try:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    if exc.errno in _FLOCK_UNSUPPORTED_ERRNOS:
+                        # GCS FUSE / network mounts do not support POSIX flock; fall
+                        # back cleanly to the in-process _ingest_thread_lock.
+                        logger.debug(
+                            "flock unsupported on %s (%s); using in-process ingest lock only.",
+                            lock_path,
+                            exc,
+                        )
+                        try:
+                            handle.close()
+                        except OSError:
+                            pass
+                        handle = None
+                    else:
+                        # Parsing a batch takes minutes, so say why we are stopped
+                        # rather than letting the caller sit on a silent block.
+                        logger.info(
+                            "Another ingest holds %s — waiting for it to finish.",
+                            lock_path,
+                        )
+                        fcntl.flock(handle, fcntl.LOCK_EX)
+                _ingest_lock_handle = handle
+            except BaseException:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+                raise
+        _ingest_lock_depth += 1
+        try:
             yield
-            return
-        os.makedirs(os.path.dirname(INGEST_LOCK_PATH) or ".", exist_ok=True)
-        with open(INGEST_LOCK_PATH, "w") as handle:
-            flock_acquired = False
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                flock_acquired = True
-            except OSError as exc:
-                if exc.errno in _FLOCK_UNSUPPORTED_ERRNOS:
-                    # GCS FUSE / network mounts do not support POSIX flock; fall
-                    # back cleanly to the in-process _ingest_thread_lock.
-                    logger.debug(
-                        "flock unsupported on %s (%s); using in-process ingest lock only.",
-                        INGEST_LOCK_PATH,
-                        exc,
-                    )
-                else:
-                    # Parsing a batch takes minutes, so say why we are stopped
-                    # rather than letting the caller sit on a silent block.
-                    logger.info(
-                        "Another ingest holds %s — waiting for it to finish.",
-                        INGEST_LOCK_PATH,
-                    )
-                    fcntl.flock(handle, fcntl.LOCK_EX)
-                    flock_acquired = True
-            try:
-                yield
-            finally:
-                if flock_acquired:
+        finally:
+            _ingest_lock_depth -= 1
+            if _ingest_lock_depth <= 0:
+                _ingest_lock_depth = 0
+                handle = _ingest_lock_handle
+                _ingest_lock_handle = None
+                if handle is not None:
+                    if fcntl is not None:
+                        try:
+                            fcntl.flock(handle, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
                     try:
-                        fcntl.flock(handle, fcntl.LOCK_UN)
+                        handle.close()
                     except OSError:
                         pass
 
@@ -242,10 +279,15 @@ def upsert_summaries(per_doc_text: dict, per_doc_citation: dict) -> int:
             return doc, summary, None
         except Exception as e:
             # Fall back to the local Ollama model if the primary summary model fails
+            # (never in vertex mode or when CITATION_DISABLE_OLLAMA_FALLBACK=1).
+            fb_disabled = (
+                getattr(config, "LLM_BACKEND", "") == "vertex"
+                or os.environ.get("CITATION_DISABLE_OLLAMA_FALLBACK") == "1"
+            )
             fb_model = getattr(config, "SUMMARY_FALLBACK_MODEL", config.DEFAULT_OLLAMA_MODEL)
             fb_backend = getattr(config, "SUMMARY_FALLBACK_BACKEND", "ollama")
             is_same = (SUMMARY_MODEL or LLM_MODEL) == fb_model and (config.LLM_BACKEND == fb_backend)
-            if not is_same and not pipeline_status.is_cancel_requested():
+            if not fb_disabled and not is_same and not pipeline_status.is_cancel_requested():
                 logger.warning(
                     "Primary summary model (%s) failed on %s: %s. Falling back to %s (%s)...",
                     model_name, doc, e, fb_backend, fb_model,
@@ -289,8 +331,16 @@ def upsert_summaries(per_doc_text: dict, per_doc_citation: dict) -> int:
             else:
                 summaries.append((doc_id, summary_text))
     else:
+        active_job_id = getattr(pipeline_status._local, "current_job_id", None)
+
+        def _summarize_doc_with_ctx(doc):
+            if active_job_id:
+                with pipeline_status.job_status_context(active_job_id):
+                    return _summarize_doc(doc)
+            return _summarize_doc(doc)
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            fut_to_doc = {executor.submit(_summarize_doc, doc): doc for doc in to_summarize}
+            fut_to_doc = {executor.submit(_summarize_doc_with_ctx, doc): doc for doc in to_summarize}
             done_count = 0
             for fut in concurrent.futures.as_completed(fut_to_doc):
                 done_count += 1
@@ -627,6 +677,20 @@ def rebuild_bm25(full: bool = False):
 # ─── Unified batch ingestion ──────────────────────────────────────────────────
 
 
+def _make_process_pool(max_workers: int):
+    """Create a ProcessPoolExecutor using 'spawn' to avoid Linux fork deadlocks,
+    falling back when tests patch ProcessPoolExecutor with ThreadPoolExecutor.
+    """
+    executor_cls = concurrent.futures.ProcessPoolExecutor
+    try:
+        return executor_cls(
+            max_workers=max_workers,
+            mp_context=multiprocessing.get_context("spawn"),
+        )
+    except TypeError:
+        return executor_cls(max_workers=max_workers)
+
+
 def ingest_pdfs(
     pdfs,
     workers: int = 1,
@@ -643,12 +707,13 @@ def ingest_pdfs(
     downloaded.json), Agent 6 (one manually placed file) and the orchestrator
     (startup sync and the pulled_pdfs/ watcher).
 
-    Having one implementation matters because the check/mark bookkeeping has to
-    agree across callers. Processing is by far the most expensive step in the
-    pipeline — GROBID full text plus an image embedding per figure — so a
-    PDF that gets processed but never marked is re-processed in full on every
-    subsequent run, and one that gets marked but never checked is processed
-    twice in the same run.
+    Executes in three decoupled stages so multiple pipelines can parse PDFs in
+    parallel without holding _ingest_lock():
+      1. Stage 1 (inside _ingest_lock): path resolution, skip_ingested filter,
+         and pre-parse header duplicate check.
+      2. Stage 2 (outside _ingest_lock): Docling / GROBID / OCR PDF parsing.
+      3. Stage 3 (inside _ingest_lock): re-filter concurrently committed PDFs,
+         title+author duplicate drop, corpus upsert, manifest/index/BM25 commit.
 
     Args:
         pdfs:          Mapping of ``{pdf_path: citation_label}``, or an iterable
@@ -668,17 +733,418 @@ def ingest_pdfs(
     from research_assistant.shared.metrics import track_tool
 
     with track_tool("ingestion", "ingest_pdfs") as _metric_meta:
-        with _ingest_lock():
-            res = _ingest_pdfs_locked(
-                pdfs,
-                workers,
-                skip_ingested,
-                rebuild_index,
-                log_prefix,
-                require_grobid,
-                enable_ocr=enable_ocr,
-                ocr_engine=ocr_engine,
-            )
+        if not isinstance(pdfs, dict):
+            pdfs = {p: os.path.splitext(os.path.basename(p))[0] for p in pdfs}
+
+        res = {"processed": 0, "skipped": 0, "inserted": 0, "failed": [], "duplicates": []}
+        logger.info("%sIndex v%d.", log_prefix, INDEX_VERSION)
+
+        candidates: dict[str, str] = {}
+        pre_headers: dict[str, PaperHeader | None] = {}
+        pre_duplicates: list[dict] = []
+        standalone = False
+        early_exit = False
+
+        try:
+            # ── Stage 1: Pre-check inside _ingest_lock() ──────────────────────
+            with _ingest_lock():
+                for path, label in pdfs.items():
+                    resolved_path = path
+                    if not os.path.exists(resolved_path):
+                        for fallback_dir in (
+                            PULLED_PDFS_DIR,
+                            RAW_DIR,
+                            os.path.join(RAW_DIR, "processed"),
+                        ):
+                            cand = os.path.join(fallback_dir, os.path.basename(path))
+                            if os.path.exists(cand):
+                                resolved_path = cand
+                                break
+                    if os.path.exists(resolved_path):
+                        candidates[resolved_path] = label
+                    else:
+                        logger.warning("%sFile not found, skipping: %s", log_prefix, path)
+                        res["failed"].append(path)
+
+                if skip_ingested and candidates:
+                    already = get_ingested_documents()
+                    remaining = {p: l for p, l in candidates.items() if pdf_key(p) not in already}
+                    res["skipped"] = len(candidates) - len(remaining)
+                    if res["skipped"]:
+                        logger.info(
+                            "%sSkipping %d already-ingested PDF(s); %d to process.",
+                            log_prefix, res["skipped"], len(remaining),
+                        )
+                    candidates = remaining
+
+                if not candidates:
+                    logger.info("%sNothing to ingest.", log_prefix)
+                    if res["skipped"]:
+                        pipeline_status.add_event(
+                            f"ℹ️ All {res['skipped']} PDF(s) already indexed into corpus"
+                        )
+                        pipeline_status.update_progress(
+                            item_current=0,
+                            item_total=0,
+                            detail=f"All {res['skipped']} PDF(s) already ingested, skipping",
+                        )
+                    early_exit = True
+                else:
+                    standalone = not pipeline_status.get_status().get("active")
+                    if standalone:
+                        pipeline_status.set_status(
+                            active=True,
+                            stage="ingest_refs",
+                            stage_label="Ingesting and summarizing papers",
+                            current_step=5,
+                            total_steps=5,
+                            item_total=len(candidates),
+                            item_current=0,
+                            detail=f"Starting ingestion of {len(candidates)} PDF(s)",
+                        )
+
+                    if not is_grobid_alive():
+                        logger.warning(
+                            "%sGROBID is not reachable; skipping the pre-parse duplicate check.",
+                            log_prefix,
+                        )
+                    else:
+                        pre_res = _drop_duplicates_before_parse(candidates, log_prefix=log_prefix)
+                        if pre_res is None:
+                            pipeline_status.add_event("⏹️ Ingestion stopped by user")
+                            logger.info("%sIngestion stopped early by user request.", log_prefix)
+                            if standalone:
+                                pipeline_status.set_status(
+                                    active=False,
+                                    stage="idle",
+                                    stage_label="Idle",
+                                    detail="Ingestion cancelled",
+                                )
+                            early_exit = True
+                        else:
+                            kept_cands, pre_duplicates, pre_headers = pre_res
+                            n_dropped = len(pre_duplicates)
+                            n_total = len(candidates)
+                            cand_keys = {pdf_key(p) for p in candidates}
+                            n_batch = sum(1 for d in pre_duplicates if d["kept"] in cand_keys)
+                            n_store = n_dropped - n_batch
+                            n_unreadable = sum(
+                                1 for p in kept_cands
+                                if not pre_headers.get(p)
+                                or not pre_headers[p].title
+                                or not pre_headers[p].first_authors
+                            )
+                            logger.info(
+                                "%sPre-parse duplicate check: %d of %d PDF(s) dropped (%d match the store, %d within this batch); %d without a readable header will be parsed.",
+                                log_prefix,
+                                n_dropped,
+                                n_total,
+                                n_store,
+                                n_batch,
+                                n_unreadable,
+                            )
+                            candidates = kept_cands
+                            if not candidates:
+                                res["duplicates"] = pre_duplicates
+                                if standalone:
+                                    pipeline_status.set_status(
+                                        active=False,
+                                        stage="idle",
+                                        stage_label="Idle",
+                                        detail="Ingestion complete (all duplicates)",
+                                        last_completed_at=pipeline_status._now_iso(),
+                                        last_summary="+0 papers ingested",
+                                    )
+                                early_exit = True
+
+            if not early_exit:
+                # ── Stage 2: Parallel Parse OUTSIDE _ingest_lock() ────────────
+                corpus = []
+                scanned_or_empty = []
+                try:
+                    if workers <= 1:
+                        logger.info("%sProcessing %d PDF(s) sequentially…", log_prefix, len(candidates))
+                        for i, (path, label) in enumerate(candidates.items(), 1):
+                            if pipeline_status.is_cancel_requested():
+                                logger.info(
+                                    "%sIngestion stopped early by user request at PDF %d/%d",
+                                    log_prefix, i, len(candidates),
+                                )
+                                pipeline_status.add_event(
+                                    f"⏹️ Ingestion stopped by user ({i-1}/{len(candidates)} processed)"
+                                )
+                                break
+                            name = os.path.basename(path)
+                            pipeline_status.update_progress(
+                                item_current=i,
+                                item_total=len(candidates),
+                                current_item_name=label or name,
+                                detail=f"Parsing PDF [{i}/{len(candidates)}]: {name}",
+                            )
+                            logger.info("%s[%d/%d] %s", log_prefix, i, len(candidates), name)
+                            try:
+                                entries = process_pdf(
+                                    path,
+                                    label,
+                                    enable_ocr=enable_ocr,
+                                    ocr_engine=ocr_engine,
+                                )
+                                if not entries:
+                                    scanned_or_empty.append(name)
+                                corpus.extend(entries)
+                            except Exception as e:
+                                if pipeline_status.is_cancellation(e):
+                                    raise
+                                logger.error("%sFailed to parse %s: %s", log_prefix, path, e)
+                                res["failed"].append(path)
+                    else:
+                        logger.info(
+                            "%sProcessing %d PDF(s) with %d workers…",
+                            log_prefix, len(candidates), workers,
+                        )
+                        with _make_process_pool(workers) as executor:
+                            futures = {
+                                executor.submit(
+                                    process_pdf,
+                                    path,
+                                    label,
+                                    None,
+                                    enable_ocr,
+                                    ocr_engine,
+                                ): (path, label)
+                                for path, label in candidates.items()
+                            }
+                            completed_count = 0
+                            for future in concurrent.futures.as_completed(futures):
+                                if pipeline_status.is_cancel_requested():
+                                    logger.info(
+                                        "%sIngestion stopped early by user request (cancelling pending jobs)",
+                                        log_prefix,
+                                    )
+                                    for f in futures:
+                                        f.cancel()
+                                    pipeline_status.add_event(
+                                        f"⏹️ Ingestion stopped by user ({completed_count}/{len(candidates)} processed)"
+                                    )
+                                    break
+                                path, label = futures[future]
+                                name = os.path.basename(path)
+                                completed_count += 1
+                                pipeline_status.update_progress(
+                                    item_current=completed_count,
+                                    item_total=len(candidates),
+                                    current_item_name=label or name,
+                                    detail=f"Parsed [{completed_count}/{len(candidates)}]: {name}",
+                                )
+                                try:
+                                    entries = future.result()
+                                    if not entries:
+                                        scanned_or_empty.append(name)
+                                    corpus.extend(entries)
+                                except Exception as e:
+                                    logger.error("%sWorker failed on %s: %s", log_prefix, path, e)
+                                    res["failed"].append(path)
+                finally:
+                    docling_extract.release_converters()
+
+                # ── Stage 3: Atomic Commit INSIDE _ingest_lock() ──────────────
+                with _ingest_lock():
+                    if skip_ingested and candidates:
+                        failed_paths_stage2 = set(res["failed"])
+                        already = get_ingested_documents()
+                        newly_already = {
+                            p for p in candidates
+                            if p not in failed_paths_stage2 and pdf_key(p) in already
+                        }
+                        if newly_already:
+                            skipped_doc_keys = {pdf_key(p) for p in newly_already}
+                            res["skipped"] += len(newly_already)
+                            candidates = {
+                                p: l for p, l in candidates.items() if p not in newly_already
+                            }
+                            corpus = [
+                                e for e in corpus if e.get("document") not in skipped_doc_keys
+                            ]
+                            logger.info(
+                                "%sSkipping %d PDF(s) committed concurrently during parsing; %d remaining.",
+                                log_prefix, len(newly_already), len(candidates),
+                            )
+
+                    if not candidates:
+                        res["processed"] = 0
+                        res["duplicates"] = pre_duplicates
+                        if standalone:
+                            pipeline_status.set_status(
+                                active=False,
+                                stage="idle",
+                                stage_label="Idle",
+                                detail="All PDFs already ingested",
+                                last_completed_at=pipeline_status._now_iso(),
+                                last_summary="+0 papers ingested",
+                            )
+                    else:
+                        res["processed"] = len(candidates)
+                        res["scanned_or_empty"] = scanned_or_empty
+
+                        if require_grobid:
+                            fell_back = {
+                                e["document"]
+                                for e in corpus
+                                if e.get("extraction") == "pymupdf" and e.get("document")
+                            }
+                            corpus = [e for e in corpus if e.get("document") not in fell_back]
+                            res["fell_back"] = sorted(fell_back)
+                            res["failed"].extend(
+                                p for p in candidates if pdf_key(p) in fell_back and p not in res["failed"]
+                            )
+                            res["processed"] = len(candidates) - len(fell_back)
+                            if fell_back:
+                                logger.warning(
+                                    "%s%d document(s) could not be read by GROBID and were not stored: %s",
+                                    log_prefix, len(fell_back), ", ".join(sorted(fell_back)[:5]),
+                                )
+
+                        from research_assistant.shared.ingest_v2 import EXTRACTION_MODES_V2 as modes
+
+                        mode_aliases = {"docling_cached": "docling", "docling_ocr": "ocr"}
+                        by_mode = {mode: set() for mode in modes}
+                        for entry in corpus:
+                            raw_mode = entry.get("extraction")
+                            docs = by_mode.get(mode_aliases.get(raw_mode, raw_mode))
+                            if docs is not None and entry.get("document"):
+                                docs.add(entry["document"])
+                        res["extraction"] = {mode: len(docs) for mode, docs in by_mode.items()}
+                        res["figure_images"] = sum(
+                            1 for e in corpus if e.get("type") == "figure_image"
+                        )
+
+                        if by_mode.get("ocr"):
+                            logger.info(
+                                "%s%d of %d document(s) extracted via OCR (%s).",
+                                log_prefix,
+                                len(by_mode["ocr"]),
+                                res["processed"],
+                                ocr_engine or "easyocr",
+                            )
+
+                        if by_mode["pymupdf"]:
+                            logger.warning(
+                                "%s%d of %d document(s) fell back to PyMuPDF extraction — no sections, "
+                                "captions or figures for them, and the bibliography may be in the text. "
+                                "Check GROBID at the configured GROBID_SERVER.",
+                                log_prefix, len(by_mode["pymupdf"]), res["processed"],
+                            )
+
+                        failed_set = set(res["failed"])
+                        valid_candidates = {p: l for p, l in candidates.items() if p not in failed_set}
+                        res["processed"] = len(valid_candidates)
+                        kept_candidates, corpus, duplicates, kept_headers = _drop_title_duplicates(
+                            valid_candidates, corpus, log_prefix=log_prefix, headers=pre_headers
+                        )
+                        candidates = kept_candidates
+                        res["duplicates"] = pre_duplicates + duplicates
+
+                        if corpus:
+                            last_summary_run.update(
+                                attempted=0, made=0, failed=0, error="", failed_docs=[]
+                            )
+                            res["inserted"] = upsert_corpus(corpus)
+                            res["summaries"] = dict(last_summary_run)
+                            logger.info("%sInserted %d new chunk(s).", log_prefix, res["inserted"])
+                        else:
+                            logger.info("%sNo content extracted from the processed PDF(s).", log_prefix)
+
+                        failed_paths = set(res["failed"])
+                        failed_summary_docs = set(last_summary_run.get("failed_docs", []))
+                        if last_summary_run.get("failed", 0) > 0 and not failed_summary_docs:
+                            failed_summary_docs = {
+                                entry.get("document") for entry in corpus if entry.get("document")
+                            }
+                        if failed_summary_docs:
+                            logger.warning(
+                                "Excluding %d paper(s) from manifest because summary generation failed or was cancelled.",
+                                len(failed_summary_docs),
+                            )
+                        if pipeline_status.is_cancel_requested():
+                            docs_in_corpus = {
+                                entry.get("document") for entry in corpus if entry.get("document")
+                            }
+                            marked = [
+                                path for path in candidates
+                                if path not in failed_paths
+                                and pdf_key(path) in docs_in_corpus
+                                and pdf_key(path) not in failed_summary_docs
+                            ]
+                        else:
+                            marked = [
+                                path for path in candidates
+                                if path not in failed_paths
+                                and pdf_key(path) not in failed_summary_docs
+                            ]
+                        if marked:
+                            manifest.add_many(pdf_key(path) for path in marked)
+                            _add_ingested_to_paper_index(marked, kept_headers)
+
+                        if pipeline_status.is_cancel_requested():
+                            logger.info("%sIngestion stopped early by user request.", log_prefix)
+                            if standalone:
+                                pipeline_status.set_status(
+                                    active=False,
+                                    stage="idle",
+                                    stage_label="Idle",
+                                    detail="Ingestion cancelled",
+                                )
+                        else:
+                            if rebuild_index and res["inserted"]:
+                                rebuild_bm25()
+
+                            try:
+                                store_client = open_store()
+                                col = store_client.get_collection(COLLECTION_NAME)
+                                if hasattr(col, "compact_if_fragmented"):
+                                    col.compact_if_fragmented()
+                            except Exception as exc:
+                                logger.debug("Post-batch optimization notice: %s", exc)
+
+                            pipeline_status.add_event(
+                                f"✅ Ingested {res['processed']} PDFs ({res['inserted']} chunks)"
+                            )
+                            pipeline_status.update_progress(
+                                item_current=len(candidates),
+                                item_total=len(candidates),
+                                detail=f"Ingestion batch complete: {res['processed']} processed, {res['inserted']} chunks inserted",
+                            )
+                            if standalone:
+                                pipeline_status.set_status(
+                                    active=False,
+                                    stage="idle",
+                                    stage_label="Idle",
+                                    detail="Ingestion complete",
+                                    last_completed_at=pipeline_status._now_iso(),
+                                    last_summary=f"+{res['processed']} papers ingested",
+                                )
+        except BaseException as exc:
+            if standalone:
+                if pipeline_status.is_cancellation(exc):
+                    pipeline_status.add_event("⚠️ Ingestion cancelled (session reloaded or stopped)")
+                    pipeline_status.set_status(
+                        active=False,
+                        stage="idle",
+                        stage_label="Idle",
+                        detail="Ingestion cancelled",
+                    )
+                else:
+                    detail_str = pipeline_status.format_exception_detail(exc)
+                    logger.exception("Ingestion failed: %s", exc)
+                    pipeline_status.add_event(f"❌ Ingestion failed: {detail_str}")
+                    pipeline_status.set_status(
+                        active=False,
+                        stage="idle",
+                        stage_label="Idle",
+                        detail=f"Ingestion failed: {detail_str}",
+                    )
+            raise
+
         try:
             run_sweep()
         except Exception as exc:
@@ -903,14 +1369,15 @@ def _add_ingested_to_paper_index(
 ) -> None:
     """Add successfully marked paths to paper index."""
     downloaded_records = {}
-    if os.path.isfile(DOWNLOADED_JSON_PATH):
-        try:
-            with open(DOWNLOADED_JSON_PATH, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-                if isinstance(data, dict):
-                    downloaded_records = data
-        except Exception as exc:
-            logger.debug("Failed reading downloaded.json: %s", exc)
+    with download_manifests_lock():
+        if os.path.isfile(DOWNLOADED_JSON_PATH):
+            try:
+                with open(DOWNLOADED_JSON_PATH, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                    if isinstance(data, dict):
+                        downloaded_records = data
+            except Exception as exc:
+                logger.debug("Failed reading downloaded.json: %s", exc)
 
     by_basename = {}
     for rec in downloaded_records.values():
@@ -1197,8 +1664,11 @@ def _ingest_pdfs_locked(
                 log_prefix, len(by_mode["pymupdf"]), result["processed"],
             )
 
+        failed_set = set(result["failed"])
+        valid_candidates = {p: l for p, l in candidates.items() if p not in failed_set}
+        result["processed"] = len(valid_candidates)
         kept_candidates, corpus, duplicates, kept_headers = _drop_title_duplicates(
-            candidates, corpus, log_prefix=log_prefix, headers=pre_headers
+            valid_candidates, corpus, log_prefix=log_prefix, headers=pre_headers
         )
         candidates = kept_candidates
         result["duplicates"] = pre_duplicates + duplicates

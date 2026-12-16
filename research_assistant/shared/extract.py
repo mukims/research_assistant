@@ -21,6 +21,7 @@ from lxml import etree
 
 from research_assistant import config
 from research_assistant.config import GROBID_SERVER, GROBID_TEI_DIR, GROBID_FULLTEXT_TIMEOUT
+from research_assistant.shared.atomic import atomic_write
 from research_assistant.shared.log import get_logger
 from research_assistant.shared.tokenize import normalize
 
@@ -470,8 +471,7 @@ def extract(
     else:
         try:
             xml = grobid_fulltext(pdf_path)
-            os.makedirs(GROBID_TEI_DIR, exist_ok=True)
-            with open(cache, "wb") as f:
+            with atomic_write(cache, binary=True) as f:
                 f.write(xml)
         except Exception as exc:                # noqa: BLE001 — any failure is a fallback
             logger.warning("GROBID full-text failed for %s (%s) — falling back to PyMuPDF.",

@@ -1,20 +1,18 @@
-# 🤖 Marvin the Citebot — Complete User Guide
+# Marvin — User Guide
 
-Welcome to **Marvin the Citebot**, your autonomous academic research assistant.
+Welcome to **Marvin**, your academic research workspace.
 
-This system builds and searches an evidence-grounded academic literature corpus, automatically cites scientific manuscripts, verifies citations against full-text source papers with an explicit rubric, and facilitates interactive literature brainstorming.
+This system builds and searches an evidence-grounded academic literature library, cites scientific manuscripts, verifies citations side-by-side against full-text source papers, and supports interactive literature exploration.
 
 ---
 
-## 🧭 Interface Overview (The 7 Tabs)
+## Interface Overview
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│                                                  🤖 Marvin the Citebot                                                          │
+│                                                          Marvin                                                                 │
 │                                                                                                                                 │
-│ [Tab 1: Citation auditor] [Tab 2: Cite draft] [Tab 3: Idea] [Tab 4: Chat] [Tab 5: Corpus] [Tab 6: Labs] [Tab 7: Help]          │
-│ Audit in-text citations   Batch-cite & audit  Discover &    Interactive   Batch library   Planner &       Manual &             │
-│ against open-access PDFs  manuscript          synthesize    studio        bulk ingestion  transfer (exp.) FAQ                 │
+│ [Audit paper] [Cite draft] [Explore topic] [Research chat] [Library] [Performance] [Guide & Labs]                              │
 └─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 

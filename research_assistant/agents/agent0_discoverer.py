@@ -17,15 +17,24 @@ seed paper itself is indexed, not only the papers it cites.
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
+import tempfile
+import threading
 import time
 from typing import Any, Callable, Optional
 import uuid
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore
 
 import requests
 
@@ -94,6 +103,139 @@ def chat(*args, **kwargs):
 
 logger = get_logger("agent0")
 DISCOVERY_TRACES_PATH = os.path.join(DATA_DIR, "discovery_traces.json")
+
+_FLOCK_UNSUPPORTED_ERRNOS = frozenset(
+    e for e in (
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOSYS", None),
+        getattr(errno, "EINVAL", None),
+    )
+    if e is not None
+)
+
+_LOCK_MUTEX = threading.Lock()
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+_PATH_DEPTHS: dict[str, int] = {}
+_PATH_HANDLES: dict[str, Any] = {}
+
+
+def _get_path_lock(canonical_path: str) -> threading.RLock:
+    with _LOCK_MUTEX:
+        if canonical_path not in _PATH_LOCKS:
+            _PATH_LOCKS[canonical_path] = threading.RLock()
+        return _PATH_LOCKS[canonical_path]
+
+
+def _reset_locks_at_fork() -> None:
+    with _LOCK_MUTEX:
+        _PATH_LOCKS.clear()
+        _PATH_DEPTHS.clear()
+        _PATH_HANDLES.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_locks_at_fork)
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: str):
+    """Per-canonical-path re-entrant thread + flock lock."""
+    canonical_lock = os.path.realpath(os.path.abspath(lock_path))
+    t_lock = _get_path_lock(canonical_lock)
+
+    with t_lock:
+        with _LOCK_MUTEX:
+            depth = _PATH_DEPTHS.get(canonical_lock, 0)
+            if depth == 0:
+                os.makedirs(os.path.dirname(canonical_lock) or ".", exist_ok=True)
+                if fcntl is not None:
+                    handle = None
+                    try:
+                        handle = open(canonical_lock, "a")
+                        fcntl.flock(handle, fcntl.LOCK_EX)
+                        _PATH_HANDLES[canonical_lock] = handle
+                    except OSError as exc:
+                        if handle is not None:
+                            try:
+                                handle.close()
+                            except OSError:
+                                pass
+                        _PATH_HANDLES.pop(canonical_lock, None)
+                        if exc.errno in _FLOCK_UNSUPPORTED_ERRNOS:
+                            logger.debug(
+                                "flock unsupported on %s (%s); using in-process lock only.",
+                                canonical_lock,
+                                exc,
+                            )
+                        else:
+                            raise
+                    except BaseException:
+                        if handle is not None:
+                            try:
+                                handle.close()
+                            except OSError:
+                                pass
+                        _PATH_HANDLES.pop(canonical_lock, None)
+                        raise
+            _PATH_DEPTHS[canonical_lock] = depth + 1
+
+        try:
+            yield
+        finally:
+            with _LOCK_MUTEX:
+                cur_depth = _PATH_DEPTHS.get(canonical_lock, 1) - 1
+                if cur_depth <= 0:
+                    _PATH_DEPTHS.pop(canonical_lock, None)
+                    handle = _PATH_HANDLES.pop(canonical_lock, None)
+                    if handle is not None:
+                        if fcntl is not None:
+                            try:
+                                fcntl.flock(handle, fcntl.LOCK_UN)
+                            except OSError:
+                                pass
+                        try:
+                            handle.close()
+                        except OSError:
+                            pass
+                else:
+                    _PATH_DEPTHS[canonical_lock] = cur_depth
+
+
+def _discovery_traces_lock_path() -> str:
+    return os.path.join(
+        os.path.dirname(os.path.abspath(DISCOVERY_TRACES_PATH)) or ".",
+        "discovery_traces.lock",
+    )
+
+
+def _seed_papers_lock_path() -> str:
+    return os.path.join(
+        os.path.dirname(os.path.abspath(SEED_PAPERS_PATH)) or ".",
+        "seed_papers.lock",
+    )
+
+
+def _atomic_copyfile(src: str, dest: str) -> None:
+    dest_dir = os.path.dirname(os.path.abspath(dest)) or "."
+    os.makedirs(dest_dir, exist_ok=True)
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            dir=dest_dir,
+            prefix=f".{os.path.basename(dest)}.",
+            suffix=".part",
+        )
+        os.close(fd)
+        shutil.copyfile(src, tmp_path)
+        os.replace(tmp_path, dest)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 # ─── Provider searches ───────────────────────────────────────────────────────
@@ -389,12 +531,15 @@ def _load_discovery_traces() -> dict[str, Any]:
 
 
 def _save_discovery_trace(query: str, trace: dict[str, Any]) -> None:
-    traces = _load_discovery_traces()
-    traces[query] = trace
-    try:
-        atomic_write_json(DISCOVERY_TRACES_PATH, traces, ensure_ascii=False)
-    except Exception as exc:
-        logger.warning("Could not persist discovery trace to %s: %s", DISCOVERY_TRACES_PATH, exc)
+    with _file_lock(_discovery_traces_lock_path()):
+        traces = _load_discovery_traces()
+        if not isinstance(traces, dict):
+            traces = {}
+        traces[query] = trace
+        try:
+            atomic_write_json(DISCOVERY_TRACES_PATH, traces, ensure_ascii=False)
+        except Exception as exc:
+            logger.warning("Could not persist discovery trace to %s: %s", DISCOVERY_TRACES_PATH, exc)
 
 
 def get_discovery_trace(query: str) -> dict[str, Any] | None:
@@ -1357,13 +1502,20 @@ def iterative_search(
     rate_limit_counts: dict[str, int] = {}
     rate_limited_providers: set[str] = set()
 
-    def _call_provider(pname: str, p_func: Callable, q: str) -> tuple[str, list[dict[str, Any]] | None, float, Exception | None]:
-        t_prov_start = time.time()
-        try:
-            res = p_func(q, limit)
-            return pname, list(res or []), round((time.time() - t_prov_start) * 1000, 1), None
-        except Exception as exc:
-            return pname, None, round((time.time() - t_prov_start) * 1000, 1), exc
+    def _call_provider(
+        pname: str,
+        p_func: Callable,
+        q: str,
+        job_id: str | None = None,
+    ) -> tuple[str, list[dict[str, Any]] | None, float, Exception | None]:
+        ctx = pipeline_status.job_status_context(job_id) if job_id else contextlib.nullcontext()
+        with ctx:
+            t_prov_start = time.time()
+            try:
+                res = p_func(q, limit)
+                return pname, list(res or []), round((time.time() - t_prov_start) * 1000, 1), None
+            except Exception as exc:
+                return pname, None, round((time.time() - t_prov_start) * 1000, 1), exc
 
     def _run_iteration(iter_idx: int, query: str, stage_name: str, query_source: str, rationale: str, gap_analysis: str | None = None):
         executed_queries.append(query)
@@ -1398,15 +1550,19 @@ def iterative_search(
             runnable.append((pname, p_func))
 
         outcomes: dict[str, tuple[list[dict[str, Any]] | None, float, Exception | None]] = {}
+        active_job_id = getattr(pipeline_status._local, "current_job_id", None)
         if len(runnable) > 1:
             with ThreadPoolExecutor(max_workers=len(runnable)) as executor:
-                futures = [executor.submit(_call_provider, pname, p_func, query) for pname, p_func in runnable]
+                futures = [
+                    executor.submit(_call_provider, pname, p_func, query, active_job_id)
+                    for pname, p_func in runnable
+                ]
                 for fut in futures:
                     pname, results, latency, exc = fut.result()
                     outcomes[pname] = (results, latency, exc)
         elif len(runnable) == 1:
             pname, p_func = runnable[0]
-            _, results, latency, exc = _call_provider(pname, p_func, query)
+            _, results, latency, exc = _call_provider(pname, p_func, query, active_job_id)
             outcomes[pname] = (results, latency, exc)
 
         # Merge results deterministically in active_providers order on the main thread
@@ -2107,7 +2263,7 @@ def download_seeds_cascade(
             if hit and os.path.isfile(hit.path):
                 logger.info("Candidate #%d [%s] already in corpus: %s", rank_idx, key, hit.path)
                 if not os.path.exists(dest) and os.path.abspath(hit.path) != abs_dest:
-                    shutil.copyfile(hit.path, dest)
+                    _atomic_copyfile(hit.path, dest)
                 _record_success("in_corpus")
                 continue
 
@@ -2217,9 +2373,15 @@ def _load_seeds():
 
 
 def _save_seeds(seeds):
-    """Atomic: _load_seeds() treats an unparseable manifest as empty, so a
-    truncated write silently forgets every paper already seeded."""
-    atomic_write_json(SEED_PAPERS_PATH, seeds, ensure_ascii=False)
+    """Atomic locked read-merge-write so concurrent pipelines never clobber sibling seeds."""
+    with _file_lock(_seed_papers_lock_path()):
+        existing = _load_seeds()
+        if isinstance(existing, dict) and isinstance(seeds, dict):
+            merged = dict(existing)
+            merged.update(seeds)
+        else:
+            merged = seeds
+        atomic_write_json(SEED_PAPERS_PATH, merged, ensure_ascii=False)
 
 
 def get_seed(query):
@@ -2270,7 +2432,7 @@ def _download_and_record(query, key, pdf_url, seeds, force, arxiv_id=None, sourc
     if hit and os.path.isfile(hit.path):
         logger.info("PDF already in corpus: %s", hit.path)
         if not os.path.exists(dest) and os.path.abspath(hit.path) != os.path.abspath(dest):
-            shutil.copyfile(hit.path, dest)
+            _atomic_copyfile(hit.path, dest)
         record_path = dest
     elif os.path.exists(dest) and not force:
         logger.info("PDF already on disk: %s", os.path.basename(dest))
@@ -2283,7 +2445,7 @@ def _download_and_record(query, key, pdf_url, seeds, force, arxiv_id=None, sourc
         logger.info("Saved -> %s", os.path.basename(dest))
         record_path = dest
 
-    seeds[query] = SeedPaper(
+    entry = SeedPaper(
         key=key,
         url=pdf_url,
         path=record_path,
@@ -2291,7 +2453,9 @@ def _download_and_record(query, key, pdf_url, seeds, force, arxiv_id=None, sourc
         arxiv_id=arxiv_id,
         source=source,
     ).to_dict()
-    _save_seeds(seeds)
+    if isinstance(seeds, dict):
+        seeds[query] = entry
+    _save_seeds({query: entry})
     return record_path
 
 
@@ -2387,34 +2551,34 @@ def discover_from_file(
     if os.path.exists(dest) and not force:
         logger.info("PDF already on disk in RAW_DIR: %s", os.path.basename(dest))
     else:
-        tmp_path = dest + ".part"
+        dest_dir = os.path.dirname(os.path.abspath(dest)) or "."
+        os.makedirs(dest_dir, exist_ok=True)
+        tmp_path = None
         try:
-            with open(tmp_path, "wb") as f:
+            fd, tmp_path = tempfile.mkstemp(
+                dir=dest_dir,
+                prefix=f".{os.path.basename(dest)}.",
+                suffix=".part",
+            )
+            with os.fdopen(fd, "wb") as f:
                 f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp_path, dest)
         except OSError as exc:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
             logger.error("Failed writing seed PDF to %s: %s", dest, exc)
             return None
         logger.info("Saved seed PDF -> %s", os.path.basename(dest))
 
-    seeds = _load_seeds()
     supplied_query = (query or "").strip()
     effective_query = supplied_query or title or clean_stem or "Uploaded seed paper"
 
-    # The manifest is keyed by query, which is the right identity when the
-    # caller supplied one — discover() and discover_from_url() both rely on
-    # seeds[query] to answer "have I already seeded this query?". But an
-    # *inferred* query is derived from the paper's title or filename stem, and
-    # two different papers can infer the same string. Keying on it would drop
-    # the earlier paper's record while leaving its PDF in RAW_DIR, so the file
-    # would still be extracted and ingested with no seed record to point at.
-    # The paper's own key is unique, so it disambiguates.
-    if not supplied_query:
-        clash = seeds.get(effective_query)
-        if clash and clash.get("key") != key:
-            effective_query = f"{effective_query} [{key}]"
-
-    seeds[effective_query] = SeedPaper(
+    entry = SeedPaper(
         key=key,
         path=dest,
         fetched_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -2423,7 +2587,14 @@ def discover_from_file(
         doi=doi,
         arxiv_id=arxiv_id,
     ).to_dict()
-    _save_seeds(seeds)
+
+    with _file_lock(_seed_papers_lock_path()):
+        seeds = _load_seeds()
+        if not supplied_query:
+            clash = seeds.get(effective_query) if isinstance(seeds, dict) else None
+            if isinstance(clash, dict) and clash.get("key") != key:
+                effective_query = f"{effective_query} [{key}]"
+        _save_seeds({effective_query: entry})
 
     return dest
 
@@ -2537,7 +2708,7 @@ def _discover_core(
             for s_cand, s_key, s_dest in downloaded_seeds[1:]
         ]
     seeds[clean_query] = seed_entry
-    _save_seeds(seeds)
+    _save_seeds({clean_query: seed_entry})
 
     selected_seed_records = [
         {

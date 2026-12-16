@@ -61,11 +61,13 @@ class MockStreamlitSession:
         self.button_calls = []
         self.columns_calls = []
         self.tabs_calls = []
+        self.selectbox_calls = []
         self.expander_calls = []
         self.containers = []
         self.statuses = []
         self.rerun_count = 0
         self.file_uploader_return_values = {}
+        self.selectbox_return_values = {}
 
     def container(self, border=None):
         c = MockUIContextManager("container")
@@ -133,6 +135,13 @@ class MockStreamlitSession:
     def button(self, label, key=None, type="secondary"):
         self.button_calls.append({"label": label, "key": key, "type": type})
         return False
+
+    def selectbox(self, label, options=(), index=0, key=None, **kwargs):
+        opts = list(options)
+        self.selectbox_calls.append({"label": label, "options": opts, "index": index, "key": key})
+        if key in self.selectbox_return_values:
+            return self.selectbox_return_values[key]
+        return opts[index] if opts else None
 
     def rerun(self):
         self.rerun_count += 1
@@ -234,40 +243,27 @@ class TestStreamlitUIStress(unittest.TestCase):
         final = {"citation_audit": audit, "seed_path": "/fake/seed_paper.pdf"}
         ui_audit._render_seed_citation_audit(final)
 
-        # 1. Check metric row
-        metric_col_group = [c for c in self.mock_st.columns_calls if c["spec"] == 6]
-        self.assertEqual(len(metric_col_group), 1, "st.columns(6) must be called once")
-        cols = metric_col_group[0]["cols"]
+        # 1. Zero summary metric boxes must be rendered
+        all_metrics = [m for cg in self.mock_st.columns_calls for col in cg["cols"] for m in col.metrics]
+        self.assertEqual(all_metrics, [], "Citation audit must not render st.metric number tiles")
+        self.assertEqual(len(self.mock_st.tabs_calls), 0, "Count-suffixed sub-tabs replaced by filter dropdown")
 
-        self.assertEqual(cols[0].metrics[0], {"label": "Citations Found", "value": 3, "delta": None})
-        self.assertEqual(cols[1].metrics[0], {"label": "Supports 🟢", "value": 1, "delta": None})
-        self.assertEqual(cols[2].metrics[0], {"label": "Partially 🟡", "value": 1, "delta": None})
-        self.assertEqual(cols[3].metrics[0], {"label": "Need Review 🔴", "value": 0, "delta": None})
-        self.assertEqual(cols[4].metrics[0], {"label": "Deferred (Pending) ⏳", "value": 0, "delta": None})
-        self.assertEqual(cols[5].metrics[0], {"label": "Paywalled / Unchecked ⚪", "value": 1, "delta": None})
+        # 2. Check plain-English takeaway + filter selectbox
+        self.assertEqual(len(self.mock_st.selectbox_calls), 1)
+        self.assertEqual(self.mock_st.selectbox_calls[0]["label"], "Filter citations")
+        self.assertEqual(
+            self.mock_st.selectbox_calls[0]["options"],
+            [
+                "Verified & supported",
+                "Missing PDFs — upload to verify",
+                "All citations",
+            ],
+        )
+        joined_md = "\n".join(self.mock_st.markdown_calls)
+        self.assertIn("open-access citations match the cited literature", joined_md)
+        self.assertIn("Novoselov et al. observed ballistic transport in graphene.", joined_md)
 
-        # 2. Check tabs construction
-        self.assertEqual(len(self.mock_st.tabs_calls), 1, "st.tabs must be called once")
-        tab_names = self.mock_st.tabs_calls[0]["names"]
-        expected_tabs = [
-            "Supported (2)",
-            "Need Review (0)",
-            "⏸ In Corpus, Not Judged (0)",
-            "🔧 Not a Claim (0)",
-            "⏳ Pending Evidence (Deferred) (0)",
-            "All Citations (3)",
-        ]
-        self.assertEqual(tab_names, expected_tabs)
-
-        # 3. Check tab_deferred zero-count banner
-        deferred_infos = [
-            i for i in self.mock_st.info_calls
-            if "No citations currently deferred" in i["text"]
-        ]
-        self.assertEqual(len(deferred_infos), 1, "Must show zero-deferred info banner")
-        self.assertEqual(deferred_infos[0]["icon"], "✅")
-
-        # 4. Check no file uploader was rendered
+        # 3. Check no file uploader was rendered when deferred=0
         self.assertEqual(len(self.mock_st.file_uploader_calls), 0, "No file uploaders should be rendered when deferred=0")
 
     def test_render_audit_multiple_deferred_citations_multiple_missing_papers(self):
@@ -355,29 +351,17 @@ class TestStreamlitUIStress(unittest.TestCase):
         final = {"citation_audit": audit, "seed_path": "/workspace/seeds/quantum_seed.pdf"}
         ui_audit._render_seed_citation_audit(final)
 
-        # 1. Metrics check
-        metric_col_group = [c for c in self.mock_st.columns_calls if c["spec"] == 6]
-        self.assertEqual(len(metric_col_group), 1)
-        cols = metric_col_group[0]["cols"]
-        self.assertEqual(cols[4].metrics[0], {"label": "Deferred (Pending) ⏳", "value": 4, "delta": None})
+        # 1. Zero metric boxes; filter dropdown defaults straight to Missing PDFs
+        all_metrics = [m for cg in self.mock_st.columns_calls for col in cg["cols"] for m in col.metrics]
+        self.assertEqual(all_metrics, [])
+        self.assertEqual(len(self.mock_st.selectbox_calls), 1)
+        self.assertEqual(self.mock_st.selectbox_calls[0]["options"], ["Missing PDFs — upload to verify"])
 
-        # 2. Tabs check
-        tab_names = self.mock_st.tabs_calls[0]["names"]
-        self.assertEqual(
-            tab_names,
-            ["Supported (0)", "Need Review (0)", "⏸ In Corpus, Not Judged (0)", "🔧 Not a Claim (0)", "⏳ Pending Evidence (Deferred) (4)", "All Citations (4)"],
-        )
+        # 2. Takeaway sentence prompts uploading missing PDFs
+        md_text = "\n".join(self.mock_st.markdown_calls)
+        self.assertIn("upload missing reference PDFs below", md_text)
 
-        # 3. tab_deferred warning banner
-        deferred_warnings = [
-            w for w in self.mock_st.warning_calls
-            if "More than 50% are missing from the corpus" in w["text"]
-            or "Evaluation Deferred" in w["text"]
-        ]
-        self.assertTrue(len(deferred_warnings) >= 1, "Must show deferred warning banner in tab_deferred")
-        self.assertEqual(deferred_warnings[0]["icon"], "⏳")
-
-        # 4. Actionable cards and file uploaders for missing papers
+        # 3. Actionable cards and file uploaders for missing papers
         # There are 2 unique missing papers: b10 and b11
         uploaders = self.mock_st.file_uploader_calls
         self.assertEqual(len(uploaders), 2, "Must render exactly 2 file uploaders for 2 missing papers")
@@ -387,14 +371,14 @@ class TestStreamlitUIStress(unittest.TestCase):
         self.assertIsNotNone(p1_uploader, "Uploader for missing paper b10 must exist with sanitized key")
         self.assertIsNotNone(p2_uploader, "Uploader for missing paper b11 must exist with sanitized key")
 
-        # 5. Missing paper card metadata rendered in markdown
-        md_text = "\n".join(self.mock_st.markdown_calls)
-        self.assertIn("Advances in Quantum Sensors", md_text)
-        self.assertIn("Cryogenic Optical Resonators", md_text)
-        self.assertIn("A. Aspect, B. Bell, C. Clauser et al.", md_text)
-        self.assertIn("10.1038/s41586-022-0001", md_text)
+        # 4. Missing paper card metadata rendered in markdown / captions
+        all_text = "\n".join(self.mock_st.markdown_calls + self.mock_st.caption_calls)
+        self.assertIn("Advances in Quantum Sensors", all_text)
+        self.assertIn("Cryogenic Optical Resonators", all_text)
+        self.assertIn("A. Aspect, B. Bell, C. Clauser et al.", all_text)
+        self.assertIn("10.1038/s41586-022-0001", all_text)
 
-        # 6. Dependent statements expander
+        # 5. Dependent statements expander
         expander_labels = self.mock_st.expander_calls
         p1_expander = any("Dependent Statement(s) in Seed Paper (4)" in lbl for lbl in expander_labels)
         p2_expander = any("Dependent Statement(s) in Seed Paper (2)" in lbl for lbl in expander_labels)
@@ -402,23 +386,11 @@ class TestStreamlitUIStress(unittest.TestCase):
         self.assertTrue(p2_expander, f"Expander for b11 should state 2 dependent statements, got {expander_labels}")
 
     def test_render_metric_columns_and_tabs_edge_cases(self):
-        """Stress-test metric columns and tabs under edge cases (empty dicts, missing keys, boundary counts)."""
+        """Stress-test takeaway and filter dropdown under edge cases (empty dicts, missing keys, boundary counts)."""
         edge_cases = [
-            # 1. Empty totals dict
-            ({}, 2, ["Supported (0)", "Need Review (0)", "⏸ In Corpus, Not Judged (0)", "🔧 Not a Claim (0)", "⏳ Pending Evidence (Deferred) (0)", "All Citations (2)"]),
-            # 2. Missing some keys in totals
-            (
-                {"total": 5, "Supports": 2},
-                5,
-                ["Supported (2)", "Need Review (0)", "⏸ In Corpus, Not Judged (0)", "🔧 Not a Claim (0)", "⏳ Pending Evidence (Deferred) (0)", "All Citations (5)"],
-            ),
-            # 3. All deferred
-            (
-                {"total": 10, "deferred_paywalled": 10},
-                10,
-                ["Supported (0)", "Need Review (0)", "⏸ In Corpus, Not Judged (0)", "🔧 Not a Claim (0)", "⏳ Pending Evidence (Deferred) (10)", "All Citations (10)"],
-            ),
-            # 4. Large values
+            ({}, 2),
+            ({"total": 5, "Supports": 2}, 5),
+            ({"total": 10, "deferred_paywalled": 10}, 10),
             (
                 {
                     "total": 1000,
@@ -429,46 +401,29 @@ class TestStreamlitUIStress(unittest.TestCase):
                     "deferred_paywalled": 100,
                     "not_downloaded": 100,
                 },
-                1000,
-                [
-                    "Supported (600)",
-                    "Need Review (200)",
-                    "⏸ In Corpus, Not Judged (0)",
-            "🔧 Not a Claim (0)",
-                    "⏳ Pending Evidence (Deferred) (100)",
-                    "All Citations (1000)",
-                ],
+                100,
             ),
         ]
 
-        for totals, expected_all_count, expected_tabs in edge_cases:
+        for totals, sample_count in edge_cases:
             with self.subTest(totals=totals):
                 self._reset_mock()
-                sample_results = [{"outcome": "deferred_paywalled", "claim": "dummy"}] * expected_all_count
+                sample_results = [{"outcome": "deferred_paywalled", "claim": "dummy"}] * sample_count
                 audit = {
                     "totals": totals,
                     "results": sample_results,
                 }
                 final = {"citation_audit": audit}
 
-                # Must not raise KeyError or TypeError
                 try:
                     ui_audit._render_seed_citation_audit(final)
                 except Exception as exc:
                     self.fail(f"_render_seed_citation_audit crashed with totals={totals}: {exc}")
 
-                metric_group = [c for c in self.mock_st.columns_calls if c["spec"] == 6]
-                self.assertEqual(len(metric_group), 1)
-                cols = metric_group[0]["cols"]
-
-                # Verify all 6 metric columns received valid calls
-                for i in range(6):
-                    self.assertEqual(len(cols[i].metrics), 1)
-                    self.assertIsInstance(cols[i].metrics[0]["label"], str)
-
-                # Verify tabs
-                self.assertEqual(len(self.mock_st.tabs_calls), 1)
-                self.assertEqual(self.mock_st.tabs_calls[0]["names"], expected_tabs)
+                all_metrics = [m for cg in self.mock_st.columns_calls for col in cg["cols"] for m in col.metrics]
+                self.assertEqual(all_metrics, [])
+                self.assertEqual(len(self.mock_st.selectbox_calls), 1)
+                self.assertEqual(self.mock_st.selectbox_calls[0]["options"], ["Missing PDFs — upload to verify"])
 
     def test_render_claim_item_all_7_outcomes_and_judgements(self):
         """Stress-test _render_claim_item for all 7 outcomes/judgements."""
@@ -486,7 +441,7 @@ class TestStreamlitUIStress(unittest.TestCase):
                     "paragraph_missing_refs": [{"index": 1, "title": "Paper 1", "doi": "10.1000/1"}],
                 },
                 "expected_badge": "⏳ Deferred (Pending Evidence)",
-                "check": lambda: any("Evaluation Deferred" in w["text"] for w in self.mock_st.warning_calls),
+                "check": lambda: any("Evaluation deferred" in m for m in self.mock_st.markdown_calls),
             },
             # 2. judged - Supports
             {
@@ -508,7 +463,7 @@ class TestStreamlitUIStress(unittest.TestCase):
                     },
                 },
                 "expected_badge": "🟢 Supports",
-                "check": lambda: any("Exact quote supporting claim" in s for s in self.mock_st.success_calls),
+                "check": lambda: any("Exact quote supporting claim" in m for m in self.mock_st.markdown_calls),
             },
             # 3. judged - Partially supports
             {
@@ -589,7 +544,7 @@ class TestStreamlitUIStress(unittest.TestCase):
                     "judgement": "Not downloaded",
                 },
                 "expected_badge": "🔒 Paywalled / Not In Corpus",
-                "check": lambda: any("Reference Not Downloaded" in w["text"] for w in self.mock_st.warning_calls),
+                "check": lambda: any("Reference Not Downloaded" in m for m in self.mock_st.markdown_calls),
             },
             # 7. Unclear / Fallback (e.g. retrieval_failed, parse_failed, or generic)
             {
@@ -604,7 +559,7 @@ class TestStreamlitUIStress(unittest.TestCase):
                     "reason": "ChromaDB connection timeout.",
                 },
                 "expected_badge": "⏸ Not Assessed (retrieval failed)",
-                "check": lambda: any("ChromaDB connection timeout" in c for c in self.mock_st.caption_calls),
+                "check": lambda: any("ChromaDB connection timeout" in m for m in self.mock_st.markdown_calls),
             },
         ]
 
@@ -622,11 +577,15 @@ class TestStreamlitUIStress(unittest.TestCase):
                 except Exception as exc:
                     self.fail(f"_render_claim_item crashed for {tc['name']}: {exc}")
 
-                # Check expander header badge
+                # Check card header badge in markdown
                 self.assertTrue(
-                    any(tc["expected_badge"] in exp for exp in self.mock_st.expander_calls),
-                    f"Badge {tc['expected_badge']} not found in expander headers: {self.mock_st.expander_calls}",
+                    any(tc["expected_badge"] in md for md in self.mock_st.markdown_calls),
+                    f"Badge {tc['expected_badge']} not found in card markdown: {self.mock_st.markdown_calls}",
                 )
+
+                # Check side-by-side 2-column claim vs. quote layout
+                two_col_calls = [c for c in self.mock_st.columns_calls if c["spec"] == 2]
+                self.assertTrue(len(two_col_calls) >= 1, "Each citation card must render a 2-column side-by-side layout")
 
                 # Check specific outcome UI element
                 self.assertTrue(tc["check"](), f"Specific UI element check failed for {tc['name']}")

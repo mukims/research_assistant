@@ -275,6 +275,11 @@ owner is told before anything else is written. `evaluate_judge.py` is run once o
 Gemma and the scores are reported; they do not gate go-live (owner accepts Gemma
 for the judge).
 
+**Recorded live check (2026-12-02, `scripts/vertex_smoke.py --project researchassistant-508111`, location `global`):**
+- **Confirmed model id:** `google/gemma-4-26b-a4b-it-maas` (unprefixed `gemma-4-26b-a4b-it-maas` returns HTTP 400: `Malformed publisher model ... expected '<publisher>/<model>'`).
+- **Structured output:** Both `json_schema` (`0.450 s`, `{"verdict": "Supports"}`) and `json_object` (`2.346 s`, `{"verdict": "Supports"}`) succeeded cleanly (`ok: true`). No `json_object` downgrade is needed.
+- **Latency:** `plain` `2.888 s`, `json_schema` `0.450 s`, `json_object` `2.346 s` (median **`2.346 s`**).
+
 ## Left to the builder
 
 - Exact names of new config variables beyond those above, file layout of the token
@@ -297,3 +302,15 @@ for the judge).
 - Gemma 4 26B is a different model from the Gemini the judge was tuned on; judge
   accuracy may drop (accepted by the owner; scores reported, not gated).
 - Vertex quotas on the global endpoint were not checked.
+
+## Go-live (recorded 2026-12-02)
+
+- **Project / VM:** `researchassistant-508111`, `marvin-cpu` (`e2-highmem-8`, 8 vCPU AMD EPYC 7B12 / 62 GiB RAM, Debian 12 Bookworm) in `europe-west1-b`.
+- **Static IP & HTTPS URL:** `34.77.3.61` (`marvin-cpu-ip`), served at `https://34.77.3.61.sslip.io` via Caddy 2 with Let's Encrypt TLS (`CN=YE1`, HTTP/2 + HTTP/3 `200 OK`, Streamlit `/_stcore/health` = `ok`, `APP_PASSWORD` gate active from Secret Manager `marvin-app-password`).
+- **Schedule:** `marvin-cpu-schedule` (`0 12 * * MON-FRI` start, `0 22 * * MON-FRI` stop, `Europe/London`).
+- **Storage:** 80 GB `pd-balanced` boot disk (`/dev/sda1`, holds Docker/containerd images for `marvin`, `grobid:0.8.1`, `ollama/ollama`, `caddy:2`) + 50 GB `pd-balanced` data disk (`/mnt/disks/data`: 8.5 GB corpus + 1.2 GB `embeddinggemma-2`, 40 GB free).
+- **Corpus & live end-to-end checks inside `marvin-app`:**
+  - `physics_papers_v3`: `168,873` chunks; `physics_summaries_v3` & `ingested_v3.json`: `2,281` papers.
+  - `embeddinggemma-2` digest `f4981a15b998` matches stored corpus `embedder_build` `f4981a15b998` (`768`-d, `embed_images=True`).
+  - Live `llm.chat` via GCE service account `marvin-cpu-sa` -> Vertex `google/gemma-4-26b-a4b-it-maas`: `ok`.
+  - All blocking preflight checks (`Model backend`, `Embedding model`, `Vector store`, `Data folder`, `GROBID`) report `ok: true`.

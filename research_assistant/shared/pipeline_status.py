@@ -785,31 +785,35 @@ def request_cancel(
     if reason is None:
         reason = "User requested stop via UI"
 
+    cur_job = getattr(_local, "current_job_id", None)
+    scoped_job = job_id or cur_job
     target_jobs = set()
     if job_id:
         target_jobs.add(job_id)
-    cur_job = getattr(_local, "current_job_id", None)
     if cur_job:
         target_jobs.add(cur_job)
 
-    # Also discover any active current_job_id from the global status file
-    try:
-        from research_assistant import config
-        global_path = getattr(config, "PIPELINE_STATUS_PATH", os.path.join(getattr(config, "DATA_DIR", "data"), "pipeline_status.json"))
-        if os.path.exists(global_path):
-            g_st = _load_status_from_disk(global_path)
-            if g_st.get("current_job_id"):
-                target_jobs.add(g_st["current_job_id"])
-    except Exception:
-        pass
+    # Only fall back to global_path's current_job_id for unscoped cancellations.
+    if not target_jobs:
+        try:
+            from research_assistant import config
+            global_path = getattr(config, "PIPELINE_STATUS_PATH", os.path.join(getattr(config, "DATA_DIR", "data"), "pipeline_status.json"))
+            if os.path.exists(global_path):
+                g_st = _load_status_from_disk(global_path)
+                if g_st.get("current_job_id"):
+                    target_jobs.add(g_st["current_job_id"])
+        except Exception:
+            pass
 
     # Update job-specific ledger files
+    last_job_status: Optional[dict[str, Any]] = None
     for j_id in target_jobs:
         try:
             j_path = get_job_status_path(j_id)
             with _status_lock(j_path + ".lock"):
                 j_status = _load_status_from_disk(j_path)
                 j_status["cancel_requested"] = True
+                j_status["current_job_id"] = j_id
                 j_status["active"] = False
                 j_status["stage"] = "idle"
                 j_status["stage_label"] = "Idle"
@@ -823,29 +827,45 @@ def request_cancel(
                 j_status["recent_events"] = events[-MAX_RECENT_EVENTS:]
                 j_status["updated_at"] = _now_iso()
                 atomic_write_json(j_path, j_status, ensure_ascii=False, default=str)
+                last_job_status = dict(j_status)
         except Exception as e:
             logger.warning("Failed writing cancel to job status %s: %s", j_id, e)
 
-    # Update global aggregate file (or current status path)
+    # Update global aggregate file (or STATUS_PATH_OVERRIDE) only if it does not
+    # belong to a different active job.
+    result: Optional[dict[str, Any]] = None
     with _status_lock():
         status = _load_status_from_disk()
-        status["cancel_requested"] = True
-        if job_id and not status.get("current_job_id"):
-            status["current_job_id"] = job_id
-        status["active"] = False
-        status["stage"] = "idle"
-        status["stage_label"] = "Idle"
-        status["current_step"] = 0
-        status["item_current"] = 0
-        status["item_total"] = 0
-        status["detail"] = f"Stopped: {reason}"
-        status["pid"] = None
-        events = list(status.get("recent_events", []))
-        events.append(f"⏹️ Pipeline stopped by user via UI ({reason})")
-        status["recent_events"] = events[-MAX_RECENT_EVENTS:]
-        status["updated_at"] = _now_iso()
-        _persist_status_locked(status)
-        result = dict(status)
+        g_job = status.get("current_job_id")
+        skip_global = (
+            STATUS_PATH_OVERRIDE is None
+            and scoped_job
+            and bool(status.get("active", False))
+            and bool(g_job)
+            and g_job != scoped_job
+        )
+        if not skip_global:
+            status["cancel_requested"] = True
+            if scoped_job:
+                status["current_job_id"] = scoped_job
+            status["active"] = False
+            status["stage"] = "idle"
+            status["stage_label"] = "Idle"
+            status["current_step"] = 0
+            status["item_current"] = 0
+            status["item_total"] = 0
+            status["detail"] = f"Stopped: {reason}"
+            status["pid"] = None
+            events = list(status.get("recent_events", []))
+            events.append(f"⏹️ Pipeline stopped by user via UI ({reason})")
+            status["recent_events"] = events[-MAX_RECENT_EVENTS:]
+            status["updated_at"] = _now_iso()
+            _persist_status_locked(status)
+            result = dict(status)
+        elif last_job_status is not None:
+            result = last_job_status
+        else:
+            result = dict(status)
 
     _notify_callbacks(result)
     logger.info("Pipeline cancellation requested: %s", reason)
@@ -905,10 +925,11 @@ def is_cancel_requested(job_id: Optional[str] = None) -> bool:
 
 def clear_cancel_request(job_id: Optional[str] = None) -> None:
     """Clear the cancellation flag on active/global and optional job-scoped status."""
+    cur_job = getattr(_local, "current_job_id", None)
+    scoped_job = job_id or cur_job
     target_jobs = set()
     if job_id:
         target_jobs.add(job_id)
-    cur_job = getattr(_local, "current_job_id", None)
     if cur_job:
         target_jobs.add(cur_job)
 
@@ -926,24 +947,30 @@ def clear_cancel_request(job_id: Optional[str] = None) -> None:
         except Exception as e:
             logger.warning("Failed clearing cancel on job status %s: %s", j_id, e)
 
-    # 2. Always ensure global pipeline_status.json has cancel_requested = False
+    # 2. Clear global pipeline_status.json only when unscoped or owned by scoped_job
     try:
         from research_assistant import config
         global_path = getattr(config, "PIPELINE_STATUS_PATH", os.path.join(getattr(config, "DATA_DIR", "data"), "pipeline_status.json"))
         if os.path.exists(global_path):
             with _status_lock(global_path + ".lock"):
                 g_st = _load_status_from_disk(global_path)
-                if g_st.get("cancel_requested"):
+                g_job = g_st.get("current_job_id")
+                if g_st.get("cancel_requested") and (
+                    STATUS_PATH_OVERRIDE is not None or not scoped_job or not g_job or g_job == scoped_job
+                ):
                     g_st["cancel_requested"] = False
                     g_st["updated_at"] = _now_iso()
                     atomic_write_json(global_path, g_st, ensure_ascii=False, default=str)
     except Exception as e:
         logger.warning("Failed clearing cancel on global status: %s", e)
 
-    # 3. Also clear on the active status ledger for current context
+    # 3. Also clear on the active status ledger for current context (if owned or unscoped)
     with _status_lock():
         status = _load_status_from_disk()
-        if status.get("cancel_requested"):
+        s_job = status.get("current_job_id")
+        if status.get("cancel_requested") and (
+            STATUS_PATH_OVERRIDE is not None or not scoped_job or not s_job or s_job == scoped_job
+        ):
             status["cancel_requested"] = False
             status["updated_at"] = _now_iso()
             _persist_status_locked(status, allow_clear_cancel=True)
@@ -984,13 +1011,16 @@ def track_stage(
     )
 
     stop_heartbeat = threading.Event()
+    hb_job_id = getattr(_local, "current_job_id", None)
 
     def _heartbeat():
-        while not stop_heartbeat.wait(timeout=15.0):
-            try:
-                set_status(updated_at=_now_iso())
-            except Exception:
-                pass
+        ctx = job_status_context(hb_job_id) if hb_job_id else contextlib.nullcontext()
+        with ctx:
+            while not stop_heartbeat.wait(timeout=15.0):
+                try:
+                    set_status(updated_at=_now_iso())
+                except Exception:
+                    pass
 
     hb_thread = threading.Thread(target=_heartbeat, daemon=True, name="pipeline_heartbeat")
     hb_thread.start()

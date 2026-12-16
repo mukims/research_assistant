@@ -2,10 +2,11 @@
 
 import os
 import re
+import uuid
 import streamlit as st
 
 from research_assistant import config
-from research_assistant.shared import manifest, pipeline_status
+from research_assistant.shared import manifest, pipeline_status, run_jobs
 from research_assistant.shared.batch_uploader import (
     fetch_and_stage_urls_or_dois,
     scan_and_stage_directory,
@@ -18,6 +19,8 @@ from research_assistant.ui.common import (
     _corpus_stats,
     _manifest,
     get_cached_search_resources,
+    get_current_user,
+    is_cloud_multiuser_mode,
 )
 from research_assistant.ui.status import _render_live_pipeline_status
 
@@ -174,35 +177,36 @@ def render_corpus_tab(chunks: int, papers: int):
     """Tab: manage, explore, and batch-ingest documents into the corpus."""
     _render_live_pipeline_status("tab_corpus")
 
-    st.subheader("📚 Corpus Library & Batch Document Ingestor")
-    st.caption(
-        "Dump research papers directly into the database. Ingest multiple PDFs or ZIP archives, "
-        "scan local folders on disk, or fetch batches of arXiv IDs, DOIs, and URLs into the vector database and BM25 index."
-    )
-
-    # ─── Corpus Summary Metrics ───────────────────────────────────────────────
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Indexed Papers", papers)
-    m2.metric("Corpus Chunks", chunks)
-    m3.metric("Index Version", f"v{config.INDEX_VERSION}")
-    m4.metric("Embed Engine", f"{config.EMBED_MODEL}")
-
-    st.markdown("---")
-
-    # ─── Ingestion Source Tabs ────────────────────────────────────────────────
-    st.markdown("### 📥 Add Documents to Database")
-    st.caption("Choose an ingestion source below to bulk-index papers into your knowledge base.")
-
-    tab_upload, tab_dir, tab_urls = st.tabs([
-        "📁 Multi-File / ZIP Upload",
-        "📂 Scan Local Directory",
-        "🌐 Paste DOIs / arXiv IDs / URLs",
-    ])
+    cloud_mode = is_cloud_multiuser_mode()
+    st.subheader("Shared library")
+    if cloud_mode:
+        st.caption(
+            "Add research papers to the shared library via PDF or ZIP upload, "
+            "or paste batches of DOIs, arXiv IDs, and open-access PDF links."
+        )
+    else:
+        st.caption(
+            "Add research papers to the library via PDF or ZIP upload, local folder scan, "
+            "or batches of DOIs, arXiv IDs, and open-access PDF links."
+        )
 
     uploaded_files = None
     folder_path = ""
     recursive = True
     urls_text = ""
+
+    if cloud_mode:
+        tab_upload, tab_urls = st.tabs([
+            "Multi-file / ZIP upload",
+            "Paste DOIs / arXiv IDs / URLs",
+        ])
+        tab_dir = None
+    else:
+        tab_upload, tab_dir, tab_urls = st.tabs([
+            "Multi-file / ZIP upload",
+            "Scan local directory",
+            "Paste DOIs / arXiv IDs / URLs",
+        ])
 
     with tab_upload:
         uploaded_files = st.file_uploader(
@@ -213,19 +217,20 @@ def render_corpus_tab(chunks: int, papers: int):
             help="Upload PDF files or ZIP folders containing research papers.",
         )
 
-    with tab_dir:
-        folder_path = st.text_input(
-            "Local folder path on machine",
-            placeholder="/Users/username/Downloads/physics_papers/",
-            key="corpus_folder_path",
-            help="Absolute or relative path to a directory containing PDF papers.",
-        )
-        recursive = st.checkbox(
-            "Scan subdirectories recursively",
-            value=True,
-            key="corpus_recursive",
-            help="Recursively find all .pdf files inside subfolders.",
-        )
+    if tab_dir is not None:
+        with tab_dir:
+            folder_path = st.text_input(
+                "Local folder path on machine",
+                placeholder="/Users/username/Downloads/physics_papers/",
+                key="corpus_folder_path",
+                help="Absolute or relative path to a directory containing PDF papers.",
+            )
+            recursive = st.checkbox(
+                "Scan subdirectories recursively",
+                value=True,
+                key="corpus_recursive",
+                help="Recursively find all .pdf files inside subfolders.",
+            )
 
     with tab_urls:
         urls_text = st.text_area(
@@ -236,14 +241,13 @@ def render_corpus_tab(chunks: int, papers: int):
             help="Enter one identifier or URL per line to download and index in bulk.",
         )
 
-    # ─── Ingestion Options ────────────────────────────────────────────────────
-    with st.expander("⚙️ Batch Ingestion Settings", expanded=False):
+    with st.expander("Ingestion options", expanded=False):
         c_work, c_force = st.columns(2)
         workers = c_work.slider(
             "Worker processes (concurrency)",
             min_value=1,
-            max_value=4,
-            value=1,
+            max_value=max(4, config.INGEST_WORKERS),
+            value=config.INGEST_WORKERS,
             help="Number of parallel worker processes for PDF parsing and chunk extraction.",
         )
         force = c_force.toggle(
@@ -264,14 +268,13 @@ def render_corpus_tab(chunks: int, papers: int):
             help="EasyOCR runs fast locally on device; Vision LLM provides enhanced transcription for handwritten notes and non-standard formulas.",
         )
 
-    # ─── Ingest Action ────────────────────────────────────────────────────────
-    if st.button("🚀 Ingest Documents into Database", type="primary", use_container_width=True):
+    if st.button("Add to shared library", type="primary", use_container_width=True):
         staged = []
 
         if uploaded_files:
             with st.spinner("Unpacking and validating uploaded papers…"):
                 staged = unpack_and_stage_uploads(uploaded_files, destination_dir=config.RAW_DIR)
-        elif folder_path.strip():
+        elif not cloud_mode and folder_path.strip():
             raw_path = folder_path.strip()
             real_path = os.path.realpath(os.path.expanduser(raw_path))
             from research_assistant.shared.batch_uploader import is_safe_path
@@ -285,7 +288,10 @@ def render_corpus_tab(chunks: int, papers: int):
             with st.spinner(f"Fetching {len(items)} online papers…"):
                 staged = fetch_and_stage_urls_or_dois(items, destination_dir=config.RAW_DIR)
         else:
-            st.warning("Please upload files, specify a folder path, or paste paper identifiers to begin.", icon="⚠️")
+            if cloud_mode:
+                st.warning("Please upload files or paste paper identifiers to begin.", icon="⚠️")
+            else:
+                st.warning("Please upload files, specify a folder path, or paste paper identifiers to begin.", icon="⚠️")
 
         if staged:
             candidates = {p["path"]: p.get("title") or os.path.basename(p["path"]) for p in staged}
@@ -338,19 +344,42 @@ def render_corpus_tab(chunks: int, papers: int):
                     except Exception:
                         pass
 
-                pipeline_status.register_progress_callback(_on_batch_progress)
-                try:
-                    ingest_res = ingest_pdfs(
-                        candidates,
-                        workers=workers,
-                        skip_ingested=not force,
-                        enable_ocr=enable_ocr,
-                        ocr_engine=ocr_engine,
-                    )
-                finally:
-                    pipeline_status.unregister_progress_callback(_on_batch_progress)
+                user_slug, user_display = get_current_user()
+                batch_id = f"batch-corpus-{user_slug}-{uuid.uuid4().hex[:8]}"
+                batch_progress.progress(0.0, text="Waiting for an available pipeline slot…")
 
-                if pipeline_status.is_cancel_requested():
+                with pipeline_status.job_status_context(batch_id):
+                    with run_jobs.acquire_lane_slot(
+                        "pipeline",
+                        batch_id,
+                        owner=user_slug,
+                        owner_display=user_display,
+                        label="Corpus Batch Ingestion",
+                    ):
+                        batch_progress.progress(0.0, text=f"Starting ingestion of {len(candidates)} papers…")
+                        pipeline_status.register_progress_callback(_on_batch_progress)
+                        try:
+                            with pipeline_status.track_stage(
+                                "ingest_refs",
+                                "Corpus Batch Ingestion",
+                                current_step=1,
+                                total_steps=1,
+                                item_total=len(candidates),
+                                detail=f"Batch ingesting {len(candidates)} papers",
+                                mark_idle_on_exit=True,
+                                last_summary=f"Corpus batch ingested {len(candidates)} paper(s)",
+                            ):
+                                ingest_res = ingest_pdfs(
+                                    candidates,
+                                    workers=workers,
+                                    skip_ingested=not force,
+                                    enable_ocr=enable_ocr,
+                                    ocr_engine=ocr_engine,
+                                )
+                        finally:
+                            pipeline_status.unregister_progress_callback(_on_batch_progress)
+
+                if pipeline_status.is_cancel_requested(job_id=batch_id):
                     status_box.update(label="Batch ingestion stopped by user", state="error")
                     st.warning("Batch ingestion stopped by user.", icon="⏹️")
                 else:
@@ -378,17 +407,17 @@ def render_corpus_tab(chunks: int, papers: int):
     st.markdown("---")
 
     # ─── Corpus Explorer & Library Inspector ──────────────────────────────────
-    st.markdown("### 🔍 Corpus Library Explorer")
-    st.caption("Inspect and filter documents currently stored in your knowledge base.")
+    st.markdown("##### Browse indexed papers")
+    st.caption("Filter papers stored in the shared library by title, author, filename, or identifier.")
 
     ingested_map = manifest.load()
     if not ingested_map:
-        st.info("No documents indexed in database yet. Use the upload or folder scan tools above to build your corpus.", icon="📭")
+        st.info("No papers indexed in the library yet. Use the upload or identifier tools above to add papers.")
         return
 
     filter_query = st.text_input(
-        "Filter indexed documents",
-        placeholder="Search by title, filename, or DOI…",
+        "Filter indexed papers",
+        placeholder="Search by title, author, filename, or DOI…",
         key="corpus_search_filter",
     ).strip().lower()
 
@@ -400,7 +429,8 @@ def render_corpus_tab(chunks: int, papers: int):
         filter_query=filter_query,
     )
 
-    st.markdown(f"**Showing {len(doc_records)} of {len(ingested_map)} indexed document(s)**")
+    if filter_query:
+        st.caption(f"Matching papers: {len(doc_records)}")
 
     if doc_records:
         for idx, rec in enumerate(doc_records[:100]):

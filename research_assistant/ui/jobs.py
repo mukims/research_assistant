@@ -8,8 +8,21 @@ import streamlit as st
 
 from research_assistant import config
 from research_assistant.shared import pipeline_status
-from research_assistant.ui.common import _graph
+from research_assistant.ui.common import _graph, get_current_user
 from research_assistant.ui.results import _render_seed_and_downloads
+
+
+def _cleanup_temp_seed(seed_file_path: str | None) -> None:
+    if not seed_file_path:
+        return
+    try:
+        raw_dir_abs = os.path.abspath(config.RAW_DIR)
+        seed_abs = os.path.abspath(seed_file_path)
+        if not (seed_abs == raw_dir_abs or seed_abs.startswith(raw_dir_abs + os.sep)):
+            if os.path.exists(seed_file_path):
+                os.unlink(seed_file_path)
+    except OSError:
+        pass
 
 def _execute_pipeline(inputs: dict, cfg: dict, display_q: str, on_snapshot=None) -> dict:
     """Run the graph to completion and return its final state.
@@ -76,16 +89,7 @@ def _execute_pipeline(inputs: dict, cfg: dict, display_q: str, on_snapshot=None)
                                        detail=f"Pipeline failed: {detail_str}")
         raise
     finally:
-        seed_file_path = inputs.get("seed_file")
-        if seed_file_path:
-            try:
-                raw_dir_abs = os.path.abspath(config.RAW_DIR)
-                seed_abs = os.path.abspath(seed_file_path)
-                if not (seed_abs == raw_dir_abs or seed_abs.startswith(raw_dir_abs + os.sep)):
-                    if os.path.exists(seed_file_path):
-                        os.unlink(seed_file_path)
-            except OSError:
-                pass
+        _cleanup_temp_seed(inputs.get("seed_file"))
 
 
 def _start_pipeline_job(
@@ -101,19 +105,20 @@ def _start_pipeline_job(
 ) -> str | None:
     """Start the pipeline as a server-side job and remember it in the URL.
 
-    Returns the job id, or None when another run is active (a warning is
-    shown). The id is deterministic in the input, so re-submitting the same
-    paper while its run is active attaches to that run instead of starting
-    a second one.
+    Returns the job id, or None when refused (e.g. per-user queue limit
+    reached). The id is deterministic in the input and owner, so re-submitting
+    the same paper while its run is active attaches to that run instead of
+    starting a second one.
     """
     from research_assistant.shared import run_jobs
 
+    user_slug, user_display = get_current_user()
     thread_seed = query or (os.path.basename(seed_file_path) if seed_file_path else "run")
-    job_id = run_jobs.job_id_for(thread_seed)
+    job_id = run_jobs.job_id_for(thread_seed, owner="" if user_slug == "local" else user_slug)
     cfg = {"configurable": {"thread_id": job_id}}
     inputs = {
         "query": query,
-        "workers": 1,
+        "workers": config.INGEST_WORKERS,
         "force": force,
         "ask": ask,
         "seed_url": seed_url_val,
@@ -143,8 +148,28 @@ def _start_pipeline_job(
         return _execute_pipeline(inputs, cfg, display_q, on_snapshot=on_snapshot)
 
     try:
-        run_jobs.start_job(job_id, display_q, runner, origin=origin, metadata=metadata, clear_cancel=True)
+        run_jobs.start_job(
+            job_id,
+            display_q,
+            runner,
+            origin=origin,
+            metadata=metadata,
+            clear_cancel=True,
+            lane="pipeline",
+            queue=True,
+            owner=user_slug,
+            owner_display=user_display,
+        )
+    except run_jobs.JobQueueLimitReached as exc:
+        _cleanup_temp_seed(seed_file_path)
+        st.warning(
+            f"You already have {exc.limit} queued pipeline job(s). "
+            "Wait for one to start or cancel a queued run before submitting another.",
+            icon="⏳",
+        )
+        return None
     except run_jobs.JobBusy as busy:
+        _cleanup_temp_seed(seed_file_path)
         st.warning(
             f"A run is already active on the server ({busy.job.label}). "
             "Wait for it to finish, or stop it from the sidebar, then submit again.",
@@ -160,13 +185,13 @@ def _start_pipeline_job(
 def _resolve_job(job_id: str):
     """(state, final, error, origin) for a job id, from the registry first
     and the run record on disk second — the disk is what survives a server
-    restart. state is running | done | failed | cancelled | None."""
+    restart. state is queued | running | done | failed | cancelled | None."""
     from research_assistant.shared import run_jobs
 
     job = run_jobs.get_job(job_id)
     if job is not None:
-        if job.state == "running":
-            return "running", None, None, job.origin
+        if job.state in ("queued", "running"):
+            return job.state, None, None, job.origin
         if job.state == "done":
             return "done", job.result, None, job.origin
         return job.state, None, job.error, job.origin
@@ -208,17 +233,60 @@ def _adopt_job_result(final: dict, origin: str) -> None:
 
 @st.fragment(run_every="2s")
 def _render_job_progress(job_id: str):
-    """The live view of a running job. Rerenders every 2 s from
-    pipeline_status and the job's snapshot; when the job ends, reruns the
-    whole app so the tab renders the result."""
+    """The live view of a queued or running job. Rerenders every 2 s from
+    job-scoped pipeline_status and the job's snapshot; when the job ends,
+    reruns the whole app so the tab renders the result."""
     from research_assistant.shared import run_jobs
 
     job = run_jobs.get_job(job_id)
-    if job is None or job.state != "running":
+    if job is None or job.state not in ("queued", "running"):
         st.rerun(scope="app")
         return
+    user_slug, _user_display = get_current_user()
+    job_owner = getattr(job, "owner", "") or "local"
+    is_owner = job_owner == user_slug
+
     with st.container(border=True):
-        st.markdown(f"#### ⏳ Running: `{job.label}`")
+        if job.state == "queued":
+            pos = run_jobs.queue_position(job_id)
+            pos_str = f"#{pos} in fair queue" if pos is not None else "in fair queue"
+            col_hdr, col_btn = st.columns([3, 1])
+            with col_hdr:
+                st.markdown(f"##### Queued — {pos_str}: `{job.label}`")
+            with col_btn:
+                if is_owner:
+                    if st.button(
+                        "Stop / Cancel my run",
+                        key=f"job_cancel_btn_{job_id}",
+                        type="secondary",
+                        use_container_width=True,
+                    ):
+                        run_jobs.cancel_job(job_id, reason=f"Cancelled by {user_slug}")
+                        st.rerun(scope="app")
+                else:
+                    st.caption(f"Owner: {getattr(job, 'owner_display', '') or job_owner}")
+            lane_lbl = "read-only" if getattr(job, "lane", "pipeline") == "readonly" else "pipeline"
+            st.caption(
+                f"Waiting for an available {lane_lbl} slot in the fair per-user queue. "
+                "This page updates automatically."
+            )
+            return
+
+        col_hdr, col_btn = st.columns([3, 1])
+        with col_hdr:
+            st.markdown(f"##### Running: `{job.label}`")
+        with col_btn:
+            if is_owner:
+                if st.button(
+                    "Stop / Cancel my run",
+                    key=f"job_cancel_btn_{job_id}",
+                    type="secondary",
+                    use_container_width=True,
+                ):
+                    run_jobs.cancel_job(job_id, reason=f"Stopped by {user_slug}")
+                    st.rerun(scope="app")
+            else:
+                st.caption(f"Owner: {getattr(job, 'owner_display', '') or job_owner}")
         if job.origin == "draft":
             # Not a pipeline run: pipeline_status has no steps for it, and its
             # progress bar would show another run's stage.
@@ -231,7 +299,7 @@ def _render_job_progress(job_id: str):
             "This run continues on the server. You can refresh this page, open it in another tab, "
             "or come back later — the URL keeps the job id, and the report will be here when it finishes."
         )
-        status = pipeline_status.get_status()
+        status = pipeline_status.get_status(job_id=job_id)
         stage = status.get("stage_label") or "Starting"
         try:
             step, total = int(status.get("current_step") or 1), int(status.get("total_steps") or 5)
@@ -246,9 +314,9 @@ def _render_job_progress(job_id: str):
         else:
             st.progress(min(1.0, max(0.0, step / max(1, total))), text=f"Step {step}/{total}: {stage}")
         if status.get("detail"):
-            st.caption(f"⚙️ {status['detail']}")
+            st.caption(status["detail"])
         if status.get("recent_events"):
-            with st.expander("📋 Live Activity Log", expanded=False):
+            with st.expander("Activity log", expanded=False):
                 for ev in reversed(status["recent_events"][-8:]):
                     st.write(ev)
         if job.snapshot:
@@ -298,67 +366,91 @@ def _render_interrupted_run_prompt(
 
     with st.container(border=True):
         if state == "failed":
-            st.error(f"❌ **Citation Audit Error**: {reason}", icon="❌")
+            st.error(f"**Citation audit error**: {reason}")
         else:
-            st.warning(f"⏹️ **Citation Audit Interrupted**: {reason}", icon="⏹️")
+            st.warning(f"**Citation audit interrupted**: {reason}")
 
         if seed_file_path:
-            st.caption(f"📄 Paper: `{os.path.basename(seed_file_path)}`")
+            st.caption(f"Paper: `{os.path.basename(seed_file_path)}`")
 
         st.markdown("##### What would you like to do?")
-        st.write("Would you like to restart the pipeline from the beginning for this paper, or move onto a new paper?")
+        st.write("Restart the pipeline from the beginning for this paper, or start with a new paper.")
 
         c_restart, c_new = st.columns(2)
         with c_restart:
-            if st.button("🔄 Restart Pipeline from Beginning", type="primary", use_container_width=True, key=f"btn_restart_{job_id or 'interrupted'}"):
-                if job_id:
-                    pipeline_status.clear_cancel_request(job_id=job_id)
+            if st.button("Restart Pipeline from Beginning", type="primary", use_container_width=True, key=f"btn_restart_{job_id or 'interrupted'}"):
+                if job_id and run_jobs.is_job_unwinding(job_id):
+                    st.warning("Previous run is still stopping; please wait a moment and try again.", icon="⏳")
                 else:
-                    pipeline_status.clear_cancel_request()
-                pipeline_status.set_status(active=False, stage="idle", stage_label="Idle", detail="Restarting pipeline...", allow_clear_cancel=True)
-                st.query_params.pop("job", None)
-                st.session_state.pop("active_job", None)
-                st.session_state.pop("audit_result", None)
-                st.session_state.pop("audit_query", None)
-                st.session_state.pop("build_result", None)
-                st.session_state.pop("build_query", None)
-                if job_id:
-                    run_jobs.remove_job(job_id)
+                    if job_id:
+                        pipeline_status.clear_cancel_request(job_id=job_id)
+                        with pipeline_status.job_status_context(job_id):
+                            pipeline_status.set_status(
+                                active=False, stage="idle", stage_label="Idle",
+                                detail="Restarting pipeline...", allow_clear_cancel=True,
+                            )
+                    elif not (run_jobs.list_active_jobs() or run_jobs.list_active_slots()):
+                        pipeline_status.clear_cancel_request()
+                        pipeline_status.set_status(
+                            active=False, stage="idle", stage_label="Idle",
+                            detail="Restarting pipeline...", allow_clear_cancel=True,
+                        )
+                    st.query_params.pop("job", None)
+                    st.session_state.pop("active_job", None)
+                    st.session_state.pop("audit_result", None)
+                    st.session_state.pop("audit_query", None)
+                    st.session_state.pop("build_result", None)
+                    st.session_state.pop("build_query", None)
+                    if job_id:
+                        run_jobs.remove_job(job_id)
 
-                if metadata.get("audit_only") and seed_file_path:
-                    from research_assistant.ui.audit import _start_audit_job
-                    _start_audit_job(seed_file_path, label=label, origin=origin, force=True)
-                elif seed_file_path:
-                    _start_pipeline_job(
-                        query=inputs.get("query", ""),
-                        seed_url_val=inputs.get("seed_url"),
-                        seed_file_path=seed_file_path,
-                        ask=inputs.get("ask", True),
-                        force=True,
-                        audit_citations=inputs.get("audit_citations", True),
-                        synthesis_mode=inputs.get("synthesis_mode"),
-                        origin=origin,
-                        enable_ocr=inputs.get("enable_ocr"),
-                    )
-                st.rerun(scope="app")
+                    started: Optional[str] = "none"
+                    if metadata.get("audit_only") and seed_file_path:
+                        from research_assistant.ui.audit import _start_audit_job
+                        started = _start_audit_job(seed_file_path, label=label, origin=origin, force=True)
+                    elif seed_file_path:
+                        started = _start_pipeline_job(
+                            query=inputs.get("query", ""),
+                            seed_url_val=inputs.get("seed_url"),
+                            seed_file_path=seed_file_path,
+                            ask=inputs.get("ask", True),
+                            force=True,
+                            audit_citations=inputs.get("audit_citations", True),
+                            synthesis_mode=inputs.get("synthesis_mode"),
+                            origin=origin,
+                            enable_ocr=inputs.get("enable_ocr"),
+                        )
+                    if started:
+                        st.rerun(scope="app")
 
         with c_new:
-            if st.button("📄 Move onto a New Paper", use_container_width=True, key=f"btn_new_{job_id or 'interrupted'}"):
-                if job_id:
-                    pipeline_status.clear_cancel_request(job_id=job_id)
+            if st.button("Move onto a New Paper", use_container_width=True, key=f"btn_new_{job_id or 'interrupted'}"):
+                if job_id and run_jobs.is_job_unwinding(job_id):
+                    st.warning("Previous run is still stopping; please wait a moment and try again.", icon="⏳")
                 else:
-                    pipeline_status.clear_cancel_request()
-                pipeline_status.set_status(active=False, stage="idle", stage_label="Idle", detail="Ready for new paper", allow_clear_cancel=True)
-                st.query_params.pop("job", None)
-                st.session_state.pop("active_job", None)
-                st.session_state.pop("active_job_origin", None)
-                st.session_state.pop("audit_result", None)
-                st.session_state.pop("audit_query", None)
-                st.session_state.pop("build_result", None)
-                st.session_state.pop("build_query", None)
-                if job_id:
-                    run_jobs.remove_job(job_id)
-                st.rerun(scope="app")
+                    if job_id:
+                        pipeline_status.clear_cancel_request(job_id=job_id)
+                        with pipeline_status.job_status_context(job_id):
+                            pipeline_status.set_status(
+                                active=False, stage="idle", stage_label="Idle",
+                                detail="Ready for new paper", allow_clear_cancel=True,
+                            )
+                    elif not (run_jobs.list_active_jobs() or run_jobs.list_active_slots()):
+                        pipeline_status.clear_cancel_request()
+                        pipeline_status.set_status(
+                            active=False, stage="idle", stage_label="Idle",
+                            detail="Ready for new paper", allow_clear_cancel=True,
+                        )
+                    st.query_params.pop("job", None)
+                    st.session_state.pop("active_job", None)
+                    st.session_state.pop("active_job_origin", None)
+                    st.session_state.pop("audit_result", None)
+                    st.session_state.pop("audit_query", None)
+                    st.session_state.pop("build_result", None)
+                    st.session_state.pop("build_query", None)
+                    if job_id:
+                        run_jobs.remove_job(job_id)
+                    st.rerun(scope="app")
 
 
 def _draft_result_adopted(final: dict) -> bool:
@@ -394,7 +486,7 @@ def _handle_job_state(origin: str) -> bool:
     state, final, error, job_origin = _resolve_job(job_id)
     if job_origin not in (None, origin):
         return False  # belongs to the other tab
-    if state == "running":
+    if state in ("queued", "running"):
         _render_job_progress(job_id)
         return True
     if state == "done":
@@ -447,12 +539,33 @@ def _render_recent_runs(origin: str) -> None:
     """Open a finished run from disk without re-uploading anything."""
     from research_assistant.shared import run_jobs
 
-    runs = run_jobs.list_runs(origin=origin)
-    if not runs:
+    user_slug, _user_display = get_current_user()
+    all_runs = run_jobs.list_runs(origin=origin, owner=None)
+    if not all_runs:
         return
-    options = {f"{r['label'] or r['seed_name'] or r['job_id']} — {r['saved_at'][:16].replace('T', ' ')}": r["job_id"] for r in runs}
     with st.container(border=True):
-        st.markdown("###### 🗂️ Recent runs on this server")
+        col_hdr, col_tog = st.columns([3, 1])
+        with col_hdr:
+            st.markdown("###### Recent runs")
+        with col_tog:
+            show_team = st.toggle("Show team runs", value=False, key=f"show_team_runs_{origin}")
+        runs = all_runs if show_team else run_jobs.list_runs(origin=origin, owner=user_slug)
+        if not runs:
+            st.caption("No personal runs yet. Toggle **Show team runs** to view runs by other researchers.")
+            return
+        options: dict[str, str] = {}
+        for r in runs:
+            base = r.get("label") or r.get("seed_name") or r["job_id"]
+            ts = (r.get("saved_at") or "")[:16].replace("T", " ")
+            if show_team:
+                who = r.get("owner_display") or r.get("owner") or "local"
+                lbl = f"{base} — {who} — {ts}"
+            else:
+                lbl = f"{base} — {ts}"
+            if lbl in options:
+                short_id = r["job_id"][:6]
+                lbl = f"{lbl} [{short_id}]"
+            options[lbl] = r["job_id"]
         choice = st.selectbox("Open a finished run", list(options), key=f"recent_runs_{origin}", label_visibility="collapsed")
         if st.button("Open", key=f"open_recent_run_{origin}"):
             st.query_params["job"] = options[choice]
