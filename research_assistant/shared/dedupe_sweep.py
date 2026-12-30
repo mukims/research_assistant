@@ -15,7 +15,7 @@ def run_sweep(index_path: str | None = None, report_path: str | None = None) -> 
     """Scan the corpus paper index for duplicates, write dedupe_report.json atomically.
 
     Never raises (logs and returns {"error": str, "groups": []} on failure);
-    deletes nothing; adds one pipeline_status event when groups is non-empty.
+    deletes nothing; records background duplicate report without cluttering active run logs.
     """
     target_index = index_path if index_path is not None else config.PAPER_INDEX_PATH
     target_report = report_path if report_path is not None else config.DEDUPE_REPORT_PATH
@@ -32,10 +32,7 @@ def run_sweep(index_path: str | None = None, report_path: str | None = None) -> 
         atomic_write_json(target_report, report)
 
         if groups:
-            try:
-                pipeline_status.add_event(f"⚠️ Dedupe sweep found {len(groups)} duplicate group(s)")
-            except Exception:
-                pass
+            logger.info("Corpus dedupe sweep recorded %d duplicate group(s) across %d indexed papers.", len(groups), len(idx))
 
         return report
     except Exception as exc:

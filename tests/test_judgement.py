@@ -85,6 +85,21 @@ class TestBuildPrompt(unittest.TestCase):
         self.assertLess(prompt.index("**Context"), prompt.index("**Claim:**"))
         self.assertIn("judge only that sentence", prompt)
 
+    def test_quantitative_unit_note_triggers_only_on_divergent_shared_units(self):
+        note_mismatch = judge_mod.build_quantitative_unit_note(
+            "Ballistic transport persists up to 32 µm at room temperature.",
+            "Single-channel room temperature ballistic conductors for lengths up to 16 um.",
+        )
+        self.assertIsNotNone(note_mismatch)
+        self.assertIn("32 µm", note_mismatch)
+        self.assertIn("16 µm", note_mismatch)
+
+        note_close = judge_mod.build_quantitative_unit_note(
+            "Composite electrodes reach capacitances above 600 F/g.",
+            "The device showed a specific capacitance of 623 F/g.",
+        )
+        self.assertIsNone(note_close)
+
 
 class TestParseJudgement(unittest.TestCase):
     def test_plain_json(self):

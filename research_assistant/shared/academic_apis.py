@@ -399,14 +399,26 @@ def call_openalex_api(
                 return resp.json()
             if resp.status_code == 429:
                 body_preview = (resp.text or "")[:300]
-                if "plan upgrade required" in body_preview.lower():
-                    logger.warning("OpenAlex returned HTTP 429 (Plan upgrade required) for %s", query_or_doi[:40])
+                body_low = body_preview.lower()
+                if "plan upgrade required" in body_low or "daily" in body_low or "insufficient" in body_low or "quota" in body_low:
+                    logger.warning("OpenAlex returned HTTP 429 quota/plan limit for %s", query_or_doi[:40])
+                    return None
+                raw_hdr = (getattr(resp, "headers", None) or {}).get("Retry-After")
+                raw_wait: Optional[float] = None
+                if raw_hdr is not None:
+                    try:
+                        raw_wait = float(raw_hdr)
+                    except (ValueError, TypeError):
+                        raw_wait = None
+                if raw_wait is not None and raw_wait > 15.0:
+                    logger.warning(
+                        "OpenAlex returned HTTP 429 with long Retry-After (%.0fs) for %s; skipping immediately.",
+                        raw_wait,
+                        query_or_doi[:40],
+                    )
                     return None
                 if attempt == 0:
-                    try:
-                        wait = min(5.0, max(0.5, float(resp.headers.get("Retry-After", 1.5))))
-                    except (ValueError, TypeError):
-                        wait = 1.5
+                    wait = min(5.0, max(0.5, raw_wait if raw_wait is not None else 1.5))
                     time.sleep(wait)
                     continue
             logger.debug("OpenAlex returned HTTP %d for %s", resp.status_code, query_or_doi[:40])

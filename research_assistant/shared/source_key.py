@@ -73,7 +73,7 @@ def normalise_doi(doi):
     while doi.endswith(")") and doi.count(")") > doi.count("("):
         doi = doi[:-1].strip()
     doi = _DOI_TRAILING_JUNK_RE.sub("", doi).rstrip("./,;")
-    return doi if doi.startswith("10.") and "/" in doi and len(doi.split("/", 1)[1]) >= 2 else None
+    return doi if doi.startswith("10.") and "/" in doi and len(doi.split("/", 1)[1]) >= 1 else None
 
 
 def extract_arxiv_from_text(text: str | None) -> str | None:

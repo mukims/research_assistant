@@ -17,7 +17,9 @@ import errno
 import json
 import os
 import threading
+import time
 from typing import Any, Callable, Optional
+import uuid
 
 try:
     import fcntl
@@ -47,6 +49,21 @@ class PipelineCancelledError(Exception):
     pass
 
 
+class PipelineTimeoutError(PipelineCancelledError):
+    """Raised when a pipeline stage or job times out and unwinds cooperatively."""
+    pass
+
+
+def is_timeout(exc: BaseException) -> bool:
+    """Return True if *exc* represents a stage/job timeout rather than a user cancel."""
+    if isinstance(exc, (PipelineTimeoutError, TimeoutError)):
+        return True
+    for base in type(exc).__mro__:
+        if base.__name__ in ("PipelineTimeoutError", "TimeoutExpired"):
+            return True
+    return False
+
+
 def is_cancellation(exc: BaseException) -> bool:
     """Return True if exc represents a user cancel, interrupt, or Streamlit rerun/stop."""
     if isinstance(exc, (KeyboardInterrupt, SystemExit, PipelineCancelledError)):
@@ -67,8 +84,106 @@ def format_exception_detail(exc: BaseException) -> str:
         return msg
     return type(exc).__name__
 
+
+def short_text(text: Any, limit: int = 65) -> str:
+    """Collapse whitespace and truncate cleanly on a word boundary with an ellipsis."""
+    if text is None:
+        return ""
+    cleaned = " ".join(str(text).split())
+    if limit <= 0:
+        return ""
+    if len(cleaned) <= limit:
+        return cleaned
+    if limit == 1:
+        return "…"
+    budget = limit - 1
+    candidate = cleaned[:budget]
+    # Prefer cutting at the last whitespace in the second half so words are not sliced in half
+    min_word_break = max(10, budget // 2)
+    last_space = candidate.rfind(" ")
+    if last_space >= min_word_break:
+        candidate = candidate[:last_space]
+    candidate = candidate.rstrip(" ,;:-–—/·")
+    if not candidate:
+        candidate = cleaned[:budget].rstrip()
+    return f"{candidate}…"
+
+
+def pluralize(
+    count: int,
+    singular: str,
+    plural: Optional[str] = None,
+    *,
+    thousands: bool = False,
+) -> str:
+    """Format an integer count with accurate singular/plural agreement."""
+    try:
+        n = int(count)
+    except (TypeError, ValueError):
+        n = 0
+    word = singular if abs(n) == 1 else (plural or f"{singular}s")
+    num_str = f"{n:,}" if thousands else str(n)
+    return f"{num_str} {word}"
+
+
+def build_pipeline_workflow_steps(
+    *,
+    has_file: bool = False,
+    has_url: bool = False,
+    ask: bool = False,
+    audit_citations: bool = False,
+    skip_seed_ingest: Optional[bool] = None,
+) -> list[dict[str, Any]]:
+    """Build an accurate, sequential stage roadmap matching the active pipeline configuration."""
+    if skip_seed_ingest is None:
+        skip_seed_ingest = bool(audit_citations and not ask)
+
+    if has_file:
+        discover_lbl = "Prepare manuscript" if audit_citations else "Load uploaded paper"
+        seed_ingest_lbl = "Index uploaded paper"
+    elif has_url:
+        discover_lbl = "Download manuscript from link" if audit_citations else "Download seed paper"
+        seed_ingest_lbl = "Index seed paper"
+    else:
+        discover_lbl = "Find seed paper" if audit_citations else "Discover seed literature"
+        seed_ingest_lbl = "Index seed paper"
+
+    raw_steps: list[tuple[str, str]] = [("discover", discover_lbl)]
+    if not skip_seed_ingest:
+        raw_steps.append(("ingest_seed", seed_ingest_lbl))
+
+    if audit_citations:
+        raw_steps.append(("extract", "Extract bibliography & check catalog"))
+        raw_steps.append(("fetch", "Retrieve cited papers"))
+        raw_steps.append(("ingest_refs", "Read & index new references"))
+    else:
+        raw_steps.append(("extract", "Extract reference list"))
+        raw_steps.append(("fetch", "Fetch referenced papers"))
+        raw_steps.append(("ingest_refs", "Read & summarize referenced papers"))
+
+    if ask and audit_citations:
+        raw_steps.append(("respond", "Synthesize related work & verify citations"))
+    elif audit_citations:
+        raw_steps.append(("respond", "Verify in-text citations"))
+    elif ask:
+        raw_steps.append(("respond", "Synthesize related-work answer"))
+
+    return [
+        {
+            "key": key,
+            "step": idx,
+            "label": label,
+            "state": "pending",
+            "summary": "",
+        }
+        for idx, (key, label) in enumerate(raw_steps, start=1)
+    ]
+
+
 MAX_RECENT_EVENTS = 15
+MAX_EVENT_LOG_ENTRIES = 60
 STALE_TIMEOUT_SECONDS = 300  # 5 minutes
+PROCESS_INSTANCE_ID: str = uuid.uuid4().hex[:12]
 
 VALID_STAGES = {
     "idle",
@@ -104,15 +219,26 @@ DEFAULT_STATUS: dict[str, Any] = {
     "total_steps": 5,
     "item_current": 0,
     "item_total": 0,
+    "item_unit": "",
     "current_item_name": "",
+    "substage": "",
     "detail": "",
     "started_at": "",
+    "progress_started_at": "",
+    "progress_t0": 0.0,
+    "active_doc": None,
     "updated_at": "",
+    "last_progress_at": "",
     "recent_events": [],
+    "event_log": [],
+    "workflow_steps": [],
     "pid": None,
+    "instance_id": None,
     "last_completed_at": "",
     "last_summary": "",
     "cancel_requested": False,
+    "timed_out": False,
+    "last_interrupted": None,
 }
 
 STATUS_PATH_OVERRIDE: Optional[str] = None
@@ -142,10 +268,11 @@ _global_callbacks_lock = threading.Lock()
 
 def _reset_at_fork() -> None:
     """Reset lock state in forked child processes so they acquire independent locks."""
-    global _lock_depth, _lock_handle, _thread_lock, _PATH_LOCKS, _PATH_DEPTHS, _PATH_HANDLES
+    global _lock_depth, _lock_handle, _thread_lock, _PATH_LOCKS, _PATH_DEPTHS, _PATH_HANDLES, PROCESS_INSTANCE_ID
     _lock_depth = 0
     _lock_handle = None
     _thread_lock = threading.RLock()
+    PROCESS_INSTANCE_ID = uuid.uuid4().hex[:12]
     with _PATH_LOCKS_MUTEX:
         _PATH_LOCKS.clear()
         _PATH_DEPTHS.clear()
@@ -269,8 +396,214 @@ def _notify_callbacks(status: dict[str, Any]) -> None:
             pass
 
 
+_UNIT_SINGULARS: dict[str, str] = {
+    "chunks": "chunk",
+    "papers": "paper",
+    "summaries": "summary",
+    "references": "ref",
+    "citations": "citation",
+    "sentences": "sentence",
+    "search passes": "pass",
+    "manuscripts": "manuscript",
+    "abstracts": "abstract",
+    "items": "item",
+}
+
+
+def format_tqdm_clock(seconds: float | int | None) -> str:
+    """Format elapsed/ETA seconds in standard tqdm clock notation (MM:SS or H:MM:SS)."""
+    if seconds is None:
+        return "?"
+    try:
+        total_sec = max(0, int(round(float(seconds))))
+    except (TypeError, ValueError):
+        return "?"
+    if total_sec >= 3600:
+        hrs = total_sec // 3600
+        mins = (total_sec % 3600) // 60
+        secs = total_sec % 60
+        return f"{hrs}:{mins:02d}:{secs:02d}"
+    mins = total_sec // 60
+    secs = total_sec % 60
+    return f"{mins:02d}:{secs:02d}"
+
+
+def _singular_unit(unit: str) -> str:
+    u = (unit or "").strip().lower()
+    if not u:
+        return "it"
+    if u in _UNIT_SINGULARS:
+        return _UNIT_SINGULARS[u]
+    if u.endswith("ies") and len(u) > 3:
+        return u[:-3] + "y"
+    if u.endswith("ses") and len(u) > 3:
+        return u[:-2]
+    if u.endswith("s") and len(u) > 1:
+        return u[:-1]
+    return u
+
+
+def _resolve_progress_elapsed_seconds(status: dict[str, Any], now_epoch: Optional[float] = None) -> float:
+    now_val = float(now_epoch) if now_epoch is not None else time.time()
+    raw_t0 = status.get("progress_t0")
+    if isinstance(raw_t0, (int, float)) and raw_t0 > 0:
+        return max(0.0, now_val - float(raw_t0))
+    for ts_key in ("progress_started_at", "started_at"):
+        ts_val = status.get(ts_key)
+        if not ts_val:
+            continue
+        try:
+            dt = datetime.fromisoformat(str(ts_val).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return max(0.0, now_val - dt.timestamp())
+        except Exception:
+            continue
+    return 0.0
+
+
+def compute_tqdm_metrics(
+    status: dict[str, Any],
+    *,
+    unit_override: str = "",
+    now_epoch: Optional[float] = None,
+    bar_slots: int = 18,
+) -> dict[str, Any]:
+    """Compute tqdm-style progress bar metrics ([elapsed<ETA, rate], percentage, ASCII bar)."""
+    try:
+        curr_step = max(1, int(status.get("current_step") or 1))
+    except (TypeError, ValueError):
+        curr_step = 1
+    try:
+        tot_steps = max(1, int(status.get("total_steps") or 5))
+    except (TypeError, ValueError):
+        tot_steps = 5
+    try:
+        item_c = max(0, int(status.get("item_current") or 0))
+        item_t = max(0, int(status.get("item_total") or 0))
+    except (TypeError, ValueError):
+        item_c, item_t = 0, 0
+
+    unit = (unit_override or str(status.get("item_unit") or "")).strip()
+    singular = _singular_unit(unit)
+    elapsed_sec = _resolve_progress_elapsed_seconds(status, now_epoch=now_epoch)
+    elapsed_str = format_tqdm_clock(elapsed_sec)
+    has_items = item_t > 0
+
+    if has_items:
+        pct = min(1.0, max(0.0, item_c / item_t))
+        if item_c >= item_t:
+            pct_int = 100
+        elif item_c <= 0:
+            pct_int = 0
+        else:
+            pct_int = min(99, max(1, int(round(pct * 100))))
+
+        if item_c <= 0:
+            eta_sec = None
+            eta_str = "?"
+            rate_val = 0.0
+            rate_str = "warming up"
+            bracket = f"[{elapsed_str}<?, warming up]"
+        else:
+            eff_elapsed = max(0.05, elapsed_sec)
+            rate_val = item_c / eff_elapsed
+            rem = max(0, item_t - item_c)
+            eta_sec = 0.0 if rem == 0 else (rem / rate_val)
+            eta_str = format_tqdm_clock(eta_sec)
+            if rate_val >= 1.0:
+                unit_lbl = unit or "it"
+                rate_str = f"{rate_val:.1f} {unit_lbl}/s"
+            else:
+                rate_str = f"{(1.0 / rate_val):.1f}s/{singular}"
+            bracket = f"[{elapsed_str}<{eta_str}, {rate_str}]"
+
+        slots = max(6, int(bar_slots))
+        filled = int(round(pct * slots))
+        ascii_bar = "[" + ("█" * filled) + ("░" * max(0, slots - filled)) + "]"
+        unit_part = f" {unit}" if unit else ""
+        readout = f"{pct_int}% | {item_c:,}/{item_t:,}{unit_part} {bracket}"
+        return {
+            "has_items": True,
+            "pct": pct,
+            "pct_int": pct_int,
+            "item_current": item_c,
+            "item_total": item_t,
+            "unit": unit,
+            "singular_unit": singular,
+            "elapsed_sec": elapsed_sec,
+            "elapsed_str": elapsed_str,
+            "eta_sec": eta_sec,
+            "eta_str": eta_str,
+            "rate": rate_val,
+            "rate_str": rate_str,
+            "clock_bracket": bracket,
+            "ascii_bar": ascii_bar,
+            "readout": readout,
+        }
+
+    pct = 0.15 if tot_steps <= 1 else min(0.95, max(0.05, (curr_step - 0.5) / tot_steps))
+    pct_int = int(round(pct * 100))
+    slots = max(6, int(bar_slots))
+    filled = int(round(pct * slots))
+    ascii_bar = "[" + ("█" * filled) + ("░" * max(0, slots - filled)) + "]"
+    bracket = f"[{elapsed_str} elapsed]"
+    readout = f"Step {curr_step}/{tot_steps} {bracket}"
+    return {
+        "has_items": False,
+        "pct": pct,
+        "pct_int": pct_int,
+        "item_current": 0,
+        "item_total": 0,
+        "unit": unit,
+        "singular_unit": singular,
+        "elapsed_sec": elapsed_sec,
+        "elapsed_str": elapsed_str,
+        "eta_sec": None,
+        "eta_str": "?",
+        "rate": 0.0,
+        "rate_str": "",
+        "clock_bracket": bracket,
+        "ascii_bar": ascii_bar,
+        "readout": readout,
+    }
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _now_hms_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+
+
+def _infer_event_level(msg: str, explicit_level: Optional[str] = None) -> str:
+    if explicit_level in ("info", "success", "warn", "error"):
+        return explicit_level
+    s = (msg or "").lstrip()
+    if s.startswith("❌"):
+        return "error"
+    if s.startswith(("⚠️", "⏹️")):
+        return "warn"
+    if s.startswith(("✅", "✓", "🏆")):
+        return "success"
+    return "info"
+
+
+def _make_event_entry(
+    msg: str,
+    *,
+    stage: Optional[str] = None,
+    level: Optional[str] = None,
+    now_iso: Optional[str] = None,
+) -> dict[str, str]:
+    return {
+        "ts": _now_hms_utc(),
+        "iso": now_iso or _now_iso(),
+        "stage": str(stage or "idle"),
+        "level": _infer_event_level(str(msg), level),
+        "message": str(msg),
+    }
 
 
 def get_job_status_dir(job_id: str) -> str:
@@ -472,6 +805,8 @@ def _load_status_from_disk(custom_path: Optional[str] = None) -> dict[str, Any]:
     if not os.path.exists(path):
         res = dict(DEFAULT_STATUS)
         res["recent_events"] = []
+        res["event_log"] = []
+        res["workflow_steps"] = []
         return res
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -479,6 +814,8 @@ def _load_status_from_disk(custom_path: Optional[str] = None) -> dict[str, Any]:
             if not isinstance(data, dict):
                 res = dict(DEFAULT_STATUS)
                 res["recent_events"] = []
+                res["event_log"] = []
+                res["workflow_steps"] = []
                 return res
             merged = dict(DEFAULT_STATUS)
             merged.update(data)
@@ -486,10 +823,24 @@ def _load_status_from_disk(custom_path: Optional[str] = None) -> dict[str, Any]:
                 merged["recent_events"] = []
             else:
                 merged["recent_events"] = list(merged["recent_events"])
+            if not isinstance(merged.get("event_log"), list):
+                merged["event_log"] = []
+            else:
+                merged["event_log"] = [dict(e) for e in merged["event_log"] if isinstance(e, dict)]
+            if not isinstance(merged.get("workflow_steps"), list):
+                merged["workflow_steps"] = []
+            else:
+                merged["workflow_steps"] = [dict(s) for s in merged["workflow_steps"] if isinstance(s, dict)]
+            if merged.get("active_doc") is not None and not isinstance(merged.get("active_doc"), dict):
+                merged["active_doc"] = None
+            elif isinstance(merged.get("active_doc"), dict):
+                merged["active_doc"] = dict(merged["active_doc"])
             return merged
     except (json.JSONDecodeError, OSError, ValueError):
         res = dict(DEFAULT_STATUS)
         res["recent_events"] = []
+        res["event_log"] = []
+        res["workflow_steps"] = []
         return res
 
 
@@ -547,29 +898,76 @@ def _persist_status_locked(status: dict[str, Any], allow_clear_cancel: bool = Fa
             logger.debug("Failed updating global summary ledger from job status: %s", exc)
 
 
+def _snapshot_interrupted_status(
+    status: dict[str, Any],
+    reason: str,
+    timed_out_at: Optional[str] = None,
+    job_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Capture the exact stage, step, and item counters before resetting an active ledger."""
+    return {
+        "job_id": job_id or status.get("current_job_id") or getattr(_local, "current_job_id", None),
+        "stage": status.get("stage", "idle"),
+        "stage_label": status.get("stage_label", "Idle"),
+        "current_step": status.get("current_step", 0),
+        "total_steps": status.get("total_steps", 5),
+        "item_current": status.get("item_current", 0),
+        "item_total": status.get("item_total", 0),
+        "current_item_name": status.get("current_item_name", ""),
+        "detail": status.get("detail", ""),
+        "started_at": status.get("started_at", ""),
+        "timed_out_at": timed_out_at or _now_iso(),
+        "reason": reason,
+    }
+
+
+def _evaluate_staleness(status: dict[str, Any]) -> tuple[bool, str]:
+    """Return (is_stale, reason) for an active status dict."""
+    if not status.get("active", False):
+        return False, ""
+
+    pid = status.get("pid")
+    rec_instance = status.get("instance_id")
+    if rec_instance and rec_instance != PROCESS_INSTANCE_ID:
+        # A different server incarnation recorded this run. In Docker/VM restarts
+        # the container often reuses PID 1 (same numeric PID as os.getpid()), or
+        # the old PID no longer exists: either proves the previous process died.
+        same_pid_reused = False
+        try:
+            same_pid_reused = bool(pid is not None and int(pid) == os.getpid())
+        except (TypeError, ValueError):
+            same_pid_reused = False
+        if not _is_ingest_locked() and (same_pid_reused or not _is_pid_running(pid)):
+            return True, "server_restart"
+
+    updated_at_str = status.get("updated_at")
+    if not updated_at_str:
+        if not _is_ingest_locked() and not _is_pid_running(pid):
+            return True, "stale_process"
+        return False, ""
+
+    try:
+        cleaned = updated_at_str.replace("Z", "+00:00")
+        updated_time = datetime.fromisoformat(cleaned)
+        if updated_time.tzinfo is None:
+            updated_time = updated_time.replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        age = (now - updated_time).total_seconds()
+        if age > STALE_TIMEOUT_SECONDS:
+            if not _is_ingest_locked() and (not _is_pid_running(pid) or age > STALE_TIMEOUT_SECONDS * 2):
+                return True, "stale_process"
+    except (ValueError, TypeError):
+        if not _is_ingest_locked() and not _is_pid_running(pid):
+            return True, "stale_process"
+    return False, ""
+
+
 def _check_and_resolve_stale(status: dict[str, Any]) -> dict[str, Any]:
     """Detect and reset stale active status if the process died or timed out."""
     if not status.get("active", False):
         return status
 
-    updated_at_str = status.get("updated_at")
-    pid = status.get("pid")
-    is_stale = False
-
-    if not updated_at_str:
-        is_stale = not _is_ingest_locked() and not _is_pid_running(pid)
-    else:
-        try:
-            cleaned = updated_at_str.replace("Z", "+00:00")
-            updated_time = datetime.fromisoformat(cleaned)
-            if updated_time.tzinfo is None:
-                updated_time = updated_time.replace(tzinfo=timezone.utc)
-            now = datetime.now(timezone.utc)
-            age = (now - updated_time).total_seconds()
-            if age > STALE_TIMEOUT_SECONDS:
-                is_stale = not _is_ingest_locked() and (not _is_pid_running(pid) or age > STALE_TIMEOUT_SECONDS * 2)
-        except (ValueError, TypeError):
-            is_stale = not _is_ingest_locked() and not _is_pid_running(pid)
+    is_stale, _stale_reason = _evaluate_staleness(status)
 
     if is_stale:
         with _status_lock():
@@ -578,36 +976,30 @@ def _check_and_resolve_stale(status: dict[str, Any]) -> dict[str, Any]:
             if not disk_status.get("active", False):
                 return disk_status
 
-            disk_updated_at = disk_status.get("updated_at")
-            disk_pid = disk_status.get("pid")
-            disk_stale = False
-            if not disk_updated_at:
-                disk_stale = not _is_ingest_locked() and not _is_pid_running(disk_pid)
-            else:
-                try:
-                    c = disk_updated_at.replace("Z", "+00:00")
-                    u_t = datetime.fromisoformat(c)
-                    if u_t.tzinfo is None:
-                        u_t = u_t.replace(tzinfo=timezone.utc)
-                    disk_age = (datetime.now(timezone.utc) - u_t).total_seconds()
-                    if disk_age > STALE_TIMEOUT_SECONDS:
-                        disk_stale = not _is_ingest_locked() and (not _is_pid_running(disk_pid) or disk_age > STALE_TIMEOUT_SECONDS * 2)
-                except (ValueError, TypeError):
-                    disk_stale = not _is_ingest_locked() and not _is_pid_running(disk_pid)
-
+            disk_stale, disk_reason = _evaluate_staleness(disk_status)
             if not disk_stale:
                 return disk_status
 
+            now_iso = _now_iso()
+            disk_status["last_interrupted"] = _snapshot_interrupted_status(
+                disk_status, reason=disk_reason, timed_out_at=now_iso
+            )
+            disk_status["timed_out"] = False
             disk_status["active"] = False
             disk_status["stage"] = "idle"
             disk_status["stage_label"] = "Idle"
             disk_status["detail"] = "Pipeline timed out (stale process detected)"
             disk_status["started_at"] = ""
             disk_status["pid"] = None
+            disk_status["instance_id"] = None
             events = list(disk_status.get("recent_events", []))
-            events.append("⚠️ Previous run timed out (no active process)")
+            stale_msg = "⚠️ Previous run timed out (no active process)"
+            events.append(stale_msg)
             disk_status["recent_events"] = events[-MAX_RECENT_EVENTS:]
-            disk_status["updated_at"] = _now_iso()
+            ev_log = list(disk_status.get("event_log", []))
+            ev_log.append(_make_event_entry(stale_msg, stage="idle", level="warn", now_iso=now_iso))
+            disk_status["event_log"] = ev_log[-MAX_EVENT_LOG_ENTRIES:]
+            disk_status["updated_at"] = now_iso
             _persist_status_locked(disk_status)
             res = dict(disk_status)
 
@@ -627,6 +1019,29 @@ def get_status(job_id: Optional[str] = None) -> dict[str, Any]:
     return _check_and_resolve_stale(status)
 
 
+def _sync_workflow_steps_for_stage(status: dict[str, Any], active_stage: str) -> Optional[dict[str, Any]]:
+    """Advance workflow_steps to *active_stage* if present and return the matching step dict."""
+    steps = status.get("workflow_steps")
+    if not isinstance(steps, list) or not steps:
+        return None
+    target_idx = None
+    for idx, entry in enumerate(steps):
+        if isinstance(entry, dict) and entry.get("key") == active_stage:
+            target_idx = idx
+            break
+    if target_idx is None:
+        return None
+    for idx, entry in enumerate(steps):
+        if not isinstance(entry, dict):
+            continue
+        if idx < target_idx:
+            if entry.get("state") not in ("done", "skipped"):
+                entry["state"] = "done"
+        elif idx == target_idx:
+            entry["state"] = "active"
+    return steps[target_idx]
+
+
 def set_status(**kwargs) -> dict[str, Any]:
     """Update status fields atomically and return the updated status dictionary."""
     with _status_lock():
@@ -634,6 +1049,8 @@ def set_status(**kwargs) -> dict[str, Any]:
         was_active = status.get("active", False)
         was_cancel_requested = status.get("cancel_requested", False)
         allow_clear_cancel = bool(kwargs.pop("allow_clear_cancel", False))
+        reset_log = bool(kwargs.pop("reset_log", False))
+        heartbeat_only = bool(kwargs.pop("_heartbeat_only", False)) or (set(kwargs.keys()) <= {"updated_at"})
         now_active = kwargs.get("active", was_active)
 
         step_arg = kwargs.get("current_step")
@@ -649,8 +1066,43 @@ def set_status(**kwargs) -> dict[str, Any]:
         )
         can_clear_cancel = allow_clear_cancel or (kwargs.get("cancel_requested") is False) or is_clean_pipeline_start
 
+        prev_progress_tuple = (
+            status.get("stage"),
+            status.get("current_step"),
+            status.get("item_current"),
+            status.get("item_total"),
+            status.get("item_unit"),
+            status.get("current_item_name"),
+            status.get("substage"),
+            status.get("detail"),
+        )
+
+        prev_stage = status.get("stage")
+        prev_unit = str(status.get("item_unit") or "")
+        try:
+            prev_curr = int(status.get("item_current") or 0)
+            prev_tot = int(status.get("item_total") or 0)
+        except (TypeError, ValueError):
+            prev_curr, prev_tot = 0, 0
+
+        if reset_log:
+            status["recent_events"] = []
+            status["event_log"] = []
+
         for k, v in kwargs.items():
-            status[k] = v
+            if k == "active_doc":
+                status["active_doc"] = dict(v) if isinstance(v, dict) else None
+            else:
+                status[k] = v
+
+        new_stage = status.get("stage")
+        if (
+            "stage" in kwargs
+            and new_stage != prev_stage
+            and "active_doc" not in kwargs
+            and new_stage in ("idle", "fetch", "respond", "task_planning", "task_execution", "transfer")
+        ):
+            status["active_doc"] = None
 
         if was_cancel_requested and not can_clear_cancel:
             status["cancel_requested"] = True
@@ -658,24 +1110,86 @@ def set_status(**kwargs) -> dict[str, Any]:
             now_active = False
         elif can_clear_cancel:
             status["cancel_requested"] = False
+            if "timed_out" not in kwargs:
+                status["timed_out"] = False
 
         if now_active and not was_active:
             # Fresh start: record new started_at unless caller explicitly provided one
+            now_ep = time.time()
+            now_str = _now_iso()
             if "started_at" not in kwargs:
-                status["started_at"] = _now_iso()
+                status["started_at"] = now_str
+            if "progress_started_at" not in kwargs:
+                status["progress_started_at"] = now_str
+            if "progress_t0" not in kwargs:
+                status["progress_t0"] = now_ep
             if "pid" not in kwargs:
                 status["pid"] = os.getpid()
+            if "instance_id" not in kwargs:
+                status["instance_id"] = PROCESS_INSTANCE_ID
+            if "timed_out" not in kwargs:
+                status["timed_out"] = False
+            if "last_progress_at" not in kwargs:
+                status["last_progress_at"] = now_str
         elif now_active:
             if not status.get("started_at"):
                 status["started_at"] = kwargs.get("started_at") or _now_iso()
-            if not status.get("pid") and "pid" not in kwargs:
+            new_unit = str(status.get("item_unit") or "")
+            try:
+                new_curr = int(status.get("item_current") or 0)
+                new_tot = int(status.get("item_total") or 0)
+            except (TypeError, ValueError):
+                new_curr, new_tot = 0, 0
+            should_reset_prog_clock = (
+                not heartbeat_only
+                and "progress_t0" not in kwargs
+                and "progress_started_at" not in kwargs
+                and (
+                    (not status.get("progress_t0") and not status.get("progress_started_at"))
+                    or ("stage" in kwargs and new_stage != prev_stage)
+                    or (bool(new_unit) and bool(prev_unit) and new_unit != prev_unit)
+                    or ("item_current" in kwargs and new_curr < prev_curr)
+                    or ("item_current" in kwargs and new_curr == 0 and (prev_curr > 0 or new_tot != prev_tot))
+                )
+            )
+            if should_reset_prog_clock:
+                status["progress_t0"] = time.time()
+                status["progress_started_at"] = _now_iso()
+            if ("active" in kwargs or not status.get("pid")) and "pid" not in kwargs:
                 status["pid"] = os.getpid()
+            if ("active" in kwargs or not status.get("instance_id")) and "instance_id" not in kwargs:
+                status["instance_id"] = PROCESS_INSTANCE_ID
+            new_progress_tuple = (
+                status.get("stage"),
+                status.get("current_step"),
+                status.get("item_current"),
+                status.get("item_total"),
+                status.get("item_unit"),
+                status.get("current_item_name"),
+                status.get("substage"),
+                status.get("detail"),
+            )
+            if not heartbeat_only and (
+                not status.get("last_progress_at") or new_progress_tuple != prev_progress_tuple
+            ):
+                if "last_progress_at" not in kwargs:
+                    status["last_progress_at"] = _now_iso()
         else:
             # Idle / inactive
             if "started_at" not in kwargs:
                 status["started_at"] = ""
+            if "progress_started_at" not in kwargs:
+                status["progress_started_at"] = ""
+            if "progress_t0" not in kwargs:
+                status["progress_t0"] = 0.0
+            if "active_doc" not in kwargs:
+                status["active_doc"] = None
             if "pid" not in kwargs:
                 status["pid"] = None
+            if "instance_id" not in kwargs:
+                status["instance_id"] = None
+            if "substage" not in kwargs:
+                status["substage"] = ""
             if "stage" not in kwargs:
                 status["stage"] = "idle"
                 status["stage_label"] = "Idle"
@@ -692,10 +1206,35 @@ def set_status(**kwargs) -> dict[str, Any]:
             if stage not in VALID_STAGES:
                 stage = "idle"
                 status["stage"] = "idle"
-            if "stage_label" not in kwargs and stage in STAGE_METADATA:
-                status["stage_label"] = STAGE_METADATA[stage][1]
-            if "current_step" not in kwargs and stage in STAGE_METADATA:
-                status["current_step"] = STAGE_METADATA[stage][0]
+            matched_wf = _sync_workflow_steps_for_stage(status, stage) if now_active and stage != "idle" else None
+            if matched_wf is not None:
+                wf_steps = status.get("workflow_steps") or []
+                status["total_steps"] = len(wf_steps)
+                status["current_step"] = int(matched_wf.get("step") or 1)
+                if not kwargs.get("_preserve_custom_stage_label"):
+                    status["stage_label"] = str(matched_wf.get("label") or STAGE_METADATA.get(stage, (1, stage))[1])
+            else:
+                if "stage_label" not in kwargs and stage in STAGE_METADATA:
+                    status["stage_label"] = STAGE_METADATA[stage][1]
+                if "current_step" not in kwargs and stage in STAGE_METADATA:
+                    status["current_step"] = STAGE_METADATA[stage][0]
+        status.pop("_preserve_custom_stage_label", None)
+
+        if "workflow_steps" in kwargs:
+            raw_wf = kwargs["workflow_steps"]
+            if isinstance(raw_wf, list):
+                status["workflow_steps"] = [dict(s) for s in raw_wf if isinstance(s, dict)]
+                if now_active and stage != "idle":
+                    matched_wf = _sync_workflow_steps_for_stage(status, stage)
+                    if matched_wf is not None:
+                        status["total_steps"] = len(status["workflow_steps"])
+                        status["current_step"] = int(matched_wf.get("step") or status.get("current_step") or 1)
+                        if "stage_label" not in kwargs:
+                            status["stage_label"] = str(matched_wf.get("label") or status.get("stage_label") or "")
+            else:
+                status["workflow_steps"] = []
+        elif not isinstance(status.get("workflow_steps"), list):
+            status["workflow_steps"] = []
 
         if "recent_events" in kwargs:
             raw_ev = kwargs["recent_events"]
@@ -707,6 +1246,17 @@ def set_status(**kwargs) -> dict[str, Any]:
             status["recent_events"] = []
         else:
             status["recent_events"] = status["recent_events"][-MAX_RECENT_EVENTS:]
+
+        if "event_log" in kwargs:
+            raw_log = kwargs["event_log"]
+            if isinstance(raw_log, list):
+                status["event_log"] = [dict(e) for e in raw_log if isinstance(e, dict)][-MAX_EVENT_LOG_ENTRIES:]
+            else:
+                status["event_log"] = []
+        elif not isinstance(status.get("event_log"), list):
+            status["event_log"] = []
+        else:
+            status["event_log"] = status["event_log"][-MAX_EVENT_LOG_ENTRIES:]
 
         if "updated_at" not in kwargs:
             status["updated_at"] = _now_iso()
@@ -723,6 +1273,10 @@ def update_progress(
     item_total: Optional[int] = None,
     current_item_name: Optional[str] = None,
     detail: Optional[str] = None,
+    *,
+    item_unit: Optional[str] = None,
+    substage: Optional[str] = None,
+    active_doc: Any = ...,
     **kwargs,
 ) -> dict[str, Any]:
     """Convenience helper to record item-by-item progress."""
@@ -731,23 +1285,67 @@ def update_progress(
         updates["item_current"] = item_current
     if item_total is not None:
         updates["item_total"] = item_total
+    if item_unit is not None:
+        updates["item_unit"] = item_unit
     if current_item_name is not None:
         updates["current_item_name"] = current_item_name
+    if substage is not None:
+        updates["substage"] = substage
     if detail is not None:
         updates["detail"] = detail
+    if active_doc is not ...:
+        updates["active_doc"] = active_doc
     return set_status(**updates)
 
 
-def add_event(msg: str) -> None:
-    """Append a user-facing event to recent_events (FIFO capped at MAX_RECENT_EVENTS)."""
+def complete_workflow_step(
+    step_key: str,
+    summary: str = "",
+    *,
+    state: str = "done",
+) -> dict[str, Any]:
+    """Mark a workflow step completed (or skipped) with an optional concise outcome summary."""
+    with _status_lock():
+        status = _load_status_from_disk()
+        steps = list(status.get("workflow_steps") or [])
+        changed = False
+        for entry in steps:
+            if isinstance(entry, dict) and entry.get("key") == step_key:
+                entry["state"] = state
+                if summary:
+                    entry["summary"] = summary
+                changed = True
+                break
+        if changed:
+            status["workflow_steps"] = steps
+            status["updated_at"] = _now_iso()
+            _persist_status_locked(status)
+        result = dict(status)
+    if changed:
+        _notify_callbacks(result)
+    return result
+
+
+def add_event(
+    msg: str,
+    *,
+    level: Optional[str] = None,
+    stage: Optional[str] = None,
+) -> None:
+    """Append a user-facing event to recent_events and timestamped event_log."""
     if not msg:
         return
     with _status_lock():
         status = _load_status_from_disk()
+        now_iso = _now_iso()
+        eff_stage = stage or status.get("stage") or "idle"
         events = list(status.get("recent_events", []))
         events.append(str(msg))
         status["recent_events"] = events[-MAX_RECENT_EVENTS:]
-        status["updated_at"] = _now_iso()
+        ev_log = list(status.get("event_log", []))
+        ev_log.append(_make_event_entry(str(msg), stage=eff_stage, level=level, now_iso=now_iso))
+        status["event_log"] = ev_log[-MAX_EVENT_LOG_ENTRIES:]
+        status["updated_at"] = now_iso
         _persist_status_locked(status)
         result = dict(status)
     _notify_callbacks(result)
@@ -758,11 +1356,14 @@ def clear_status(keep_events: bool = True) -> dict[str, Any]:
     with _status_lock():
         status = _load_status_from_disk()
         events = status.get("recent_events", []) if keep_events else []
+        ev_log = status.get("event_log", []) if keep_events else []
         last_completed = status.get("last_completed_at", "")
         last_summary = status.get("last_summary", "")
 
         reset = dict(DEFAULT_STATUS)
         reset["recent_events"] = events[-MAX_RECENT_EVENTS:] if events else []
+        reset["event_log"] = ev_log[-MAX_EVENT_LOG_ENTRIES:] if ev_log else []
+        reset["workflow_steps"] = []
         reset["last_completed_at"] = last_completed
         reset["last_summary"] = last_summary
         reset["updated_at"] = _now_iso()
@@ -813,6 +1414,7 @@ def request_cancel(
             with _status_lock(j_path + ".lock"):
                 j_status = _load_status_from_disk(j_path)
                 j_status["cancel_requested"] = True
+                j_status["timed_out"] = False
                 j_status["current_job_id"] = j_id
                 j_status["active"] = False
                 j_status["stage"] = "idle"
@@ -821,11 +1423,17 @@ def request_cancel(
                 j_status["item_current"] = 0
                 j_status["item_total"] = 0
                 j_status["detail"] = f"Stopped: {reason}"
+                j_status["substage"] = ""
                 j_status["pid"] = None
+                now_cancel = _now_iso()
+                stop_msg = f"⏹️ Pipeline stopped by user via UI ({reason})"
                 events = list(j_status.get("recent_events", []))
-                events.append(f"⏹️ Pipeline stopped by user via UI ({reason})")
+                events.append(stop_msg)
                 j_status["recent_events"] = events[-MAX_RECENT_EVENTS:]
-                j_status["updated_at"] = _now_iso()
+                ev_log = list(j_status.get("event_log", []))
+                ev_log.append(_make_event_entry(stop_msg, stage="idle", level="warn", now_iso=now_cancel))
+                j_status["event_log"] = ev_log[-MAX_EVENT_LOG_ENTRIES:]
+                j_status["updated_at"] = now_cancel
                 atomic_write_json(j_path, j_status, ensure_ascii=False, default=str)
                 last_job_status = dict(j_status)
         except Exception as e:
@@ -846,6 +1454,7 @@ def request_cancel(
         )
         if not skip_global:
             status["cancel_requested"] = True
+            status["timed_out"] = False
             if scoped_job:
                 status["current_job_id"] = scoped_job
             status["active"] = False
@@ -855,11 +1464,17 @@ def request_cancel(
             status["item_current"] = 0
             status["item_total"] = 0
             status["detail"] = f"Stopped: {reason}"
+            status["substage"] = ""
             status["pid"] = None
+            now_cancel = _now_iso()
+            stop_msg = f"⏹️ Pipeline stopped by user via UI ({reason})"
             events = list(status.get("recent_events", []))
-            events.append(f"⏹️ Pipeline stopped by user via UI ({reason})")
+            events.append(stop_msg)
             status["recent_events"] = events[-MAX_RECENT_EVENTS:]
-            status["updated_at"] = _now_iso()
+            ev_log = list(status.get("event_log", []))
+            ev_log.append(_make_event_entry(stop_msg, stage="idle", level="warn", now_iso=now_cancel))
+            status["event_log"] = ev_log[-MAX_EVENT_LOG_ENTRIES:]
+            status["updated_at"] = now_cancel
             _persist_status_locked(status)
             result = dict(status)
         elif last_job_status is not None:
@@ -923,8 +1538,151 @@ def is_cancel_requested(job_id: Optional[str] = None) -> bool:
     return False
 
 
+def request_timeout(
+    reason: Optional[str] = None,
+    job_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Flag a stage/job timeout so in-flight loops cooperatively halt and checkpoint as 'timed_out'."""
+    if reason is None:
+        reason = "Previous run timed out (stage watchdog exceeded)"
+
+    cur_job = getattr(_local, "current_job_id", None)
+    scoped_job = job_id or cur_job
+    target_jobs = set()
+    if job_id:
+        target_jobs.add(job_id)
+    if cur_job:
+        target_jobs.add(cur_job)
+
+    now_iso = _now_iso()
+    last_job_status: Optional[dict[str, Any]] = None
+    for j_id in target_jobs:
+        try:
+            j_path = get_job_status_path(j_id)
+            with _status_lock(j_path + ".lock"):
+                j_status = _load_status_from_disk(j_path)
+                if j_status.get("active", False) or not j_status.get("last_interrupted"):
+                    j_status["last_interrupted"] = _snapshot_interrupted_status(
+                        j_status, reason="stage_watchdog", timed_out_at=now_iso, job_id=j_id
+                    )
+                j_status["timed_out"] = True
+                j_status["cancel_requested"] = True
+                j_status["current_job_id"] = j_id
+                j_status["active"] = False
+                j_status["stage"] = "idle"
+                j_status["stage_label"] = "Idle"
+                j_status["detail"] = f"Timed out: {reason}"
+                j_status["substage"] = ""
+                j_status["pid"] = None
+                j_status["instance_id"] = None
+                to_msg = f"⚠️ {reason}"
+                events = list(j_status.get("recent_events", []))
+                events.append(to_msg)
+                j_status["recent_events"] = events[-MAX_RECENT_EVENTS:]
+                ev_log = list(j_status.get("event_log", []))
+                ev_log.append(_make_event_entry(to_msg, stage="idle", level="warn", now_iso=now_iso))
+                j_status["event_log"] = ev_log[-MAX_EVENT_LOG_ENTRIES:]
+                j_status["updated_at"] = now_iso
+                atomic_write_json(j_path, j_status, ensure_ascii=False, default=str)
+                last_job_status = dict(j_status)
+        except Exception as exc:
+            logger.warning("Failed writing timeout to job status %s: %s", j_id, exc)
+
+    result: Optional[dict[str, Any]] = None
+    with _status_lock():
+        status = _load_status_from_disk()
+        g_job = status.get("current_job_id")
+        skip_global = (
+            STATUS_PATH_OVERRIDE is None
+            and scoped_job
+            and bool(status.get("active", False))
+            and bool(g_job)
+            and g_job != scoped_job
+        )
+        if not skip_global:
+            if status.get("active", False) or not status.get("last_interrupted"):
+                status["last_interrupted"] = _snapshot_interrupted_status(
+                    status, reason="stage_watchdog", timed_out_at=now_iso, job_id=scoped_job
+                )
+            status["timed_out"] = True
+            status["cancel_requested"] = True
+            if scoped_job:
+                status["current_job_id"] = scoped_job
+            status["active"] = False
+            status["stage"] = "idle"
+            status["stage_label"] = "Idle"
+            status["detail"] = f"Timed out: {reason}"
+            status["substage"] = ""
+            status["pid"] = None
+            status["instance_id"] = None
+            to_msg = f"⚠️ {reason}"
+            events = list(status.get("recent_events", []))
+            events.append(to_msg)
+            status["recent_events"] = events[-MAX_RECENT_EVENTS:]
+            ev_log = list(status.get("event_log", []))
+            ev_log.append(_make_event_entry(to_msg, stage="idle", level="warn", now_iso=now_iso))
+            status["event_log"] = ev_log[-MAX_EVENT_LOG_ENTRIES:]
+            status["updated_at"] = now_iso
+            _persist_status_locked(status)
+            result = dict(status)
+        elif last_job_status is not None:
+            result = last_job_status
+        else:
+            result = dict(status)
+
+    _notify_callbacks(result)
+    logger.warning("Pipeline timeout flagged: %s", reason)
+    return result
+
+
+def is_timed_out_requested(job_id: Optional[str] = None) -> bool:
+    """Return True if an active timeout cancellation request is pending for *job_id* or current context."""
+    if job_id:
+        try:
+            j_path = get_job_status_path(job_id)
+            if os.path.exists(j_path):
+                j_st = _load_status_from_disk(j_path)
+                if j_st.get("timed_out") and j_st.get("cancel_requested"):
+                    return True
+        except Exception:
+            pass
+
+    active_job = getattr(_local, "current_job_id", None)
+    if active_job and active_job != job_id:
+        try:
+            j_path = get_job_status_path(active_job)
+            if os.path.exists(j_path):
+                j_st = _load_status_from_disk(j_path)
+                if j_st.get("timed_out") and j_st.get("cancel_requested"):
+                    return True
+        except Exception:
+            pass
+
+    scoped_job = job_id or active_job
+    cur_path = get_status_path()
+    status = _load_status_from_disk(cur_path)
+    if status.get("timed_out") and status.get("cancel_requested"):
+        cur_job = status.get("current_job_id")
+        if not scoped_job or not cur_job or cur_job == scoped_job:
+            return True
+
+    if scoped_job and STATUS_PATH_OVERRIDE is None:
+        try:
+            from research_assistant import config
+            global_path = getattr(config, "PIPELINE_STATUS_PATH", os.path.join(getattr(config, "DATA_DIR", "data"), "pipeline_status.json"))
+            if global_path != cur_path and os.path.exists(global_path):
+                g_st = _load_status_from_disk(global_path)
+                g_job = g_st.get("current_job_id")
+                if g_st.get("timed_out") and g_st.get("cancel_requested") and (not g_job or g_job == scoped_job):
+                    return True
+        except Exception:
+            pass
+
+    return False
+
+
 def clear_cancel_request(job_id: Optional[str] = None) -> None:
-    """Clear the cancellation flag on active/global and optional job-scoped status."""
+    """Clear the cancellation and timeout flags on active/global and optional job-scoped status."""
     cur_job = getattr(_local, "current_job_id", None)
     scoped_job = job_id or cur_job
     target_jobs = set()
@@ -940,8 +1698,9 @@ def clear_cancel_request(job_id: Optional[str] = None) -> None:
             if os.path.exists(j_path):
                 with _status_lock(j_path + ".lock"):
                     j_st = _load_status_from_disk(j_path)
-                    if j_st.get("cancel_requested"):
+                    if j_st.get("cancel_requested") or j_st.get("timed_out"):
                         j_st["cancel_requested"] = False
+                        j_st["timed_out"] = False
                         j_st["updated_at"] = _now_iso()
                         atomic_write_json(j_path, j_st, ensure_ascii=False, default=str)
         except Exception as e:
@@ -955,10 +1714,11 @@ def clear_cancel_request(job_id: Optional[str] = None) -> None:
             with _status_lock(global_path + ".lock"):
                 g_st = _load_status_from_disk(global_path)
                 g_job = g_st.get("current_job_id")
-                if g_st.get("cancel_requested") and (
+                if (g_st.get("cancel_requested") or g_st.get("timed_out")) and (
                     STATUS_PATH_OVERRIDE is not None or not scoped_job or not g_job or g_job == scoped_job
                 ):
                     g_st["cancel_requested"] = False
+                    g_st["timed_out"] = False
                     g_st["updated_at"] = _now_iso()
                     atomic_write_json(global_path, g_st, ensure_ascii=False, default=str)
     except Exception as e:
@@ -968,14 +1728,82 @@ def clear_cancel_request(job_id: Optional[str] = None) -> None:
     with _status_lock():
         status = _load_status_from_disk()
         s_job = status.get("current_job_id")
-        if status.get("cancel_requested") and (
+        if (status.get("cancel_requested") or status.get("timed_out")) and (
             STATUS_PATH_OVERRIDE is not None or not scoped_job or not s_job or s_job == scoped_job
         ):
             status["cancel_requested"] = False
+            status["timed_out"] = False
             status["updated_at"] = _now_iso()
             _persist_status_locked(status, allow_clear_cancel=True)
             result = dict(status)
             _notify_callbacks(result)
+
+
+def _get_stage_watchdog_seconds() -> int:
+    try:
+        from research_assistant import config
+        return max(0, int(getattr(config, "STAGE_WATCHDOG_SECONDS", 1800)))
+    except Exception:
+        return 1800
+
+
+def _heartbeat_tick(hb_job_id: Optional[str]) -> bool:
+    """Refresh liveness timestamp while verifying forward stage progress against watchdog."""
+    status = _load_status_from_disk()
+    if not status.get("active", False) or status.get("cancel_requested", False):
+        return True
+    watchdog_sec = _get_stage_watchdog_seconds()
+    if watchdog_sec > 0:
+        prog_str = status.get("last_progress_at") or status.get("started_at") or status.get("updated_at")
+        if prog_str:
+            try:
+                p_dt = datetime.fromisoformat(str(prog_str).replace("Z", "+00:00"))
+                if p_dt.tzinfo is None:
+                    p_dt = p_dt.replace(tzinfo=timezone.utc)
+                prog_age = (datetime.now(timezone.utc) - p_dt).total_seconds()
+                if prog_age > watchdog_sec:
+                    stg_lbl = status.get("stage_label") or status.get("stage") or "Pipeline"
+                    request_timeout(
+                        reason=f"Previous run timed out in {stg_lbl} ({int(prog_age)}s without progress)",
+                        job_id=hb_job_id,
+                    )
+                    return False
+            except (ValueError, TypeError):
+                pass
+    set_status(updated_at=_now_iso())
+    return True
+
+
+@contextlib.contextmanager
+def job_execution_heartbeat(job_id: Optional[str] = None, interval_seconds: float = 15.0):
+    """Maintain a background liveness heartbeat + stage progress watchdog for an executing job."""
+    if getattr(_local, "heartbeat_active", False):
+        yield
+        return
+
+    eff_job_id = job_id or getattr(_local, "current_job_id", None)
+    stop_heartbeat = threading.Event()
+    _local.heartbeat_active = True
+
+    def _heartbeat():
+        ctx = job_status_context(eff_job_id) if eff_job_id else contextlib.nullcontext()
+        with ctx:
+            while not stop_heartbeat.wait(timeout=max(0.05, float(interval_seconds))):
+                try:
+                    if not _heartbeat_tick(eff_job_id):
+                        break
+                except Exception:
+                    pass
+
+    hb_thread = threading.Thread(target=_heartbeat, daemon=True, name="pipeline_heartbeat")
+    hb_thread.start()
+    try:
+        yield
+    finally:
+        stop_heartbeat.set()
+        _local.heartbeat_active = False
+        if hb_thread.is_alive():
+            hb_thread.join(timeout=1.0)
 
 
 @contextlib.contextmanager
@@ -988,6 +1816,11 @@ def track_stage(
     item_total: int = 0,
     mark_idle_on_exit: bool = False,
     last_summary: Optional[str] = None,
+    *,
+    item_unit: str = "",
+    substage: str = "",
+    current_item_name: str = "",
+    preserve_custom_stage_label: bool = False,
 ):
     """Context manager for safely tracking execution of a pipeline stage."""
     meta_step, meta_label = STAGE_METADATA.get(stage, (0, stage.replace("_", " ").capitalize()))
@@ -999,7 +1832,7 @@ def track_stage(
         yield
         return
 
-    set_status(
+    updated_st = set_status(
         active=True,
         stage=stage,
         stage_label=eff_label,
@@ -1008,92 +1841,85 @@ def track_stage(
         detail=detail,
         item_total=item_total,
         item_current=0,
+        item_unit=item_unit,
+        substage=substage,
+        current_item_name=current_item_name,
+        _preserve_custom_stage_label=preserve_custom_stage_label,
     )
+    eff_label = str(updated_st.get("stage_label") or eff_label)
 
-    stop_heartbeat = threading.Event()
     hb_job_id = getattr(_local, "current_job_id", None)
-
-    def _heartbeat():
-        ctx = job_status_context(hb_job_id) if hb_job_id else contextlib.nullcontext()
-        with ctx:
-            while not stop_heartbeat.wait(timeout=15.0):
-                try:
-                    set_status(updated_at=_now_iso())
-                except Exception:
-                    pass
-
-    hb_thread = threading.Thread(target=_heartbeat, daemon=True, name="pipeline_heartbeat")
-    hb_thread.start()
-
-    try:
-        yield
-    except BaseException as exc:
-        stop_heartbeat.set()
-        if hb_thread.is_alive():
-            hb_thread.join(timeout=1.0)
-        if isinstance(exc, PipelineCancelledError):
-            err_msg = f"⏹️ {eff_label} stopped by user via UI"
-            detail_msg = f"Stopped in {eff_label}"
-            logger.info("%s: %s", eff_label, err_msg)
-        elif isinstance(exc, KeyboardInterrupt):
-            err_msg = f"⚠️ {eff_label} cancelled by user (SIGINT)"
-            detail_msg = f"Cancelled in {eff_label}"
-            logger.info("%s: %s", eff_label, err_msg)
-        elif isinstance(exc, SystemExit):
-            err_msg = f"⚠️ {eff_label} stopped (SystemExit)"
-            detail_msg = f"Stopped in {eff_label}"
-            logger.info("%s: %s", eff_label, err_msg)
-        elif is_cancellation(exc):
-            err_msg = f"⚠️ {eff_label} cancelled (session reloaded or stopped)"
-            detail_msg = f"Cancelled in {eff_label}"
-            logger.info("%s: %s", eff_label, err_msg)
-        else:
-            detail_str = format_exception_detail(exc)
-            err_msg = f"❌ Error in {eff_label}: {detail_str}"
-            detail_msg = f"Failed in {eff_label}: {detail_str}"
-            logger.exception("Error in stage '%s': %s", eff_label, exc)
+    with job_execution_heartbeat(hb_job_id, interval_seconds=15.0):
         try:
-            status = _load_status_from_disk()
-            events = status.get("recent_events", [])
-            if not events or events[-1] != err_msg:
-                add_event(err_msg)
-        except BaseException:
-            pass
-        finally:
+            yield
+        except BaseException as exc:
+            if is_timeout(exc) or is_timed_out_requested(hb_job_id):
+                err_msg = f"⚠️ {eff_label} timed out"
+                detail_msg = f"Timed out in {eff_label}"
+                logger.warning("%s: %s", eff_label, err_msg)
+            elif isinstance(exc, PipelineCancelledError):
+                err_msg = f"⏹️ {eff_label} stopped by user via UI"
+                detail_msg = f"Stopped in {eff_label}"
+                logger.info("%s: %s", eff_label, err_msg)
+            elif isinstance(exc, KeyboardInterrupt):
+                err_msg = f"⚠️ {eff_label} cancelled by user (SIGINT)"
+                detail_msg = f"Cancelled in {eff_label}"
+                logger.info("%s: %s", eff_label, err_msg)
+            elif isinstance(exc, SystemExit):
+                err_msg = f"⚠️ {eff_label} stopped (SystemExit)"
+                detail_msg = f"Stopped in {eff_label}"
+                logger.info("%s: %s", eff_label, err_msg)
+            elif is_cancellation(exc):
+                err_msg = f"⚠️ {eff_label} cancelled (session reloaded or stopped)"
+                detail_msg = f"Cancelled in {eff_label}"
+                logger.info("%s: %s", eff_label, err_msg)
+            else:
+                detail_str = format_exception_detail(exc)
+                err_msg = f"❌ Error in {eff_label}: {detail_str}"
+                detail_msg = f"Failed in {eff_label}: {detail_str}"
+                logger.exception("Error in stage '%s': %s", eff_label, exc)
             try:
+                status = _load_status_from_disk()
+                events = status.get("recent_events", [])
+                if not events or events[-1] != err_msg:
+                    add_event(err_msg)
+            except BaseException:
+                pass
+            finally:
+                try:
+                    set_status(
+                        active=False,
+                        stage="idle",
+                        stage_label="Idle",
+                        detail=detail_msg,
+                    )
+                except BaseException:
+                    pass
+            raise
+        else:
+            if is_timed_out_requested(hb_job_id):
                 set_status(
                     active=False,
                     stage="idle",
                     stage_label="Idle",
-                    detail=detail_msg,
+                    detail="Pipeline timed out",
                 )
-            except BaseException:
-                pass
-        raise
-    else:
-        stop_heartbeat.set()
-        if hb_thread.is_alive():
-            hb_thread.join(timeout=1.0)
-        if is_cancel_requested():
-            set_status(
-                active=False,
-                stage="idle",
-                stage_label="Idle",
-                detail="Pipeline stopped",
-            )
-        elif mark_idle_on_exit:
-            summary = last_summary or (f"+{item_total} papers indexed" if item_total else "Stage completed")
-            set_status(
-                active=False,
-                stage="idle",
-                stage_label="Idle",
-                detail="Stage completed",
-                last_completed_at=_now_iso(),
-                last_summary=summary,
-            )
-        else:
-            set_status(updated_at=_now_iso())
-    finally:
-        stop_heartbeat.set()
-        if hb_thread.is_alive():
-            hb_thread.join(timeout=1.0)
+            elif is_cancel_requested():
+                set_status(
+                    active=False,
+                    stage="idle",
+                    stage_label="Idle",
+                    detail="Pipeline stopped",
+                )
+            elif mark_idle_on_exit:
+                summary = last_summary or (f"+{item_total} papers indexed" if item_total else "Stage completed")
+                set_status(
+                    active=False,
+                    stage="idle",
+                    stage_label="Idle",
+                    detail="Stage completed",
+                    last_completed_at=_now_iso(),
+                    last_summary=summary,
+                )
+            else:
+                set_status(updated_at=_now_iso(), _heartbeat_only=True)

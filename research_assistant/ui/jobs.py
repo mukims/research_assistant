@@ -1,11 +1,13 @@
 """Running the pipeline in the background, and finding, adopting and showing its runs."""
 
 import os
+import sys
 import time
 from typing import Optional
 
 import streamlit as st
 
+import orchestrate
 from research_assistant import config
 from research_assistant.shared import pipeline_status
 from research_assistant.ui.common import _graph, get_current_user
@@ -13,83 +15,63 @@ from research_assistant.ui.results import _render_seed_and_downloads
 
 
 def _cleanup_temp_seed(seed_file_path: str | None) -> None:
-    if not seed_file_path:
-        return
+    orchestrate.cleanup_temp_seed_file(seed_file_path)
+
+
+def _stage_ephemeral_seed_for_job(seed_file_path: str | None, job_id: str) -> str | None:
+    """Persist an ephemeral /tmp upload into DATA_DIR/jobs/<job_id>/inputs/ so it survives restarts."""
+    if not seed_file_path or not os.path.isfile(seed_file_path):
+        return seed_file_path
     try:
         raw_dir_abs = os.path.abspath(config.RAW_DIR)
+        data_dir_abs = os.path.abspath(config.DATA_DIR)
         seed_abs = os.path.abspath(seed_file_path)
-        if not (seed_abs == raw_dir_abs or seed_abs.startswith(raw_dir_abs + os.sep)):
-            if os.path.exists(seed_file_path):
-                os.unlink(seed_file_path)
-    except OSError:
-        pass
+        if (
+            seed_abs == raw_dir_abs
+            or seed_abs.startswith(raw_dir_abs + os.sep)
+            or seed_abs == data_dir_abs
+            or seed_abs.startswith(data_dir_abs + os.sep)
+        ):
+            return seed_file_path
+        from research_assistant.shared import run_jobs
 
-def _execute_pipeline(inputs: dict, cfg: dict, display_q: str, on_snapshot=None) -> dict:
-    """Run the graph to completion and return its final state.
+        with open(seed_file_path, "rb") as fh:
+            staged_path = run_jobs.stage_job_input_bytes(
+                job_id, os.path.basename(seed_file_path), fh.read()
+            )
+        try:
+            os.unlink(seed_file_path)
+        except OSError:
+            pass
+        return staged_path
+    except Exception:
+        return seed_file_path
+
+
+def _execute_pipeline(
+    inputs: dict,
+    cfg: dict,
+    display_q: str,
+    on_snapshot=None,
+    *,
+    resume_state: Optional[dict] = None,
+) -> dict:
+    """Run the graph to completion (or resume from *resume_state*) and return its final state.
 
     Runs in a job thread (see shared/run_jobs.py): it must never touch
     Streamlit. Progress goes through pipeline_status — the file every
     session already polls — and *on_snapshot* receives the partial state
     after each node so a session can show the seed and its downloads while
-    the run continues. Cancellation is the pipeline_status flag the sidebar
-    button sets. Failure raises; the job records it.
+    the run continues.
     """
-    graph = _graph()
-    final: dict = {}
-    pipeline_status.set_status(
-        active=True,
-        stage="discover",
-        stage_label="Finding seed paper",
-        current_step=1,
-        total_steps=5,
-        detail=f"Starting pipeline for: {display_q[:50]}",
+    return orchestrate.execute_pipeline_run(
+        inputs,
+        cfg,
+        display_q,
+        resume_state=resume_state,
+        on_snapshot=on_snapshot,
+        graph_factory=_graph,
     )
-    pipeline_status.add_event(f"🚀 Pipeline started for: {display_q[:40]}")
-    try:
-        for update in graph.stream(inputs, cfg, stream_mode="updates"):
-            if pipeline_status.is_cancel_requested():
-                break
-            for node, payload in update.items():
-                final.update(payload or {})
-                if on_snapshot is not None:
-                    on_snapshot({**final, "_last_node": node})
-                if payload and payload.get("stopped"):
-                    break
-            if pipeline_status.is_cancel_requested():
-                break
-        if pipeline_status.is_cancel_requested():
-            pipeline_status.add_event("⏹️ Pipeline stopped by user")
-            pipeline_status.set_status(active=False, stage="idle", stage_label="Idle",
-                                       detail="Pipeline stopped by user")
-            raise pipeline_status.PipelineCancelledError("Pipeline stopped by user")
-        final = graph.get_state(cfg).values
-        if final.get("stopped"):
-            pipeline_status.add_event(f"⚠️ Pipeline stopped early: {final['stopped'][:60]}")
-            pipeline_status.set_status(active=False, stage="idle", stage_label="Idle",
-                                       detail=f"Stopped: {final['stopped'][:60]}")
-        else:
-            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            pipeline_status.add_event(f"✅ Pipeline completed: {display_q[:40]}")
-            pipeline_status.set_status(
-                active=False, stage="idle", stage_label="Idle", detail="Pipeline complete",
-                last_completed_at=now_iso, last_summary=f"Completed {display_q[:40]}",
-            )
-        return final
-    except pipeline_status.PipelineCancelledError:
-        raise
-    except BaseException as e:  # noqa: BLE001
-        if pipeline_status.is_cancellation(e):
-            pipeline_status.add_event("⚠️ Pipeline cancelled")
-            pipeline_status.set_status(active=False, stage="idle", stage_label="Idle",
-                                       detail="Pipeline cancelled")
-        else:
-            detail_str = pipeline_status.format_exception_detail(e)
-            pipeline_status.add_event(f"❌ Pipeline failed: {detail_str}")
-            pipeline_status.set_status(active=False, stage="idle", stage_label="Idle",
-                                       detail=f"Pipeline failed: {detail_str}")
-        raise
-    finally:
-        _cleanup_temp_seed(inputs.get("seed_file"))
 
 
 def _start_pipeline_job(
@@ -102,19 +84,68 @@ def _start_pipeline_job(
     synthesis_mode: str | None = None,
     origin: str = "audit",
     enable_ocr: bool | None = None,
+    check_uncited: bool | None = None,
+    audit_max_claims: int | None = None,
+    bib_path: str | None = None,
 ) -> str | None:
     """Start the pipeline as a server-side job and remember it in the URL.
 
     Returns the job id, or None when refused (e.g. per-user queue limit
     reached). The id is deterministic in the input and owner, so re-submitting
     the same paper while its run is active attaches to that run instead of
-    starting a second one.
+    starting a second one; re-submitting a previously timed-out run with
+    force=False cleanly resumes from its checkpoint.
     """
     from research_assistant.shared import run_jobs
 
     user_slug, user_display = get_current_user()
     thread_seed = query or (os.path.basename(seed_file_path) if seed_file_path else "run")
     job_id = run_jobs.job_id_for(thread_seed, owner="" if user_slug == "local" else user_slug)
+
+    if not force and run_jobs.get_job(job_id) is None:
+        existing_rec = run_jobs.load_run(job_id)
+        if existing_rec and existing_rec.get("state") in ("running", "queued"):
+            run_jobs.reconcile_stale_runs()
+            active_after = run_jobs.get_job(job_id)
+            if active_after is not None and active_after.state in ("running", "queued"):
+                _cleanup_temp_seed(seed_file_path)
+                st.query_params["job"] = job_id
+                st.session_state["active_job"] = job_id
+                st.session_state["active_job_origin"] = origin
+                return job_id
+            existing_rec = run_jobs.load_run(job_id)
+        if (
+            existing_rec
+            and existing_rec.get("state") == "timed_out"
+            and not existing_rec.get("dismissed")
+            and run_jobs.can_rehydrate_job(existing_rec)
+        ):
+            try:
+                resumed = run_jobs.resume_job(job_id, manual=True, force=False)
+            except run_jobs.JobQueueLimitReached as exc:
+                _cleanup_temp_seed(seed_file_path)
+                st.warning(
+                    f"You already have {exc.limit} queued pipeline job(s). "
+                    "Wait for one to start or cancel a queued run before submitting another.",
+                    icon="⏳",
+                )
+                return None
+            except run_jobs.JobBusy as busy:
+                _cleanup_temp_seed(seed_file_path)
+                st.warning(
+                    f"A run is already active on the server ({busy.job.label}). "
+                    "Wait for it to finish, or stop it from the sidebar, then submit again.",
+                    icon="⏳",
+                )
+                return None
+            if resumed is not None:
+                _cleanup_temp_seed(seed_file_path)
+                st.query_params["job"] = job_id
+                st.session_state["active_job"] = job_id
+                st.session_state["active_job_origin"] = origin
+                return job_id
+
+    seed_file_path = _stage_ephemeral_seed_for_job(seed_file_path, job_id)
     cfg = {"configurable": {"thread_id": job_id}}
     inputs = {
         "query": query,
@@ -124,6 +155,9 @@ def _start_pipeline_job(
         "seed_url": seed_url_val,
         "seed_file": seed_file_path,
         "audit_citations": audit_citations,
+        "check_uncited": check_uncited,
+        "audit_max_claims": audit_max_claims,
+        "bib_path": bib_path,
         "synthesis_mode": synthesis_mode,
         "enable_ocr": enable_ocr,
         # This session's sidebar choice rides with the run, so it is not read from
@@ -139,6 +173,9 @@ def _start_pipeline_job(
         "query": query,
         "ask": ask,
         "audit_citations": audit_citations,
+        "check_uncited": check_uncited,
+        "audit_max_claims": audit_max_claims,
+        "bib_path": bib_path,
         "synthesis_mode": synthesis_mode,
         "enable_ocr": enable_ocr,
         "label": display_q,
@@ -185,7 +222,7 @@ def _start_pipeline_job(
 def _resolve_job(job_id: str):
     """(state, final, error, origin) for a job id, from the registry first
     and the run record on disk second — the disk is what survives a server
-    restart. state is queued | running | done | failed | cancelled | None."""
+    restart. state is queued | running | done | timed_out | failed | cancelled | None."""
     from research_assistant.shared import run_jobs
 
     job = run_jobs.get_job(job_id)
@@ -194,8 +231,18 @@ def _resolve_job(job_id: str):
             return job.state, None, None, job.origin
         if job.state == "done":
             return "done", job.result, None, job.origin
-        return job.state, None, job.error, job.origin
+        return job.state, job.snapshot or None, job.error, job.origin
     record = run_jobs.load_run(job_id)
+    if record and record.get("state") in ("running", "queued"):
+        run_jobs.reconcile_stale_runs()
+        job = run_jobs.get_job(job_id)
+        if job is not None:
+            if job.state in ("queued", "running"):
+                return job.state, None, None, job.origin
+            if job.state == "done":
+                return "done", job.result, None, job.origin
+            return job.state, job.snapshot or None, job.error, job.origin
+        record = run_jobs.load_run(job_id)
     if record:
         rec_state = record.get("state", "done")
         return rec_state, record.get("final") or {}, record.get("error"), record.get("origin", "audit")
@@ -245,14 +292,20 @@ def _render_job_progress(job_id: str):
     user_slug, _user_display = get_current_user()
     job_owner = getattr(job, "owner", "") or "local"
     is_owner = job_owner == user_slug
+    origin_tab_lbl = {
+        "audit": "from Audit paper tab",
+        "idea": "from Explore topic tab",
+        "draft": "from Cite draft tab",
+    }.get(str(job.origin or ""), "from active run view")
 
     with st.container(border=True):
+        short_job_lbl = pipeline_status.short_text(job.label, 68)
         if job.state == "queued":
             pos = run_jobs.queue_position(job_id)
             pos_str = f"#{pos} in fair queue" if pos is not None else "in fair queue"
             col_hdr, col_btn = st.columns([3, 1])
             with col_hdr:
-                st.markdown(f"##### Queued — {pos_str}: `{job.label}`")
+                st.markdown(f"##### Queued — {pos_str}: `{short_job_lbl}`")
             with col_btn:
                 if is_owner:
                     if st.button(
@@ -261,7 +314,7 @@ def _render_job_progress(job_id: str):
                         type="secondary",
                         use_container_width=True,
                     ):
-                        run_jobs.cancel_job(job_id, reason=f"Cancelled by {user_slug}")
+                        run_jobs.cancel_job(job_id, reason=origin_tab_lbl)
                         st.rerun(scope="app")
                 else:
                     st.caption(f"Owner: {getattr(job, 'owner_display', '') or job_owner}")
@@ -272,9 +325,22 @@ def _render_job_progress(job_id: str):
             )
             return
 
+        from research_assistant.ui.status import (
+            format_elapsed_runtime,
+            render_active_document_and_tqdm,
+            render_pipeline_activity_log,
+            render_workflow_stepper,
+        )
+
+        status = pipeline_status.get_status(job_id=job_id)
+        elapsed_str = format_elapsed_runtime(status.get("started_at") or getattr(job, "started_at", None))
+        elapsed_badge = f" · ⏱️ `{elapsed_str}`" if elapsed_str else ""
+
         col_hdr, col_btn = st.columns([3, 1])
         with col_hdr:
-            st.markdown(f"##### Running: `{job.label}`")
+            auto_att = int((getattr(job, "metadata", None) or {}).get("auto_resume_attempts", 0) or 0)
+            resumed_tag = " *(auto-resumed from timeout)*" if auto_att > 0 else ""
+            st.markdown(f"##### Running: `{short_job_lbl}`{elapsed_badge}{resumed_tag}")
         with col_btn:
             if is_owner:
                 if st.button(
@@ -283,44 +349,57 @@ def _render_job_progress(job_id: str):
                     type="secondary",
                     use_container_width=True,
                 ):
-                    run_jobs.cancel_job(job_id, reason=f"Stopped by {user_slug}")
+                    run_jobs.cancel_job(job_id, reason=origin_tab_lbl)
                     st.rerun(scope="app")
             else:
                 st.caption(f"Owner: {getattr(job, 'owner_display', '') or job_owner}")
+
         if job.origin == "draft":
-            # Not a pipeline run: pipeline_status has no steps for it, and its
-            # progress bar would show another run's stage.
             st.caption(
-                "This runs on the server, one model call per sentence or citation, so a long draft "
-                "takes a while. You can refresh this page or come back later — the result will be here."
+                "Runs on the server one model call per sentence or citation. You can refresh this page "
+                "or come back later — the result will be waiting here."
             )
-            return
-        st.caption(
-            "This run continues on the server. You can refresh this page, open it in another tab, "
-            "or come back later — the URL keeps the job id, and the report will be here when it finishes."
-        )
-        status = pipeline_status.get_status(job_id=job_id)
-        stage = status.get("stage_label") or "Starting"
-        try:
-            step, total = int(status.get("current_step") or 1), int(status.get("total_steps") or 5)
-        except (ValueError, TypeError):
-            step, total = 1, 5
-        try:
-            item_c, item_t = int(status.get("item_current") or 0), int(status.get("item_total") or 0)
-        except (ValueError, TypeError):
-            item_c, item_t = 0, 0
-        if item_t > 0:
-            st.progress(min(1.0, max(0.0, item_c / item_t)), text=f"Step {step}/{total}: {stage} — {item_c}/{item_t}")
         else:
-            st.progress(min(1.0, max(0.0, step / max(1, total))), text=f"Step {step}/{total}: {stage}")
-        if status.get("detail"):
-            st.caption(status["detail"])
-        if status.get("recent_events"):
-            with st.expander("Activity log", expanded=False):
-                for ev in reversed(status["recent_events"][-8:]):
-                    st.write(ev)
-        if job.snapshot:
+            st.caption(
+                "Runs on the server even if you refresh this page or switch tabs — the URL tracks this job "
+                "and streams live results below as each stage finishes."
+            )
+
+        render_workflow_stepper(status)
+        render_active_document_and_tqdm(status, include_stage_prefix=True)
+
+        render_pipeline_activity_log(
+            status,
+            expanded=True,
+            max_items=35,
+            title="Pipeline activity log",
+            show_when_empty=False,
+            expander_key=f"job_activity_log_{job_id}",
+        )
+
+        if job.origin != "draft" and job.snapshot:
             _render_seed_and_downloads(job.snapshot.get("query") or job.label, job.snapshot)
+            if isinstance(job.snapshot.get("citation_audit"), dict):
+                from research_assistant.ui.audit import _render_seed_citation_audit
+
+                _render_seed_citation_audit(
+                    job.snapshot,
+                    origin=f"{job.origin}_live",
+                    is_streaming=True,
+                )
+
+
+def _clear_tab_results_for_origin(origin: str) -> None:
+    if origin == "idea":
+        st.session_state.pop("idea_result", None)
+        st.session_state.pop("idea_query", None)
+    elif origin == "draft":
+        st.session_state.pop("batch_result", None)
+    else:
+        st.session_state.pop("audit_result", None)
+        st.session_state.pop("audit_query", None)
+        st.session_state.pop("build_result", None)
+        st.session_state.pop("build_query", None)
 
 
 def _render_interrupted_run_prompt(
@@ -330,26 +409,29 @@ def _render_interrupted_run_prompt(
     job_id: Optional[str] = None,
     final: Optional[dict] = None,
 ) -> None:
-    """Prompt the user when an audit run is stopped or interrupted:
-    ask if they want to restart from the beginning or move onto a new paper.
+    """Prompt the user when a run timed out, stopped, or was interrupted:
+    offer clean resumption from the checkpoint, full restart from beginning, or dismissal.
     """
     from research_assistant.shared import run_jobs, pipeline_status
 
     job = run_jobs.get_job(job_id) if job_id else None
     record = run_jobs.load_run(job_id) if job_id else None
 
-    # Determine metadata / inputs
     metadata = {}
     if job and getattr(job, "metadata", None):
         metadata.update(job.metadata)
     if record and record.get("metadata"):
         metadata.update(record["metadata"])
 
+    final_snap = final if isinstance(final, dict) else {}
+    if not final_snap and record and isinstance(record.get("final"), dict):
+        final_snap = record["final"]
+
     inputs = metadata.get("inputs") or {}
     seed_file_path = (
         metadata.get("seed_file_path")
         or inputs.get("seed_file")
-        or (final.get("seed_path") if isinstance(final, dict) else None)
+        or final_snap.get("seed_path")
         or (job.snapshot.get("seed_file") if job and job.snapshot else None)
         or (job.snapshot.get("seed_path") if job and job.snapshot else None)
     )
@@ -357,30 +439,137 @@ def _render_interrupted_run_prompt(
         metadata.get("label")
         or (job.label if job else None)
         or (record.get("label") if record else None)
-        or (os.path.basename(seed_file_path) if seed_file_path else "paper")
+        or (os.path.basename(seed_file_path) if seed_file_path else "run")
     )
 
-    reason = error or (final.get("stopped") if isinstance(final, dict) else None)
+    interrupted_meta = (record.get("interrupted") if isinstance(record, dict) else None) or {}
+    can_resume = bool(job_id and record and run_jobs.can_rehydrate_job(record))
+
+    reason = error or final_snap.get("stopped")
     if not reason:
-        reason = "The citation audit was interrupted or stopped before completion."
+        if state == "timed_out":
+            reason = "The previous run timed out before completion — progress was checkpointed safely."
+        elif origin == "idea":
+            reason = "Topic exploration was interrupted before completion."
+        elif origin == "draft":
+            reason = "Draft processing was interrupted before completion."
+        else:
+            reason = "The citation audit was interrupted or stopped before completion."
+
+    title_prefix = (
+        "Topic exploration"
+        if origin == "idea"
+        else ("Draft run" if origin == "draft" else "Citation audit")
+    )
 
     with st.container(border=True):
         if state == "failed":
-            st.error(f"**Citation audit error**: {reason}")
+            st.error(f"**{title_prefix} error**: {reason}")
+        elif state == "timed_out":
+            st.warning(f"**{title_prefix} timed out**: {reason}")
         else:
-            st.warning(f"**Citation audit interrupted**: {reason}")
+            st.warning(f"**{title_prefix} interrupted**: {reason}")
 
         if seed_file_path:
             st.caption(f"Paper: `{os.path.basename(seed_file_path)}`")
+        elif label:
+            st.caption(f"Run: `{label}`")
+
+        ckpt_bits = []
+        if isinstance(interrupted_meta, dict) and interrupted_meta.get("stage_label"):
+            s_lbl = interrupted_meta.get("stage_label")
+            s_cur = interrupted_meta.get("current_step")
+            s_tot = interrupted_meta.get("total_steps")
+            step_part = f" (Step {s_cur}/{s_tot})" if s_cur and s_tot else ""
+            item_cur = int(interrupted_meta.get("item_current") or 0)
+            item_tot = int(interrupted_meta.get("item_total") or 0)
+            item_part = f" — {item_cur}/{item_tot}" if item_tot > 0 else ""
+            ckpt_bits.append(f"Reached **{s_lbl}**{step_part}{item_part}")
+        done_nodes = final_snap.get("completed_nodes")
+        if isinstance(done_nodes, list) and done_nodes:
+            ckpt_bits.append("Completed stages: `" + ", ".join(str(n) for n in done_nodes) + "`")
+        if ckpt_bits:
+            st.caption(" · ".join(ckpt_bits))
 
         st.markdown("##### What would you like to do?")
-        st.write("Restart the pipeline from the beginning for this paper, or start with a new paper.")
+        if can_resume:
+            st.write(
+                "Resume cleanly from the last saved checkpoint (skipping already-completed stages and items), "
+                "restart from the beginning, or move on to a new run."
+            )
+            resume_btn_lbl = (
+                "▶️ Resume from Point of Timeout"
+                if state == "timed_out"
+                else "▶️ Resume from Last Checkpoint"
+            )
+            if st.button(
+                resume_btn_lbl,
+                type="primary",
+                use_container_width=True,
+                key=f"btn_resume_{job_id or 'interrupted'}",
+            ):
+                if job_id and run_jobs.is_job_unwinding(job_id):
+                    st.warning("Previous run is still stopping; please wait a moment and try again.", icon="⏳")
+                else:
+                    try:
+                        resumed_job = run_jobs.resume_job(job_id, manual=True, force=False)
+                    except run_jobs.JobQueueLimitReached as exc:
+                        st.warning(
+                            f"You already have {exc.limit} queued job(s). "
+                            "Wait for one to start or cancel a queued run first.",
+                            icon="⏳",
+                        )
+                        resumed_job = None
+                    except run_jobs.JobBusy as busy:
+                        st.warning(
+                            f"A run is already active on the server ({busy.job.label}). "
+                            "Wait for it to finish, then resume.",
+                            icon="⏳",
+                        )
+                        resumed_job = None
+                    if resumed_job is not None:
+                        _clear_tab_results_for_origin(origin)
+                        st.query_params["job"] = job_id
+                        st.session_state["active_job"] = job_id
+                        st.session_state["active_job_origin"] = origin
+                        st.rerun(scope="app")
+        else:
+            st.write("Restart the pipeline from the beginning for this paper, or start with a new paper.")
 
         c_restart, c_new = st.columns(2)
         with c_restart:
-            if st.button("Restart Pipeline from Beginning", type="primary", use_container_width=True, key=f"btn_restart_{job_id or 'interrupted'}"):
+            restart_type = "secondary" if can_resume else "primary"
+            if st.button(
+                "Restart Pipeline from Beginning",
+                type=restart_type,
+                use_container_width=True,
+                key=f"btn_restart_{job_id or 'interrupted'}",
+            ):
                 if job_id and run_jobs.is_job_unwinding(job_id):
                     st.warning("Previous run is still stopping; please wait a moment and try again.", icon="⏳")
+                elif can_resume and job_id:
+                    try:
+                        restarted_job = run_jobs.resume_job(job_id, manual=True, force=True)
+                    except run_jobs.JobQueueLimitReached as exc:
+                        st.warning(
+                            f"You already have {exc.limit} queued job(s). "
+                            "Wait for one to start or cancel a queued run first.",
+                            icon="⏳",
+                        )
+                        restarted_job = None
+                    except run_jobs.JobBusy as busy:
+                        st.warning(
+                            f"A run is already active on the server ({busy.job.label}). "
+                            "Wait for it to finish, then restart.",
+                            icon="⏳",
+                        )
+                        restarted_job = None
+                    if restarted_job is not None:
+                        _clear_tab_results_for_origin(origin)
+                        st.query_params["job"] = job_id
+                        st.session_state["active_job"] = job_id
+                        st.session_state["active_job_origin"] = origin
+                        st.rerun(scope="app")
                 else:
                     if job_id:
                         pipeline_status.clear_cancel_request(job_id=job_id)
@@ -397,10 +586,7 @@ def _render_interrupted_run_prompt(
                         )
                     st.query_params.pop("job", None)
                     st.session_state.pop("active_job", None)
-                    st.session_state.pop("audit_result", None)
-                    st.session_state.pop("audit_query", None)
-                    st.session_state.pop("build_result", None)
-                    st.session_state.pop("build_query", None)
+                    _clear_tab_results_for_origin(origin)
                     if job_id:
                         run_jobs.remove_job(job_id)
 
@@ -408,7 +594,7 @@ def _render_interrupted_run_prompt(
                     if metadata.get("audit_only") and seed_file_path:
                         from research_assistant.ui.audit import _start_audit_job
                         started = _start_audit_job(seed_file_path, label=label, origin=origin, force=True)
-                    elif seed_file_path:
+                    elif seed_file_path or (inputs.get("query") or "").strip() or inputs.get("seed_url"):
                         started = _start_pipeline_job(
                             query=inputs.get("query", ""),
                             seed_url_val=inputs.get("seed_url"),
@@ -424,7 +610,8 @@ def _render_interrupted_run_prompt(
                         st.rerun(scope="app")
 
         with c_new:
-            if st.button("Move onto a New Paper", use_container_width=True, key=f"btn_new_{job_id or 'interrupted'}"):
+            dismiss_lbl = "Move on to a New Paper" if origin == "audit" else "Dismiss & Start New Run"
+            if st.button(dismiss_lbl, use_container_width=True, key=f"btn_new_{job_id or 'interrupted'}"):
                 if job_id and run_jobs.is_job_unwinding(job_id):
                     st.warning("Previous run is still stopping; please wait a moment and try again.", icon="⏳")
                 else:
@@ -435,6 +622,8 @@ def _render_interrupted_run_prompt(
                                 active=False, stage="idle", stage_label="Idle",
                                 detail="Ready for new paper", allow_clear_cancel=True,
                             )
+                        run_jobs.dismiss_run(job_id)
+                        run_jobs.remove_job(job_id)
                     elif not (run_jobs.list_active_jobs() or run_jobs.list_active_slots()):
                         pipeline_status.clear_cancel_request()
                         pipeline_status.set_status(
@@ -444,12 +633,7 @@ def _render_interrupted_run_prompt(
                     st.query_params.pop("job", None)
                     st.session_state.pop("active_job", None)
                     st.session_state.pop("active_job_origin", None)
-                    st.session_state.pop("audit_result", None)
-                    st.session_state.pop("audit_query", None)
-                    st.session_state.pop("build_result", None)
-                    st.session_state.pop("build_query", None)
-                    if job_id:
-                        run_jobs.remove_job(job_id)
+                    _clear_tab_results_for_origin(origin)
                     st.rerun(scope="app")
 
 
@@ -473,16 +657,47 @@ def _draft_job_kind(job_id: str) -> Optional[str]:
     return (record.get("metadata") or {}).get("kind") if record else None
 
 
-def _handle_job_state(origin: str) -> bool:
-    """Show a running job, adopt a finished one, explain a failed one.
+def _discover_unattached_user_job(origin: str) -> Optional[str]:
+    """Attach a returning user to their auto-resumed or timed-out run when `?job=` is absent."""
+    from research_assistant.shared import run_jobs
 
-    The job id comes from this session (it started the run) or from the
-    URL (the page was refreshed, or opened elsewhere). Returns True when a
-    running job was rendered and the tab should show nothing else.
+    user_slug, _user_display = get_current_user()
+    for active_j in run_jobs.list_active_jobs():
+        j_owner = getattr(active_j, "owner", "") or "local"
+        auto_att = int((getattr(active_j, "metadata", None) or {}).get("auto_resume_attempts", 0) or 0)
+        if j_owner == user_slug and active_j.origin == origin and auto_att > 0:
+            return active_j.job_id
+
+    in_test_harness = "unittest" in sys.modules or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    if in_test_harness and not getattr(run_jobs, "_ENABLE_UI_DISCOVERY_IN_TESTS", False):
+        return None
+
+    run_jobs.ensure_startup_reconciled()
+    for active_j in run_jobs.list_active_jobs():
+        j_owner = getattr(active_j, "owner", "") or "local"
+        if j_owner == user_slug and active_j.origin == origin:
+            return active_j.job_id
+
+    resumable = run_jobs.list_resumable_runs(origin=origin, owner=user_slug, limit=1)
+    for rec in resumable:
+        if rec.get("state") == "timed_out":
+            return rec.get("job_id")
+    return None
+
+
+def _handle_job_state(origin: str) -> bool:
+    """Show a running job, adopt a finished one, explain a failed or timed-out one.
+
+    The job id comes from this session (it started the run), from the URL
+    (the page was refreshed, or opened elsewhere), or from startup timeout
+    reconciliation for this user. Returns True when a running job or recovery
+    card was rendered and the tab should show nothing else.
     """
     job_id = st.session_state.get("active_job") or st.query_params.get("job")
     if not job_id:
-        return False
+        job_id = _discover_unattached_user_job(origin)
+        if not job_id:
+            return False
     state, final, error, job_origin = _resolve_job(job_id)
     if job_origin not in (None, origin):
         return False  # belongs to the other tab
@@ -501,6 +716,15 @@ def _handle_job_state(origin: str) -> bool:
             _render_interrupted_run_prompt(origin=origin, state="stopped", error=final.get("stopped"), job_id=job_id, final=final)
             return True
         return False
+    if state == "timed_out":
+        _render_interrupted_run_prompt(
+            origin=origin,
+            state="timed_out",
+            error=error,
+            job_id=job_id,
+            final=final,
+        )
+        return True
     if state in ("failed", "cancelled"):
         if origin == "draft":
             # Say it once, then forget the job: left in the URL, a failed run's

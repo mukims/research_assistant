@@ -165,7 +165,11 @@ def main():
     ap.add_argument("--source", action="append", default=None, help="restrict to these sources (repeatable)")
     ap.add_argument("--out", default=RESULTS_DIR)
     ap.add_argument("--compare", nargs=2, metavar=("A", "B"))
+    ap.add_argument("--record-telemetry", action="store_true")
     args = ap.parse_args()
+
+    if not args.record_telemetry and os.environ.get("CITATION_RECORD_EVAL_METRICS") != "1":
+        os.environ.setdefault("CITATION_METRICS_ENABLED", "0")
 
     if args.compare:
         with open(args.compare[0]) as fa, open(args.compare[1]) as fb:

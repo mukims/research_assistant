@@ -9,10 +9,10 @@ from research_assistant.ui.results import _render_build
 from research_assistant.ui.status import _render_live_pipeline_status
 
 STARTER_IDEAS = [
-    "Topological protection in disordered quantum wires",
-    "Twisted bilayer graphene flat-band superconductivity",
-    "Majorana bound states in semiconductor-superconductor nanowires",
-    "Solid-state electrolyte interface stability in lithium batteries",
+    "PD-1 blockade resistance mechanisms in non-small-cell lung cancer",
+    "KV-cache quantization and speculative decoding in large language models",
+    "Solid-state electrolyte interface stability in lithium-metal batteries",
+    "CRISPR base-editing off-target fidelity in primary human T cells",
 ]
 
 
@@ -39,53 +39,52 @@ def render_idea_tab():
         query = st.text_input(
             "Research topic",
             value=prefill,
-            placeholder="topological protection in disordered quantum wires",
+            placeholder="e.g. PD-1 blockade resistance mechanisms in non-small-cell lung cancer",
             help="Enter a research topic, question, or hypothesis.",
         )
-        with st.expander("Options", expanded=False):
-            col_url, col_file = st.columns(2)
-            with col_url:
-                seed_url = st.text_input(
-                    "Seed paper URL (optional)",
-                    placeholder="https://arxiv.org/abs/2401.12345 — or leave blank to search automatically",
-                    help="Accepts an arXiv link or a direct .pdf URL to seed discovery directly.",
-                )
-            with col_file:
-                uploaded_seed = st.file_uploader(
-                    "Seed paper PDF (optional)",
-                    type=["pdf"],
-                    key="idea_seed_file_uploader",
-                    help="Upload a seed PDF directly instead of fetching from external repositories.",
-                )
+        col_url, col_file = st.columns(2)
+        with col_url:
+            seed_url = st.text_input(
+                "Seed paper URL (optional)",
+                placeholder="https://arxiv.org/abs/2401.12345 — or leave blank to search automatically",
+                help="Accepts an arXiv link or a direct .pdf URL to seed discovery directly.",
+            )
+        with col_file:
+            uploaded_seed = st.file_uploader(
+                "Seed paper PDF (optional)",
+                type=["pdf"],
+                key="idea_seed_file_uploader",
+                help="Upload a seed PDF directly instead of fetching from external repositories.",
+            )
 
-            c1, c2, c3, c4, c5 = st.columns(5)
-            ask = c1.toggle(
-                "Synthesize answer",
-                value=True,
-                help="Formulate related-work synthesis across discovered papers.",
-            )
-            audit_seed = c2.toggle(
-                "Audit seed citations",
-                value=False,
-                help="Verify in-text citations from the seed paper against retrieved evidence.",
-            )
-            synthesis_mode = c3.selectbox(
-                "Synthesis depth",
-                options=["map_reduce", "single"],
-                index=0,
-                format_func=lambda m: "Deep (Map-Reduce notes)" if m == "map_reduce" else "Fast (Single-pass)",
-                help="Map-Reduce reads every shortlisted paper and extracts notes before synthesis; Single-pass synthesizes directly.",
-            )
-            force = c4.toggle(
-                "Force re-run",
-                value=False,
-                help="Re-run pipeline stages even if already cached.",
-            )
-            enable_ocr = c5.toggle(
-                "Enable OCR",
-                value=True,
-                help="Enable OCR for scanned seed papers or notes lacking a digital text layer.",
-            )
+        c1, c2, c3, c4, c5 = st.columns(5)
+        ask = c1.toggle(
+            "Synthesize answer",
+            value=True,
+            help="Formulate related-work synthesis across discovered papers.",
+        )
+        audit_seed = c2.toggle(
+            "Audit seed citations",
+            value=False,
+            help="Verify in-text citations from the seed paper against retrieved evidence.",
+        )
+        synthesis_mode = c3.selectbox(
+            "Synthesis depth",
+            options=["single", "map_reduce"],
+            index=0,
+            format_func=lambda m: "Deep (Map-Reduce notes)" if m == "map_reduce" else "Fast (Single-pass)",
+            help="Single-pass synthesizes directly; Map-Reduce reads every shortlisted paper and extracts notes before synthesis.",
+        )
+        force = c4.toggle(
+            "Force re-run",
+            value=False,
+            help="Re-run pipeline stages even if already cached.",
+        )
+        enable_ocr = c5.toggle(
+            "Enable OCR",
+            value=True,
+            help="Enable OCR for scanned seed papers or notes lacking a digital text layer.",
+        )
 
         submitted_idea = st.form_submit_button("Explore topic", type="primary")
 

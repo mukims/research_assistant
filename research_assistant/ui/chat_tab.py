@@ -67,7 +67,7 @@ def render_chat_tab(chunks):
             STARTERS_BY_MODE = {
                 "explore": [
                     "What are the central findings and overarching themes across these papers?",
-                    "How is the primary physical phenomenon modelled across the corpus?",
+                    "How is the core mechanism or methodology modelled across the corpus?",
                     "What are the latest discoveries and their broader implications?",
                 ],
                 "gaps": [

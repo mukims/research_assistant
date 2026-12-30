@@ -440,6 +440,51 @@ class LanceTableAdapter:
         rows.sort(key=lambda r: int(r.get("seq", 0)))
         return [(int(r.get("seq", 0)), r.get("text", ""), row_to_metadata(r)) for r in rows]
 
+    def get_linked_chunks(
+        self,
+        document: str,
+        linked_seqs_csv: str,
+        exclude_types: Optional[set] = None,
+        max_links: int = 2,
+    ) -> list[tuple[int, str, dict]]:
+        """Fetch cross-linked companion chunks (e.g. Table 1, Figure 2, Footnote 3) across stored_forms."""
+        if not document or not linked_seqs_csv:
+            return []
+        seq_ints: list[int] = []
+        for tok in str(linked_seqs_csv).split(","):
+            tok_s = tok.strip()
+            if tok_s.isdigit():
+                seq_ints.append(int(tok_s))
+            if len(seq_ints) >= max_links:
+                break
+        if not seq_ints:
+            return []
+
+        doc_esc = document.replace(chr(39), chr(39) * 2)
+        seq_csv = ", ".join(str(x) for x in seq_ints)
+        conds = [f"document = '{doc_esc}'", f"seq IN ({seq_csv})"]
+        if exclude_types:
+            quoted = ", ".join(f"'{t.replace(chr(39), chr(39)*2)}'" for t in sorted(exclude_types))
+            conds.append(f"stored_form NOT IN ({quoted})")
+        where_sql = " AND ".join(conds)
+        try:
+            rows = self.table.search().where(where_sql).limit(max_links * 2).to_list()
+        except Exception as e:
+            logger.debug("Linked chunk fetch failed for %s (%s): %s", document, linked_seqs_csv, e)
+            return []
+        rows.sort(key=lambda r: int(r.get("seq", 0)))
+        out: list[tuple[int, str, dict]] = []
+        seen_seqs: set[int] = set()
+        for r in rows:
+            s_val = int(r.get("seq", 0))
+            if s_val in seen_seqs:
+                continue
+            seen_seqs.add(s_val)
+            out.append((s_val, r.get("text", ""), row_to_metadata(r)))
+            if len(out) >= max_links:
+                break
+        return out
+
     def get_neighbours(
         self,
         document: str,
@@ -447,12 +492,23 @@ class LanceTableAdapter:
         seq: int,
         window: int = 1,
         exclude_types: Optional[set] = None,
+        figure_id: Optional[str] = None,
     ) -> tuple[str, str]:
         """
         Fetch adjacent chunks belonging to the same document and stored_form.
+        For discrete non-contiguous artifacts (``caption``, ``table``, ``formula``,
+        ``footnote``), adjacent ``seq`` rows are only returned when they share the
+        same non-empty *figure_id* (e.g. multi-chunk split Markdown tables), preventing
+        ``Figure 1`` or ``Table 1`` from contaminating ``Figure 2``.
         Returns (context_before, context_after).
         """
         if window <= 0:
+            return "", ""
+
+        sf_low = (stored_form or "").strip().lower()
+        non_contiguous = sf_low in {"caption", "table", "formula", "footnote"}
+        clean_fig_id = (figure_id or "").strip()
+        if non_contiguous and not clean_fig_id:
             return "", ""
 
         conds = [
@@ -471,6 +527,12 @@ class LanceTableAdapter:
         except Exception as e:
             logger.warning("Neighbour fetch failed: %s", e)
             return "", ""
+
+        if non_contiguous:
+            rows = [
+                r for r in rows
+                if str(row_to_metadata(r).get("figure_id") or "").strip() == clean_fig_id
+            ]
 
         rows.sort(key=lambda r: r.get("seq", 0))
         before = [r.get("text", "") for r in rows if r.get("seq", 0) < seq]

@@ -61,6 +61,22 @@ class TestFormatContext(unittest.TestCase):
     def test_empty(self):
         self.assertEqual(cc.format_context([], 100), ("", []))
 
+    def test_expanded_neighbours_vlm_and_dedupe_in_delivered_text(self):
+        h1 = _hit(1, "a.pdf", "Primary prose one", section="results")
+        h1["context_before"] = "Neighbour zero"
+        h1["context_after"] = "Shared bridge\n[Table 1] 623 F/g"
+        h1["formatted_text"] = "Primary prose one\n[VLM Visual Readout]: Peak at 623 F/g"
+        h2 = _hit(2, "a.pdf", "Primary prose two", section="results")
+        h2["context_before"] = "Shared bridge\n[Table 1] 623 F/g"
+        h2["context_after"] = "Neighbour three"
+
+        text, sources = cc.format_context([h1, h2], max_chars=4000)
+        self.assertIn("[VLM Visual Readout]: Peak at 623 F/g", text)
+        self.assertIn("[Table 1] 623 F/g", text)
+        self.assertEqual(text.count("[Table 1] 623 F/g"), 1)
+        self.assertIn("[VLM Visual Readout]", sources[0]["delivered_text"])
+        self.assertIn("Neighbour three", sources[1]["delivered_text"])
+
 
 class TestFitHistory(unittest.TestCase):
     def _hist(self, n_pairs, chars=40):

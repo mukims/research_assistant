@@ -73,5 +73,13 @@ class TestIndexVersionNames(unittest.TestCase):
         got = _probe(CITATION_CHUNK_TARGET_CHARS="900", CITATION_CHUNK_MAX_CHARS="1400")
         self.assertEqual((got["target"], got["max"]), (900, 1400))
 
+    def test_v5_defaults_to_bge_m3_text_only_and_suffixes_every_name(self):
+        got = _probe(CITATION_INDEX_VERSION="5")
+        self.assertEqual(got["v"], 5)
+        self.assertEqual(got["chunks"], "physics_papers_v5")
+        self.assertEqual(got["summaries"], "physics_summaries_v5")
+        self.assertEqual(got["manifest"], "ingested_v5.json")
+        self.assertEqual((got["embed"], got["images"]), ("bge-m3", False))
+
     def test_tei_cache_dir_is_the_one_agent1_uses(self):
         self.assertEqual(_probe()["tei_dir"], "grobid_output")

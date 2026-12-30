@@ -150,14 +150,17 @@ def _request_with_retry(url: str, params: dict):
 
         status_code = getattr(resp, "status_code", None)
         if isinstance(status_code, int) and status_code in _RETRYABLE_STATUS_CODES and attempt == 0:
+            hdrs = getattr(resp, "headers", None)
+            raw_retry: float | None = None
+            if hasattr(hdrs, "get") and hdrs.get("Retry-After"):
+                try:
+                    raw_retry = float(hdrs.get("Retry-After"))
+                except (ValueError, TypeError):
+                    raw_retry = None
+            if status_code == 429 and raw_retry is not None and raw_retry > 15.0:
+                resp.raise_for_status()
             if not is_mocked:
-                retry_after = 1.5
-                hdrs = getattr(resp, "headers", None)
-                if isinstance(hdrs, dict) and hdrs.get("Retry-After"):
-                    try:
-                        retry_after = min(10.0, max(0.5, float(hdrs["Retry-After"])))
-                    except (ValueError, TypeError):
-                        pass
+                retry_after = min(10.0, max(0.5, raw_retry)) if raw_retry is not None else 1.5
                 time.sleep(retry_after)
             continue
 

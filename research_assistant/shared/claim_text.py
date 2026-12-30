@@ -310,13 +310,20 @@ def claim_quality(claim: str) -> list[str]:
 _SOFTWARE_REF_RE = re.compile(
     r"(users?'?\s+guide|user\s+manual|\bmanual\b|\bsoftware\b|\bpackage\b|\blibrary\b|"
     r"\btoolkit\b|\btoolbox\b|\balgorithm\s+\d+|\bversion\s+\d|\bv\d+\.\d|\bgithub\b|"
-    r"\bzenodo\b|\bdocumentation\b)",
+    r"\bhuggingface\b|\bpypi\b|\bcran\b|\bbioconductor\b|\bzenodo\b|\bdocumentation\b|"
+    r"\bpytorch\b|\btensorflow\b|\bscikit[- ]learn\b|\bscipy\b|\bnumpy\b|"
+    r"\bdeseq2\b|\bgatk\b|\bbwa(?:-mem)?\b|\bsamtools\b|\bimagej\b|\bfiji\b|"
+    r"\bgraphpad\s+prism\b|\bspss\b|\bstata\b)",
     re.I,
 )
 _SOFTWARE_CONTEXT_RE = re.compile(
     r"\b(package|code|software|library|toolkit|toolbox|implementation|solver|routine|"
-    r"implemented (?:in|with|using)|written in|computed (?:with|using)|performed (?:with|using)|"
-    r"calculated (?:with|using)|simulated (?:with|using))\b",
+    r"implemented (?:in|with|using)|written in|computed (?:with|using)|performed (?:with|using|in)|"
+    r"calculated (?:with|using)|simulated (?:with|using)|"
+    r"(?:trained|fine[- ]tuned|tokenized|preprocessed|aligned|quantified|analyzed|analysed|fitted)\s+"
+    r"(?:in|with|using)\s+(?:the\s+)?(?:pytorch|tensorflow|jax|scikit[- ]learn|huggingface|vllm|"
+    r"scipy|numpy|pandas|r|bioconductor|deseq2|gatk|bwa(?:-mem)?|star|samtools|imagej|fiji|"
+    r"graphpad\s+prism|prism|spss|stata|sas|matlab)?)\b",
     re.I,
 )
 _POINTER_RE = re.compile(
@@ -352,7 +359,9 @@ _METHOD_RE = re.compile(
 _COMPUTATIONAL_SETUP_RE = re.compile(
     r"\b(exchange[- ]correlation\s+functional|basis\s+sets?|\bpseudopotentials?\b|"
     r"projector[- ]augmented[- ]wave|\bGGA[- ]PBE\b|\bB3LYP\b|\bHSE06\b|"
-    r"(?:calculations?|simulations?|computations?|relaxations?|optimizations?)\s+"
+    r"reference\s+genome\s+(?:GRCh3[78]|hg19|hg38|mm10)|"
+    r"(?:statistical\s+analyses?|calculations?|simulations?|computations?|relaxations?|optimizations?|"
+    r"sequence\s+alignments?|variant\s+calling)\s+"
     r"(?:were|are)\s+(?:carried\s+out|performed|conducted|done)\s+(?:using|with|within|in|by))\b",
     re.I,
 )

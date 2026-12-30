@@ -28,7 +28,8 @@ deploy/local.sh down            # stop the GROBID container (or: make down)
   fewer downloads).
 * **Ollama** is checked, not managed. It is reported as up with its model count,
   or as not reachable, which is fine if you use a hosted chat backend (note that
-  index v3 embeddings still default to `embeddinggemma-2` via Ollama).
+  local embeddings default to `embeddinggemma-2` on Index v3, or `bge-m3` when
+  `CITATION_INDEX_VERSION=5` is set).
 * **Live `.env` reload.** Credential and contact updates written to `.env` or
   `data/.env` (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `UNPAYWALL_EMAIL`,
   `OPENALEX_API_KEY`, `S2_API_KEY`) are picked up automatically on subsequent UI
@@ -116,13 +117,13 @@ printf '%s' "$GEMINI_API_KEY" | gcloud secrets create marvin-gemini-api-key \
 deploy/gcp_deploy.sh --project YOUR_PROJECT_ID --backend gemini
 ```
 
-### CPU VM + Vertex Gemma (Scheduled `e2-highmem-16` + Local `embeddinggemma-2`)
+### CPU VM + Vertex Gemma (Scheduled `e2-highmem-16` + Local `bge-m3` Index v5)
 
 Runs Marvin on a single scheduled CPU VM (`e2-highmem-16`, 16 vCPU / 128 GB RAM in `europe-west1-b` by default) with:
-- **LLM backend (`LLM_BACKEND=vertex`):** All chat, paper summaries, synthesis, and citation judgements run on Vertex AI **Gemma 4 26B A4B MaaS** (`google/gemma-4-26b-a4b-it-maas`) using the VM service account's auto-refreshed OAuth token (no `GEMINI_API_KEY`).
-- **Embeddings (`embeddinggemma-2` on CPU Ollama):** Preserves **LanceDB Index v3** and multimodal figure-image search on a dedicated persistent SSD/balanced disk (`/mnt/disks/data`), so your workstation `data/` corpus copies over directly without re-embedding.
-- **5-User Multi-Lane Concurrency:** `vm-startup.sh` auto-scales by vCPU count — on 16+ vCPUs (`e2-highmem-16`) it configures `CITATION_DOCLING_NUM_THREADS=3`, `CITATION_INGEST_WORKERS=2`, `CITATION_MAX_CONCURRENT_PIPELINES=2`, `CITATION_MAX_CONCURRENT_READONLY_JOBS=5`, `CITATION_MAX_QUEUED_JOBS_PER_USER=3`, and `OLLAMA_NUM_PARALLEL=4` (and on 8–15 vCPUs: `CITATION_DOCLING_NUM_THREADS=4`, `CITATION_INGEST_WORKERS=1`, `CITATION_MAX_CONCURRENT_PIPELINES=1`, `CITATION_MAX_CONCURRENT_READONLY_JOBS=5`, `CITATION_MAX_QUEUED_JOBS_PER_USER=3`, `OLLAMA_NUM_PARALLEL=4`).
-- **HTTPS + Password Gate:** Only Caddy publishes ports `80`/`443` (automatic Let's Encrypt TLS); `vm-startup.sh` fetches `APP_PASSWORD` from Secret Manager into a `0600` root-only env file and refuses to start the stack if the secret is missing or empty.
+- **LLM backend (`LLM_BACKEND=vertex`):** All chat, paper summaries, synthesis, VLM figure/formula enrichment, and citation judgements run on Vertex AI **Gemma 4 26B A4B MaaS** (`google/gemma-4-26b-a4b-it-maas`) using the VM service account's auto-refreshed OAuth token (no `GEMINI_API_KEY`).
+- **Embeddings (`bge-m3` on CPU Ollama, Index v5):** `vm-startup.sh` configures `CITATION_INDEX_VERSION=5`, `CITATION_EMBED_MODEL=bge-m3` (`1024-d`, 8,192-token window), `CITATION_FIGURE_VLM_ENABLED=1`, and `CITATION_DOCLING_FORMULA_ENGINE=vlm` on a dedicated persistent balanced disk (`/mnt/disks/data`), pulling `bge-m3` once on first boot (`ollama pull bge-m3`).
+- **5-User Multi-Lane Concurrency & 7-Day Cookie Auth:** `vm-startup.sh` auto-scales by vCPU count — on 16+ vCPUs (`e2-highmem-16`) it configures `CITATION_DOCLING_NUM_THREADS=3`, `CITATION_INGEST_WORKERS=2`, `CITATION_MAX_CONCURRENT_PIPELINES=2`, `CITATION_MAX_CONCURRENT_READONLY_JOBS=5`, `CITATION_MAX_QUEUED_JOBS_PER_USER=3`, `CITATION_VERIFY_CONCURRENCY=3`, `CITATION_EMBED_CONCURRENCY=4`, `CITATION_EMBED_NUM_THREADS=3`, and `OLLAMA_NUM_PARALLEL=4` (and on 8–15 vCPUs: `CITATION_DOCLING_NUM_THREADS=4`, `CITATION_INGEST_WORKERS=1`, `CITATION_MAX_CONCURRENT_PIPELINES=1`, `CITATION_MAX_CONCURRENT_READONLY_JOBS=5`, `CITATION_MAX_QUEUED_JOBS_PER_USER=3`, `OLLAMA_NUM_PARALLEL=4`). Researchers sign in with their name + `APP_PASSWORD` (persisted across refreshes via a 7-day HMAC-SHA256 `marvin_auth` cookie) with per-owner job isolation and a 30-minute stage watchdog + auto-resume.
+- **HTTPS + Password Gate:** Only Caddy publishes ports `80`/`443` (automatic Let's Encrypt TLS); `vm-startup.sh` fetches `APP_PASSWORD` from Secret Manager into a `0600` root-only env file, prunes superseded Docker images on redeploy, and refuses to start the stack if the secret is missing or empty.
 
 #### 1. Prerequisites
 - `gcloud` CLI signed in (`gcloud auth login`) and `openssl` installed locally.
@@ -147,13 +148,14 @@ curl -fsS "https://www.duckdns.org/update?domains=marvin-the-citebot&token=<YOUR
 dig +short marvin-the-citebot.duckdns.org
 ```
 
-#### 4. Copy Your Existing Index v3 Corpus
+#### 4. Copy Your Existing Corpus
 ```bash
 gcloud compute scp --recurse data/ marvin-cpu:/mnt/disks/data/marvin/ \
   --zone europe-west1-b --project YOUR_PROJECT_ID
 gcloud compute ssh marvin-cpu --zone europe-west1-b --project YOUR_PROJECT_ID \
   --command="sudo chown -R root:root /mnt/disks/data/marvin"
 ```
+*(If your local corpus only has Index v3 tables, build Index v5 on the VM with `scripts/rebuild_corpus_v5.py` — see below.)*
 
 #### 5. Redeploy Code, Resize for Bulk Ingest, or Adjust the Schedule
 - **Redeploy after code changes** (builds `:latest` in Cloud Build, refreshes VM metadata including optional `--unpaywall-email you@university.edu`, and restarts the compose stack over non-interactive SSH):
@@ -175,17 +177,27 @@ gcloud compute ssh marvin-cpu --zone europe-west1-b --project YOUR_PROJECT_ID \
   deploy/gcp_cpu_vm.sh --project YOUR_PROJECT_ID --timezone Europe/London \
     --start 09:00 --stop 23:00 --days MON-SAT
   ```
-- **What happens at the 22:00 scheduled stop:** GCE sends ACPI shutdown and terminates running containers. Batch PDF ingestion (`ingested_v3.json` + LanceDB batch commits) is resumable and continues from where it left off on the next start; an in-flight citation audit is interrupted and should be re-run (or start the VM manually / widen the schedule before a long evening audit).
+- **What happens at the 22:00 scheduled stop:** GCE sends ACPI shutdown and terminates running containers. Batch PDF ingestion (`ingested_v5.json` / `ingested_v3.json` + LanceDB batch commits) and timed-out/interrupted background pipeline jobs (`CITATION_AUTO_RESUME_TIMED_OUT=1`) reconcile on the next startup and resume from their last persisted checkpoint.
 - **Stopping costs completely:**
   - Pause compute billing immediately while keeping your corpus and IP (~few USD/month for disk + static IP):
     `gcloud compute instances stop marvin-cpu --zone=europe-west1-b --project=YOUR_PROJECT_ID` (and detach `marvin-cpu-schedule` if pausing across weekdays).
   - Tear down all billable resources: delete instance `marvin-cpu`, disk `marvin-cpu-data` (after backing up `data/`), static address `marvin-cpu-ip`, and schedule `marvin-cpu-schedule`.
 
-## Rebuilding or Refreshing Index v3 (Docling & LanceDB)
+## Rebuilding or Refreshing LanceDB Corpora (Index v5 & Index v3)
 
-> **Note:** Index v3 runs natively on **LanceDB** + **Docling** (`PyPdfiumDocumentBackend` with bounded batch/queue memory) via `scripts/rebuild_corpus_docling.py`. `deploy/migrate_setup.sh` remains available as a machine setup helper (Python 3.10–3.12 virtualenv, `ollama pull embeddinggemma-2`, and Docker GROBID startup; pass `--check-only` to inspect without modifying anything).
+> **Note:** Production Index v5 (`CITATION_INDEX_VERSION=5`) embeds chunks with `ollama pull bge-m3` (`1024-d`, 8,192-token window) via the Universal Extractor, 4-tier abstract recovery, bidirectional `linked_seqs`, and 2-pass VLM figure readouts (`scripts/rebuild_corpus_v5.py` and `scripts/backfill_v5_corpus_hygiene.py`). Unconfigured local checkouts default to Index v3 (`CITATION_INDEX_VERSION=3`, `ollama pull embeddinggemma-2`, `scripts/rebuild_corpus_docling.py`). `deploy/migrate_setup.sh` remains available as a local Index v3 setup helper (Python 3.10–3.12 virtualenv, `ollama pull embeddinggemma-2`, and Docker GROBID startup; pass `--check-only` to inspect without modifying anything).
 
-To rebuild or refresh the corpus into LanceDB with multi-modal Docling extraction, clean figure crops, and zero-day MVCC table compaction:
+To build or backfill **Index v5** (`physics_papers_v5` + `physics_summaries_v5`):
+
+```bash
+# Build Index v5 from cached Docling parses / on-disk PDFs using bge-m3
+CITATION_INDEX_VERSION=5 CITATION_EMBED_MODEL=bge-m3 python scripts/rebuild_corpus_v5.py
+
+# Optional: backfill section-hierarchy inheritance & cached VLM figure readouts in place (preserving embeddings)
+CITATION_INDEX_VERSION=5 python scripts/backfill_v5_corpus_hygiene.py
+```
+
+To rebuild or refresh **Index v3** (`physics_papers_v3` + `physics_summaries_v3`, `embeddinggemma-2`):
 
 ```bash
 # Optional dry run to check candidate counts and OCR preflight

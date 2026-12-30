@@ -344,6 +344,84 @@ print("OK")
             self.assertIsNone(reason)
             self.assertTrue(os.path.isfile(dest))
 
+    def test_long_retry_after_429_aborts_immediately_without_sleeping_and_trips_circuit_breaker(self):
+        quota_429 = MagicMock(
+            status_code=429,
+            text='{"error": "Rate limit exceeded"}',
+            headers={"Retry-After": "53167"},
+        )
+        # 1. _search_openalex must never sleep 53,167s and must not retry or run the 3-word fallback
+        with patch.object(agent0_discoverer.requests, "get", return_value=quota_429) as mock_oa_get, \
+             patch.object(agent0_discoverer.time, "sleep") as mock_oa_sleep:
+            with self.assertRaises(RuntimeError) as ctx:
+                agent0_discoverer._search_openalex(
+                    "Generation of Scientific Ideas using LLMs", limit=5, retries=3
+                )
+        self.assertIn("53167s", str(ctx.exception))
+        self.assertEqual(mock_oa_get.call_count, 1)
+        mock_oa_sleep.assert_not_called()
+
+        # 2. call_openalex_api must also skip immediately on long Retry-After without sleeping 5s
+        with patch.object(academic_apis, "_rate_limit"), \
+             patch.object(academic_apis.requests, "get", return_value=quota_429) as mock_api_get, \
+             patch.object(academic_apis.time, "sleep") as mock_api_sleep:
+            self.assertIsNone(academic_apis.call_openalex_api("10.1038/s41586-021-03819-2"))
+        self.assertEqual(mock_api_get.call_count, 1)
+        mock_api_sleep.assert_not_called()
+
+        # 3. iterative_search trips OpenAlex on pass 1, logs an Activity Log notice, and finishes via arXiv
+        with tempfile.TemporaryDirectory() as tmp:
+            status_path = os.path.join(tmp, "status.json")
+            pipeline_status.set_status_path(status_path)
+            try:
+                pipeline_status.clear_status(keep_events=False)
+                oa_calls = {"n": 0}
+
+                def _failing_oa(q, lim):
+                    oa_calls["n"] += 1
+                    raise RuntimeError("OpenAlex HTTP 429 daily quota/rate limit reached (Retry-After=53167s)")
+
+                def _ok_arxiv(q, lim):
+                    return [
+                        {
+                            "title": f"Paper for {q}",
+                            "arxiv_id": "2409.12345",
+                            "doi": None,
+                            "pmid": None,
+                            "authors": ["A. Researcher"],
+                            "year": 2024,
+                            "citation_count": 10,
+                            "abstract": "Automated scientific hypothesis generation with large language models.",
+                            "pdf_url": "https://arxiv.org/pdf/2409.12345.pdf",
+                        }
+                    ]
+
+                profile = agent0_discoverer._heuristic_context("Generation of Scientific Ideas using LLMs")
+                with patch.dict(
+                    agent0_discoverer._PROVIDERS,
+                    {"openalex": _failing_oa, "arxiv": _ok_arxiv},
+                    clear=True,
+                ), patch.object(
+                    agent0_discoverer,
+                    "chat",
+                    return_value=MagicMock(
+                        content='{"refined_query": "LLM scientific discovery benchmark", "gap_analysis": "gap"}'
+                    ),
+                ):
+                    cands, trace = agent0_discoverer.iterative_search(
+                        profile, providers=["openalex", "arxiv"], limit=5
+                    )
+
+                self.assertEqual(oa_calls["n"], 1, "OpenAlex should be skipped on iterations 2 and 3")
+                self.assertGreaterEqual(len(cands), 1)
+                st = pipeline_status.get_status()
+                self.assertTrue(
+                    any("OpenAlex rate/quota limit reached; continuing via arXiv" in ev for ev in st["recent_events"]),
+                    f"Expected quota fallback notice in recent_events, got: {st['recent_events']}",
+                )
+            finally:
+                pipeline_status.set_status_path(None)
+
 
 if __name__ == "__main__":
     unittest.main()

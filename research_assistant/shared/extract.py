@@ -24,6 +24,7 @@ from research_assistant.config import GROBID_SERVER, GROBID_TEI_DIR, GROBID_FULL
 from research_assistant.shared.atomic import atomic_write
 from research_assistant.shared.log import get_logger
 from research_assistant.shared.tokenize import normalize
+from research_assistant.shared.universal_schema import FootnoteItem, infer_discourse_role
 
 logger = get_logger("extract")
 
@@ -40,6 +41,7 @@ SECTION_KINDS = (
 class Paragraph:
     text: str
     page: int
+    atomic: bool = False
 
 
 @dataclass
@@ -53,6 +55,14 @@ class Figure:
     refs: list = field(default_factory=list)   # body sentences that cite it
     image_path: str = ""
     table_markdown: str = ""
+
+    def __post_init__(self) -> None:
+        if not hasattr(self, "vlm_readout"):
+            self.vlm_readout = ""
+        if not hasattr(self, "vlm_meta"):
+            self.vlm_meta = {}
+        if not hasattr(self, "in_figure_ocr"):
+            self.in_figure_ocr = ""
 
 
 def _format_tei_table(table_el) -> str:
@@ -92,6 +102,12 @@ class Section:
     heading: str
     kind: str
     paragraphs: list
+    discourse_role: str = ""
+    level: int = 1
+
+    def __post_init__(self) -> None:
+        if not self.discourse_role:
+            self.discourse_role = infer_discourse_role(self.heading, self.kind)
 
 
 @dataclass
@@ -110,28 +126,147 @@ class Document:
     abstract: list
     sections: list
     figures: list
-    extraction: str                 # "grobid" | "pymupdf" | "ocr"
+    extraction: str                 # "docling" | "grobid" | "pymupdf" | "ocr" | "tex" | "text"
     n_bib: int = 0
     formulas: list = field(default_factory=list)
+    footnotes: list[FootnoteItem] = field(default_factory=list)
+    front_matter: dict = field(default_factory=dict)
+    source_format: str = "pdf"
+    num_pages: int = 0
 
 
 # ─── Section kinds ───────────────────────────────────────────────────────────
 
 _KIND_PATTERNS = [
     ("acknowledgements", re.compile(r"acknowledg|funding|author contribution|competing interest|conflict of interest|data availability", re.I)),
+    ("abstract",         re.compile(r"^\s*(?:[0-9IVXivx]+\.?\s+)?(?:abstract|executive\s+summary|synopsis|syllabus|headnotes?)\s*:?\s*$", re.I)),
     ("introduction",     re.compile(r"\bintroduction\b", re.I)),
-    ("background",       re.compile(r"\b(background|related work|prior work|preliminar)", re.I)),
-    ("conclusion",       re.compile(r"\b(conclusion|summary|outlook)", re.I)),
-    ("results",          re.compile(r"\bresults?\b", re.I)),
-    ("discussion",       re.compile(r"\bdiscussion\b", re.I)),
-    ("methods",          re.compile(r"\b(method|experimental|materials|setup|procedure|model|theory)", re.I)),
+    ("background",       re.compile(r"\b(background|related\s*works?|prior\s*works?|preliminar|literature\s*review)", re.I)),
+    ("conclusion",       re.compile(r"\b(conclusions?|summary(?:\s+and\s+outlook)?|outlook|concluding\s+remarks)", re.I)),
+    ("results",          re.compile(r"\b(results?|experiments?|evaluations?|benchmarks?|empirical\s+(?:results|analysis|study)|findings)\b", re.I)),
+    ("discussion",       re.compile(r"\bdiscussions?\b", re.I)),
+    ("methods",          re.compile(r"\b(methods?|methodology|experimental|materials|setup|procedures?|models?|theory|formalism|derivation|formulation|algorithms?|architectures?|implementation)\b", re.I)),
 ]
+
+
+_HEADING_NUM_PREFIX_RE = re.compile(
+    r"^\s*(?:sec(?:tion)?\.?\s*)?"
+    r"(?:(\d+(?:\.\d+)*)\.?(?=\s|$)|([IVXLCDM]{1,6})\.(?=\s)|([A-Z])\.(?=\d|\s))",
+    re.IGNORECASE,
+)
+_APPENDIX_RESET_RE = re.compile(
+    r"^\s*(?:appendix|appendices|supplement(?:ary|al)?|supporting\s+information|extended\s+data)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_heading_hierarchy(heading: str, explicit_level: int | None = None) -> tuple[int, str]:
+    """Infer ``(level, root_number_prefix)`` from numbered prefixes ('2.1 ...', 'II. ...') and explicit AST level."""
+    lvl = explicit_level if (isinstance(explicit_level, int) and explicit_level >= 1) else 1
+    text = (heading or "").strip()
+    if not text:
+        return lvl, ""
+    m = _HEADING_NUM_PREFIX_RE.match(text)
+    if not m:
+        return lvl, ""
+    if m.group(1):
+        parts = [p for p in m.group(1).split(".") if p]
+        num_lvl = max(1, len(parts))
+        eff_lvl = max(lvl, num_lvl) if explicit_level else num_lvl
+        return eff_lvl, parts[0]
+    if m.group(2):
+        return 1, m.group(2).upper()
+    if m.group(3):
+        return 1, m.group(3).upper()
+    return lvl, ""
+
+
+_INHERITABLE_PARENT_KINDS = frozenset({
+    "introduction",
+    "background",
+    "methods",
+    "results",
+    "discussion",
+    "conclusion",
+})
+_TERMINAL_NON_BODY_KINDS = frozenset({
+    "references",
+    "bibliography",
+    "acknowledgements",
+    "acknowledgments",
+})
+
+
+class SectionHierarchyTracker:
+    """Propagates parent section kinds ('methods', 'results', 'discussion', …) to topical child subsections.
+
+    Academic subsections ('2.2 Tight-Binding Model', '3.3 Subgroup Survival Analysis', or unnumbered
+    Nature/NEJM subheadings under 'Results' / 'Methods') rarely repeat the parent heading's structural
+    keyword. Without hierarchy tracking, nearly half of body chunks collapse to ``section = 'other'``,
+    defeating discourse-aware reranking and section-wide escalation.
+    """
+
+    def __init__(self) -> None:
+        # Stack of (level, root_prefix, kind)
+        self._stack: list[tuple[int, str, str]] = []
+
+    def reset(self) -> None:
+        self._stack.clear()
+
+    def resolve(self, heading: str, explicit_level: int | None = None) -> tuple[str, int]:
+        text = (heading or "").strip()
+        lvl, root_pfx = _parse_heading_hierarchy(text, explicit_level=explicit_level)
+        if not text:
+            return "other", lvl
+        if _APPENDIX_RESET_RE.match(text):
+            self._stack.clear()
+            return "other", 1
+
+        direct_kind = normalise_section_kind(text)
+        if direct_kind == "abstract":
+            return "abstract", 1
+        if direct_kind in _TERMINAL_NON_BODY_KINDS:
+            self._stack.clear()
+            return direct_kind, 1
+
+        if direct_kind != "other":
+            while self._stack and self._stack[-1][0] >= lvl:
+                self._stack.pop()
+            self._stack.append((lvl, root_pfx, direct_kind))
+            return direct_kind, lvl
+
+        # 1. Explicit nested level or numbered subsection ('2.1 ...' under '2. Methods', or Heading2 under Heading1)
+        if lvl > 1 and self._stack:
+            for anc_lvl, anc_pfx, anc_kind in reversed(self._stack):
+                if anc_lvl < lvl and (not root_pfx or not anc_pfx or root_pfx == anc_pfx):
+                    if anc_kind in _INHERITABLE_PARENT_KINDS:
+                        return anc_kind, lvl
+                    break
+            return "other", lvl
+
+        # 2. Unnumbered topical subheading under an unnumbered body section (common in Nature/Cell/NEJM/PRL PDFs
+        # where Docling emits level=1 on every unnumbered heading).
+        if not root_pfx and self._stack and not is_running_header(text):
+            anc_lvl, anc_pfx, anc_kind = self._stack[-1]
+            if (
+                not anc_pfx
+                and anc_kind in _INHERITABLE_PARENT_KINDS
+                and (explicit_level is None or explicit_level >= anc_lvl)
+            ):
+                return anc_kind, max(lvl, anc_lvl + 1)
+
+        # New top-level numbered or unrelated heading resets previous structural scope
+        self._stack.clear()
+        return "other", lvl
 
 
 def normalise_section_kind(heading: str) -> str:
     """Map a raw heading to one of SECTION_KINDS. Order matters: 'Results and
-    discussion' is results; 'Summary and outlook' is conclusion."""
-    text = heading or ""
+    discussion' is results; 'Summary and outlook' is conclusion; standalone
+    'Abstract' or 'Executive Summary' is abstract."""
+    text = (heading or "").strip()
+    if not text:
+        return "other"
     for kind, pat in _KIND_PATTERNS:
         if pat.search(text):
             return kind
@@ -144,6 +279,9 @@ _RUNNING = [
     re.compile(r"^\d+$"),
     re.compile(r"\b(19|20)\d{2}\b.*\b\d{3,}\b"),      # "Adv. Mater. 2023, 35, 2211157"
     re.compile(r"^\s*doi\s*:", re.I),                 # "DOI: 10.1002/adma.202211157" — Wiley's first-page header
+    re.compile(r"^\s*arxiv\s*:\s*\d{4}\.\d+", re.I),  # "arXiv:2303.04311v3 [physics.chem-ph]"
+    re.compile(r"(?:https?://|//)\S*(?:openreview\.net|arxiv\.org|doi\.org)", re.I),
+    re.compile(r"^\s*preprint\.?\s+under\s+review", re.I),
 ]
 
 
@@ -232,10 +370,13 @@ def parse_tei(xml: bytes, key: str) -> Document:
 
     body = root.find(f".//{TEI}body")
     sections: list[Section] = []
+    sec_tracker = SectionHierarchyTracker()
     if body is not None:
         for div in body.findall(f"{TEI}div"):
             head = div.find(f"{TEI}head")
             heading = _text(head)
+            head_n = (head.get("n") or "").strip() if head is not None else ""
+            full_head = f"{head_n} {heading}".strip() if (head_n and not heading.startswith(head_n)) else heading
             paras = [
                 Paragraph(_text(p), _first_page(p.get("coords")))
                 for p in div.findall(f"{TEI}p")
@@ -247,7 +388,8 @@ def parse_tei(xml: bytes, key: str) -> Document:
                 continue
             if not paras and not heading:
                 continue
-            sections.append(Section(heading, normalise_section_kind(heading), paras))
+            sec_kind, sec_lvl = sec_tracker.resolve(full_head)
+            sections.append(Section(heading, sec_kind, paras, level=sec_lvl))
 
     formulas: list[Formula] = []
     if body is not None:
@@ -289,9 +431,20 @@ def parse_tei(xml: bytes, key: str) -> Document:
                 f.refs.append(sentence)
 
     n_bib = len(root.findall(f".//{TEI}listBibl/{TEI}biblStruct"))
+    max_page_0 = -1
+    for p in abstract:
+        max_page_0 = max(max_page_0, p.page)
+    for sec in sections:
+        for p in sec.paragraphs:
+            max_page_0 = max(max_page_0, p.page)
+    for fig in figures:
+        max_page_0 = max(max_page_0, fig.page)
+    for form in formulas:
+        max_page_0 = max(max_page_0, form.page)
 
     return Document(key=key, title=title, abstract=abstract, sections=sections,
-                    figures=figures, extraction="grobid", n_bib=n_bib, formulas=formulas)
+                    figures=figures, extraction="grobid", n_bib=n_bib, formulas=formulas,
+                    num_pages=(max_page_0 + 1) if max_page_0 >= 0 else 0)
 
 
 # ─── GROBID call + cache ─────────────────────────────────────────────────────
@@ -381,8 +534,8 @@ def grobid_fulltext(pdf_path: str, server: str = GROBID_SERVER,
 # A bibliography heading: optional section number, optional prefix, the name, optional colon.
 _BIB_HEAD = re.compile(
     r"^\s*(?:[0-9IVXivx]+\.?\s+)?(?:supplementary\s+|additional\s+|cited\s+)?"
-    r"(?:references?(?:\s+and\s+notes)?|notes\s+and\s+references|bibliography"
-    r"|literature(?:\s+cited)?|литература|works\s+cited)\s*:?\s*$",
+    r"(?:references?(?:\s+(?:and|&)\s+notes)?|notes\s+(?:and|&)\s+references|bibliography"
+    r"|literature(?:\s+cited)?|литература|works\s+cited|table\s+of\s+authorities)\s*:?\s*$",
     re.I,
 )
 
@@ -395,16 +548,19 @@ def extract_pymupdf(pdf_path: str, key: str) -> Document:
     import fitz
 
     pdf = fitz.open(pdf_path)
-    pages: list[list[str]] = []
-    for page in pdf:
-        blocks = []
-        for b in page.get_text("blocks"):
-            if b[6] != 0:                       # image block
-                continue
-            text = normalize(b[4].replace("\n", " "))
-            if len(text) > 4:
-                blocks.append(text)
-        pages.append(blocks)
+    try:
+        pages: list[list[str]] = []
+        for page in pdf:
+            blocks = []
+            for b in page.get_text("blocks"):
+                if b[6] != 0:                       # image block
+                    continue
+                text = normalize(b[4].replace("\n", " "))
+                if len(text) > 4:
+                    blocks.append(text)
+            pages.append(blocks)
+    finally:
+        pdf.close()
 
     npages = len(pages)
     seen_on = {}
@@ -424,7 +580,7 @@ def extract_pymupdf(pdf_path: str, key: str) -> Document:
 
     return Document(key=key, title=key, abstract=[],
                     sections=[Section("", "other", body)], figures=[],
-                    extraction="pymupdf", formulas=[])
+                    extraction="pymupdf", formulas=[], num_pages=npages)
 
 
 # ─── Entry point ─────────────────────────────────────────────────────

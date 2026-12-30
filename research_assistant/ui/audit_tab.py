@@ -56,23 +56,57 @@ def _audit_mode(n_files: int, action: Literal["audit", "library"]) -> Literal["a
     return "audit" if n_files == 1 else "error"
 
 
+def _read_upload_bytes_and_name(item) -> tuple[bytes, str] | None:
+    if isinstance(item, tuple) and len(item) == 2:
+        obj, name = item
+    else:
+        obj = item
+        name = getattr(item, "name", "") or (str(item) if isinstance(item, (str, os.PathLike)) else "file.pdf")
+    if hasattr(obj, "read") and hasattr(obj, "seek"):
+        obj.seek(0)
+        return obj.read(), name
+    if hasattr(obj, "getbuffer"):
+        return bytes(obj.getbuffer()), name
+    if isinstance(obj, (str, os.PathLike)) and os.path.exists(obj):
+        with open(obj, "rb") as fh:
+            return fh.read(), name
+    if isinstance(obj, (bytes, bytearray)):
+        return bytes(obj), name
+    return None
+
+
 def _stage_for_action(
-    uploaded_files, action: Literal["audit", "library"], raw_dir: str | None = None
+    uploaded_files,
+    action: Literal["audit", "library"],
+    raw_dir: str | None = None,
+    *,
+    allow_non_pdf: bool = False,
 ) -> tuple[list[dict], Literal["audit", "library", "error"]]:
     """Stage an upload and decide what the press does; only a valid press leaves files in RAW_DIR.
 
     agent1_extractor.run_extractor() processes every PDF in RAW_DIR, so PDFs staged there for an
     audit press that is then refused were processed by the user's next audit. The upload is staged
     in a temporary directory first (a ZIP counts by the PDFs staged from it) and copied into RAW_DIR,
-    under the name staging gave it, only for a valid mode. Nothing already in RAW_DIR is removed.
-    On "error" the records still describe what was found, but no file is kept.
+    under the name staging gave it, only for a valid mode. Companion ``.bib`` files uploaded alongside
+    a single ``.tex``/``.md``/``.docx`` manuscript are attached as ``<stem>.bib`` sidecars.
     """
     from research_assistant.shared.batch_uploader import unpack_and_stage_uploads
 
     raw_dir = raw_dir or config.RAW_DIR
+    bib_blobs: list[bytes] = []
+    doc_uploads = []
+    for uf in uploaded_files or []:
+        uf_name = (uf[1] if (isinstance(uf, tuple) and len(uf) == 2) else getattr(uf, "name", "")) or ""
+        if allow_non_pdf and str(uf_name).lower().endswith(".bib"):
+            parsed_pair = _read_upload_bytes_and_name(uf)
+            if parsed_pair and parsed_pair[0]:
+                bib_blobs.append(parsed_pair[0])
+            continue
+        doc_uploads.append(uf)
+
     tmp = tempfile.mkdtemp(prefix="marvin-upload-")
     try:
-        staged = unpack_and_stage_uploads(uploaded_files, destination_dir=tmp)
+        staged = unpack_and_stage_uploads(doc_uploads, destination_dir=tmp, allow_non_pdf=allow_non_pdf)
         mode = _audit_mode(len(staged), action)
         if mode != "error" and staged:
             os.makedirs(raw_dir, exist_ok=True)
@@ -81,6 +115,13 @@ def _stage_for_action(
                 # Overwrites a same-named file, as staging straight into RAW_DIR always did.
                 shutil.copyfile(item["path"], dest)
                 item["path"] = dest
+            if mode == "audit" and bib_blobs and len(staged) == 1:
+                stem_dest = os.path.splitext(staged[0]["path"])[0]
+                bib_dest = f"{stem_dest}.bib"
+                merged_bib = b"\n\n".join(bib_blobs)
+                with open(bib_dest, "wb") as bfh:
+                    bfh.write(merged_bib)
+                staged[0]["bib_path"] = bib_dest
         return staged, mode
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -110,74 +151,185 @@ def _record_staged_downloads(staged: list[dict]) -> None:
         atomic_write_json(config.DOWNLOADED_JSON_PATH, dl_manifest, ensure_ascii=False)
 
 
-class _NullContext:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-
 def render_audit_tab():
     """Tab: audit the citations of an uploaded manuscript against its references."""
     _render_live_pipeline_status("tab_audit")
 
     st.subheader("Audit a manuscript")
     st.caption(
-        "Upload a research manuscript (PDF or ZIP) to extract in-text citations, retrieve open-access references, "
-        "and verify every claim against primary passages."
+        "Upload a manuscript (.pdf, .docx, .tex + .bib, .md, .txt, or .zip) or paste paragraphs and references "
+        "to check bibliography accuracy, retractions, and primary-text claim support."
     )
 
-    with st.form("upload_papers_form"):
-        uploaded_files = st.file_uploader(
-            "Select research paper(s) (.pdf or .zip)",
-            type=["pdf", "zip"],
-            accept_multiple_files=True,
-            help="Upload one PDF to audit its citations, or several PDFs (or a .zip archive) to add to your library. "
-            "The button you press decides which.",
+    radio_fn = getattr(st, "radio", None)
+    input_mode = (
+        radio_fn(
+            "Audit input mode",
+            options=["Upload manuscript", "Quick check (paste text + references)"],
+            horizontal=True,
+            label_visibility="collapsed",
+            key="audit_input_mode_radio",
         )
-        exp_fn = getattr(st, "expander", None)
-        opts_ctx = exp_fn("Options", expanded=False) if callable(exp_fn) else _NullContext()
-        with opts_ctx:
+        if callable(radio_fn)
+        else "Upload manuscript"
+    )
+
+    pasted_manuscript = ""
+    pasted_references = ""
+    uploaded_files = None
+    submitted_audit = False
+    submitted_library = False
+    submitted_quick = False
+
+    if input_mode == "Quick check (paste text + references)":
+        with st.form("quick_paste_audit_form"):
+            pasted_manuscript = st.text_area(
+                "Draft paragraphs with inline citations ([1], (Author, 2022), or \\cite{key})",
+                height=170,
+                placeholder="e.g. Recent phase-III trials showed pembrolizumab extended progression-free survival [1], whereas earlier murine models reported dose-limiting toxicity [2].",
+                key="audit_quick_paste_body",
+            )
+            pasted_references = st.text_area(
+                "References or BibTeX (.bib)",
+                height=140,
+                placeholder="[1] Reck M, et al. (2016). Pembrolizumab versus Chemotherapy for PD-L1-Positive NSCLC. NEJM. doi:10.1056/NEJMoa1606774\n[2] ...",
+                key="audit_quick_paste_refs",
+            )
+            qc1, qc2 = st.columns(2)
+            check_uncited = qc1.toggle(
+                "Flag uncited claims",
+                value=bool(config.CITATION_AUDIT_CHECK_UNCITED),
+                key="quick_check_uncited_toggle",
+            )
+            max_claims = int(
+                qc2.number_input(
+                    "Max citations to judge (0 = evaluate all)",
+                    min_value=0,
+                    max_value=1000,
+                    value=int(max(0, config.CITATION_AUDIT_MAX_CLAIMS)),
+                    step=25,
+                    key="quick_max_claims_input",
+                )
+            )
+            ask = False
+            force = True
+            enable_ocr = True
+            pdf_query = ""
+            submitted_quick = st.form_submit_button("Check pasted citations", type="primary")
+    else:
+        with st.form("upload_papers_form"):
+            uploaded_files = st.file_uploader(
+                "Select manuscript or papers (.pdf, .docx, .tex, .bib, .md, .txt, or .zip)",
+                type=["pdf", "docx", "tex", "bib", "md", "txt", "zip"],
+                accept_multiple_files=True,
+                help="Upload one manuscript (.pdf, .docx, .tex + optional .bib, .md, or .txt) to audit its citations, "
+                "or several documents (or a .zip archive) to add to your library.",
+            )
             pdf_query = st.text_input(
                 "Research topic / question (optional)",
                 placeholder="e.g. computational modeling of lipid nanocarriers (leave blank to infer from paper)",
                 help="If provided, used to synthesize an answer across the papers.",
             )
             c1, c2, c3 = st.columns(3)
-            ask = c1.toggle("Synthesize answer", value=True, help="Formulate related-work synthesis.")
+            ask = c1.toggle("Synthesize answer", value=False, help="Also formulate a related-work synthesis across the cited literature.")
             force = c2.toggle("Force re-run", value=False)
             enable_ocr = c3.toggle(
                 "Enable OCR",
                 value=True,
                 help="Enable OCR for scanned papers or notes without a digital text layer.",
             )
-        b1, b2, _ = st.columns([1, 1, 2])
-        submitted_audit = b1.form_submit_button(
-            "Audit this paper",
-            type="primary",
-            help="Audit the in-text citations of one paper against the references it cites.",
-        )
-        submitted_library = b2.form_submit_button(
-            "Add papers to library",
-            help="Index one or more papers (or a .zip) into your corpus without auditing them.",
-        )
+            c4, c5, _ = st.columns(3)
+            check_uncited = c4.toggle(
+                "Flag uncited claims",
+                value=bool(config.CITATION_AUDIT_CHECK_UNCITED),
+                help="Scan body paragraphs for factual or empirical sentences that may need a citation.",
+            )
+            num_fn = getattr(c5, "number_input", None) or getattr(st, "number_input", None)
+            max_claims = (
+                int(
+                    num_fn(
+                        "Max citations to judge (0 = evaluate all)",
+                        min_value=0,
+                        max_value=1000,
+                        value=int(max(0, config.CITATION_AUDIT_MAX_CLAIMS)),
+                        step=25,
+                        help="Per-paper LLM judgement budget. Set to 0 to evaluate every resolved citation without capping.",
+                    )
+                )
+                if callable(num_fn)
+                else int(max(0, config.CITATION_AUDIT_MAX_CLAIMS))
+            )
+            b1, b2, _ = st.columns([1, 1, 2])
+            submitted_audit = b1.form_submit_button(
+                "Audit this paper",
+                type="primary",
+                help="Audit the in-text citations of one manuscript against the references it cites.",
+            )
+            submitted_library = b2.form_submit_button(
+                "Add papers to library",
+                help="Index one or more documents (or a .zip) into your corpus without auditing them.",
+            )
+
+    if submitted_quick:
+        body_clean = (pasted_manuscript or "").strip()
+        refs_clean = (pasted_references or "").strip()
+        if not body_clean:
+            st.warning("Paste at least one paragraph containing citations to audit.", icon="⚠️")
+        else:
+            import hashlib
+
+            os.makedirs(config.RAW_DIR, exist_ok=True)
+            digest = hashlib.sha1((body_clean + "\n---\n" + refs_clean).encode("utf-8")).hexdigest()[:14]
+            ext_p = ".tex" if "\\cite" in body_clean else ".md"
+            staged_quick_path = os.path.join(config.RAW_DIR, f"quick_check_{digest}{ext_p}")
+            staged_quick_bib = None
+            if refs_clean:
+                if "@" in refs_clean and "{" in refs_clean:
+                    staged_quick_bib = os.path.join(config.RAW_DIR, f"quick_check_{digest}.bib")
+                    with open(staged_quick_bib, "w", encoding="utf-8") as bfh:
+                        bfh.write(refs_clean)
+                    with open(staged_quick_path, "w", encoding="utf-8") as mfh:
+                        mfh.write(body_clean)
+                else:
+                    combined_doc = f"{body_clean}\n\n## References\n\n{refs_clean}\n"
+                    with open(staged_quick_path, "w", encoding="utf-8") as mfh:
+                        mfh.write(combined_doc)
+            else:
+                with open(staged_quick_path, "w", encoding="utf-8") as mfh:
+                    mfh.write(body_clean)
+
+            for key in ("audit_result", "audit_query", "build_result", "build_query"):
+                st.session_state.pop(key, None)
+            _start_pipeline_job(
+                query=f"Quick audit ({digest[:8]})",
+                seed_url_val=None,
+                seed_file_path=staged_quick_path,
+                ask=False,
+                force=True,
+                audit_citations=True,
+                origin="audit",
+                enable_ocr=True,
+                check_uncited=check_uncited,
+                audit_max_claims=max_claims,
+                bib_path=staged_quick_bib,
+            )
 
     action = "audit" if submitted_audit else "library" if submitted_library else None
     if action:
         if not uploaded_files:
-            st.warning("Please upload one or more PDF files (or a .zip) to begin.", icon="⚠️")
+            st.warning("Please upload a manuscript (.pdf, .docx, .tex, .md, .txt, or .zip) to begin.", icon="⚠️")
         else:
-            staged, mode = _stage_for_action(uploaded_files, action)
+            staged, mode = _stage_for_action(uploaded_files, action, allow_non_pdf=True)
             if not staged:
                 st.error(
-                    "No valid PDF documents found in the uploaded files. Check that files contain valid PDF headers (%PDF-).",
+                    "No valid manuscript documents found in the uploaded files.",
                     icon="⚠️",
                 )
             elif mode == "error":
                 st.error(AUDIT_ONE_PAPER_ONLY, icon="⚠️")
             elif mode == "audit":
                 seed_file_path = staged[0]["path"]
+                staged_bib_path = staged[0].get("bib_path")
                 effective_q = pdf_query.strip()
                 from research_assistant.shared.seed_audit import (
                     AUDIT_SCHEMA_VERSION,
@@ -209,6 +361,9 @@ def render_audit_tab():
                         seed_file_path,
                         label=effective_q or staged[0].get("title") or os.path.basename(seed_file_path),
                         origin="audit",
+                        check_uncited=check_uncited,
+                        max_claims=max_claims,
+                        bib_path=staged_bib_path,
                     )
                 elif cached:
                     with st.status(
@@ -216,7 +371,7 @@ def render_audit_tab():
                         expanded=True,
                     ) as status:
                         cached_res = get_cached_search_resources(_get_resources_mtime())
-                        cc_cap = config.CITATION_AUDIT_MAX_CLAIMS if config.CITATION_AUDIT_MAX_CLAIMS > 0 else -1
+                        cc_cap = max_claims if max_claims > 0 else -1
                         audit_res, summary = cross_check_seed_audit(
                             seed_file_path, cached, search_resources=cached_res, max_new_claims=cc_cap
                         )
@@ -255,6 +410,10 @@ def render_audit_tab():
                         force=force,
                         audit_citations=True,
                         origin="audit",
+                        enable_ocr=enable_ocr,
+                        check_uncited=check_uncited,
+                        audit_max_claims=max_claims,
+                        bib_path=staged_bib_path,
                     )
             else:
                 with st.status(f"Batch ingesting {len(staged)} papers into corpus…", expanded=True) as status:

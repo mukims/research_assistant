@@ -148,6 +148,26 @@ class TestPassagesPerPaper(unittest.TestCase):
         self.assertLessEqual(len(out), 60 + len("\n\n"))
         self.assertIn("(p.5, results)", out)
 
+    def test_passages_per_paper_expands_neighbours_and_formats_vlm_readouts(self):
+        sel = [{"document": "d1.pdf", "citation": "Paper 1", "summary": "s1", "score": 0.9, "key": "P1"}]
+        texts = ["Lead-in setup.", "Core measurement.", "Table 1: 42 meV gap."]
+        metas = [
+            {"document": "d1.pdf", "page": 2, "section": "methods", "seq": 0},
+            {"document": "d1.pdf", "page": 3, "section": "results", "seq": 1, "linked_seqs": "2", "vlm_readout": "Plot shows 42 meV gap."},
+            {"document": "d1.pdf", "page": 3, "section": "table", "stored_form": "table", "seq": 2},
+        ]
+
+        def fake_search(query, collection, bm25, t_list, m_list, top_k, **kw):
+            return [{"chunk_index": 1, "text": t_list[1], "metadata": m_list[1], "rrf_score": 0.032}]
+
+        with patch.object(rt, "load_search_resources", return_value=(None, None, texts, metas)), \
+             patch.object(rt, "hybrid_search", side_effect=fake_search):
+            out = rt.passages_per_paper("gap in d1", sel, per_paper=2)
+        formatted = rt.format_passages(out["P1"], max_chars=4000)
+        self.assertIn("Lead-in setup.", formatted)
+        self.assertIn("Plot shows 42 meV gap.", formatted)
+        self.assertIn("Table 1: 42 meV gap.", formatted)
+
 
 class TestCitationKeys(unittest.TestCase):
     def test_used_in_order_and_unknown(self):
@@ -205,7 +225,7 @@ class TestMapReduce(ResearchAnswerTestCase):
         self.assertEqual(out["unverified_citations"], ["P7"])
         self.assertEqual(out["irrelevant_cited"], [])
         self.assertEqual(len(out["passages"]), 3)
-        self.assertEqual(events, ["shortlist", "notes", "notes", "notes", "synthesis"])
+        self.assertEqual([e for e in events if e != "drafting"], ["shortlist", "notes", "notes", "notes", "synthesis"])
         for k in ("gate", "map", "reduce", "total"):
             self.assertIn(k, out["timings"])
         self.assertTrue(out["suggestion"].startswith("### What is established"))

@@ -2,6 +2,8 @@
 
 Researched 2026-12-02. All prices USD, US region class (GCP `us-central1`, Azure `eastus`) unless stated. Every number carries its source; "not verified" means no primary source was found. Cost-model formulas are in [Scenario cost model](#scenario-cost-model) so you can re-run with your own inputs.
 
+> **Implementation Update (mid-December 2026):** Following this cost analysis, the recommended scheduled GCE CPU VM path was implemented and deployed via [`deploy/gcp_cpu_vm.sh`](gcp_cpu_vm.sh) + [`deploy/vm-startup.sh`](vm-startup.sh) (`e2-highmem-16` on a weekday start/stop schedule, Vertex AI `google/gemma-4-26b-a4b-it-maas` for inference, and local CPU Ollama `bge-m3` on LanceDB Index v5 behind Caddy HTTPS). See [`deploy/README.md`](README.md) for current provisioning instructions; the `2026-12-02` pricing models below are preserved as historical decision records.
+
 ## TL;DR verdict
 
 - **Do not buy a dedicated (24x7) GPU.** For the usage in scenarios A/B a hosted API on a CPU-only host costs about **$4 / $38-62 per month**; the cheapest GPU setups cost **$23-180 per month** (scheduled VMs; serverless GPU up to $290) and **$150-650 per month** (always-on). The scenario-B workload is about 16M tokens/month; a scheduled GPU only beats the Gemini API above roughly **230-360M tokens/month** (about 15-23x more).

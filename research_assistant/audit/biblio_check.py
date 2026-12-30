@@ -149,6 +149,42 @@ def _lookup_crossref_doi(doi: str, timeout: int = DEFAULT_TIMEOUT) -> Optional[d
     return None
 
 
+def _extract_crossref_retraction(item: dict) -> tuple[bool, str | None]:
+    """Detect formal retractions, withdrawals, or expressions of concern on a Crossref work record."""
+    retracted = False
+    notes: list[str] = []
+    for upd in item.get("update-to") or []:
+        if not isinstance(upd, dict):
+            continue
+        utype = str(upd.get("type") or "").strip().lower()
+        if utype in {"retraction", "withdrawal", "removal", "expression_of_concern", "expression-of-concern"}:
+            if "concern" not in utype:
+                retracted = True
+            label = str(upd.get("label") or utype.replace("_", " ").replace("-", " ").title()).strip()
+            udoi = normalise_doi(upd.get("DOI"))
+            notes.append(f"{label} (doi:{udoi})" if udoi else label)
+
+    rel = item.get("relation")
+    if isinstance(rel, dict):
+        for rel_key in ("is-retracted-by", "is_retracted_by"):
+            entries = rel.get(rel_key) or []
+            if isinstance(entries, list) and entries:
+                retracted = True
+                for ent in entries:
+                    if isinstance(ent, dict) and ent.get("id"):
+                        rdoi = normalise_doi(ent.get("id")) or str(ent["id"]).strip()
+                        notes.append(f"Retracted by {rdoi}")
+
+    title_vals = item.get("title") or []
+    t0 = title_vals[0] if isinstance(title_vals, list) and title_vals else (title_vals if isinstance(title_vals, str) else "")
+    if not retracted and re.match(r"^\s*(?:retracted|retraction\s+note|withdrawn)\s*[:\-]", str(t0), re.IGNORECASE):
+        retracted = True
+        notes.append("Marked retracted/withdrawn in catalog title")
+
+    dedup_notes = list(dict.fromkeys(n for n in notes if n))
+    return retracted, ("; ".join(dedup_notes) if dedup_notes else None)
+
+
 def _parse_crossref_item(item: dict) -> dict:
     titles = item.get("title") or []
     title = titles[0] if isinstance(titles, list) and titles else (titles if isinstance(titles, str) else "")
@@ -176,6 +212,7 @@ def _parse_crossref_item(item: dict) -> dict:
                 pass
     venues = item.get("container-title") or item.get("short-container-title") or []
     venue = venues[0] if isinstance(venues, list) and venues else (venues if isinstance(venues, str) else None)
+    is_retracted, retraction_detail = _extract_crossref_retraction(item)
     return {
         "source": "crossref",
         "title": title.strip() or None,
@@ -187,6 +224,8 @@ def _parse_crossref_item(item: dict) -> dict:
         "arxiv_id": extract_arxiv_from_text(item.get("DOI")),
         "type": (item.get("type") or "").lower() or None,
         "source_url": f"https://doi.org/{item['DOI']}" if item.get("DOI") else None,
+        "is_retracted": is_retracted,
+        "retraction_detail": retraction_detail,
     }
 
 
@@ -224,6 +263,7 @@ def _parse_openalex_work(work: dict) -> dict:
                         break
             if arxiv_id:
                 break
+    is_retracted = bool(work.get("is_retracted"))
     return {
         "source": "openalex",
         "title": title,
@@ -235,6 +275,8 @@ def _parse_openalex_work(work: dict) -> dict:
         "arxiv_id": arxiv_id,
         "type": (work.get("type") or "").lower() or None,
         "source_url": f"https://openalex.org/{wid}" if wid else (f"https://doi.org/{doi}" if doi else None),
+        "is_retracted": is_retracted,
+        "retraction_detail": "Flagged as retracted in OpenAlex" if is_retracted else None,
     }
 
 
@@ -514,8 +556,15 @@ def _find_best_catalog_record(ref: dict) -> Optional[dict]:
             candidates.append(_parse_crossref_item(cr))
 
     # Check if DOI lookup already gave a clean, non-abstracting-service match
+    # Merge retraction signals across OpenAlex + Crossref so a retraction on either catalog is never lost.
     if candidates:
+        any_retracted = any(bool(c.get("is_retracted")) for c in candidates)
+        ret_details = [str(c.get("retraction_detail")) for c in candidates if c.get("retraction_detail")]
         best_doi = max(candidates, key=lambda c: _score_candidate(ref, c))
+        if any_retracted:
+            best_doi["is_retracted"] = True
+        if ret_details and not best_doi.get("retraction_detail"):
+            best_doi["retraction_detail"] = "; ".join(dict.fromkeys(ret_details))
         if _score_candidate(ref, best_doi) >= 6.0 and not _is_abstracting_service_record(
             best_doi.get("authors") or [], best_doi.get("venue")
         ):
@@ -565,6 +614,8 @@ def verify_single_reference(ref: dict) -> dict:
                 "openalex_id": None,
                 "arxiv_id": extract_arxiv_from_text(ref.get("arxiv_id") or ref.get("raw_reference")),
                 "source_url": None,
+                "is_retracted": False,
+                "retraction_detail": None,
             }
         return {
             "ref_id": ref_label,
@@ -577,6 +628,8 @@ def verify_single_reference(ref: dict) -> dict:
             "openalex_id": None,
             "arxiv_id": extract_arxiv_from_text(ref.get("arxiv_id") or ref.get("raw_reference")),
             "source_url": None,
+            "is_retracted": False,
+            "retraction_detail": None,
         }
 
     t_m, t_d = _compare_title(cited_title, cand.get("title"))
@@ -592,9 +645,17 @@ def verify_single_reference(ref: dict) -> dict:
         "venue": {"match": v_m, "extracted": cited_venue, "found": cand.get("venue")},
         "doi": {"match": d_m, "extracted": cited_doi, "found": cand.get("doi")},
     }
+    is_retracted = bool(cand.get("is_retracted"))
+    retraction_detail = cand.get("retraction_detail")
     discrepancies = [d for d in (t_d, a_d, y_d, v_d, d_d) if d]
+    if is_retracted:
+        discrepancies.insert(0, retraction_detail or "Formal retraction notice recorded in scholarly catalog")
+    elif retraction_detail:
+        discrepancies.insert(0, retraction_detail)
 
-    if t_m == "no" or a_m == "no":
+    if is_retracted:
+        status = "Retracted"
+    elif t_m == "no" or a_m == "no":
         status = "Major inconsistency"
     elif any(m in ("partial", "no") for m in (t_m, a_m, y_m, v_m, d_m)):
         status = "Minor inconsistency"
@@ -612,6 +673,8 @@ def verify_single_reference(ref: dict) -> dict:
         "openalex_id": cand.get("openalex_id"),
         "arxiv_id": cand.get("arxiv_id"),
         "source_url": cand.get("source_url"),
+        "is_retracted": is_retracted,
+        "retraction_detail": retraction_detail,
     }
 
 
@@ -652,6 +715,7 @@ def verify_bibliography_entries(
                 "Correct": 0,
                 "Minor inconsistency": 0,
                 "Major inconsistency": 0,
+                "Retracted": 0,
                 "Skipped": 0,
             },
         }
@@ -689,6 +753,7 @@ def verify_bibliography_entries(
         "Correct": sum(1 for e in final_entries if e["status"] == "Correct"),
         "Minor inconsistency": sum(1 for e in final_entries if e["status"] == "Minor inconsistency"),
         "Major inconsistency": sum(1 for e in final_entries if e["status"] == "Major inconsistency"),
+        "Retracted": sum(1 for e in final_entries if e.get("is_retracted") or e["status"] == "Retracted"),
         "Skipped": sum(1 for e in final_entries if e["status"] == "Skipped"),
     }
     return {"entries": final_entries, "summary": summary}

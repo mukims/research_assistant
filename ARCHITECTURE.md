@@ -18,7 +18,8 @@ data/raw/*.pdf ─▶ agent1 ─▶ extracted_citations.json ─▶ agent2 ─�
 
 Agents 4–8 (single-sentence assistant, batch citing, manual ingestion, research
 chat, and citation verifier) hang off the same `shared/` primitives and the same
-two LanceDB tables (`physics_papers_v3` and `physics_summaries_v3`) that Agent 3
+two LanceDB tables (`physics_papers_v5` / `physics_summaries_v5` under Index v5, or
+`physics_papers_v3` / `physics_summaries_v3` under the local Index v3 fallback) that Agent 3
 builds — they read and audit against the corpus rather than extending this file
 chain.
 
@@ -253,9 +254,10 @@ replaced it.
 
 In legacy ChromaDB (v1/v2), chunk IDs were sequential (`chunk_0`, `chunk_1`, …)
 and never deleted so the integer doubled as the row's position in `bm25.pkl`. In
-index v3 (`shared/lance_store.py`, §14), chunk IDs are content-addressed SHA-256
-digests (`compute_chunk_id(doc_name, chunk_idx, text)`), and lexical search runs
-directly against LanceDB's embedded Tantivy FTS index over the same rows.
+LanceDB (`shared/lance_store.py`, §14 & §19), chunk IDs are content-addressed SHA-256
+digests over the 4-tuple `compute_chunk_id(doc_name, stored_form, chunk_idx, text)`,
+and lexical search runs directly against LanceDB's embedded Tantivy FTS index over
+the same rows.
 
 **Why.** Content-addressed IDs allow targeted per-document deletes and repairs
 (`delete_by_document()`, reference-leak re-chunking, deduplication sweeps)
@@ -492,12 +494,12 @@ search-resource cache pay for part of it. Progress is shown per paper.
 ### 6.1 `shared/llm.py` — one abstraction for chat, streaming and embeddings
 
 Everything calls `chat()`, `chat_stream()` and `get_embeddings()`.
-`LLM_BACKEND` picks `ollama` | `gemini` | `openai` for chat (auto-selecting
-`gemini` with `gemini-2.5-flash` when `GEMINI_API_KEY` or `GOOGLE_API_KEY` is
-configured, otherwise defaulting to `ollama` with `gemma4:e2b`); `EMBED_BACKEND`
-picks `ollama` | `gemini` | `openai` | `huggingface` for embeddings — the extra
-option exists because a deployment can serve chat itself but call out to
-`huggingface_hub.InferenceClient` for embeddings, or vice versa.
+`LLM_BACKEND` picks `ollama` | `openai` | `vertex` for chat:
+- `ollama` (local default) talks to a local Ollama daemon (`gemma4:e2b`);
+- `openai` connects to any OpenAI-compatible chat endpoint, auto-selecting Google's OpenAI-compatible Gemini endpoint (`https://generativelanguage.googleapis.com/v1beta/openai/`) with `gemini-3.5-flash-lite` whenever `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) is set;
+- `vertex` (§19.4) connects to Vertex AI MaaS (`google/gemma-4-26b-a4b-it-maas`) using auto-refreshed Application Default Credentials (`shared/vertex_auth.py`) with a single 401 retry.
+
+`EMBED_BACKEND` picks `ollama` | `openai` | `huggingface` for embeddings (`bge-m3` 1024-d on Index v5, `embeddinggemma-2` 768-d on Index v3, or `gemini-embedding-001` on serverless Cloud Run Index v4) — decoupled from `LLM_BACKEND` so the GCE CPU VM can run chat/judging on Vertex AI while keeping all corpus embeddings local on CPU Ollama.
 
 **Why.** The same code has to run two ways: fully local (Ollama daemon, nothing
 leaves the machine) and hosted (no GPU, models behind an API). Without an
@@ -578,23 +580,22 @@ per-file in the batch result.
 
 ## 8. Deployment
 
-### 8.1 One machine, one user, loopback only
+### 8.1 Local loopback by default; optional private-cloud team VM
 
-The tool runs where its user sits. `make up` (`deploy/local.sh up`) verifies the
+Locally, the tool runs where its user sits. `make up` (`deploy/local.sh up`) verifies the
 Python environment, starts GROBID if it is not answering, and launches the app on
 `127.0.0.1` (or `make docker-up` brings up the two-container `docker-compose.yml`
 stack on `127.0.0.1:8501` and `127.0.0.1:8070`); it starts, stops and removes
-nothing else.
+nothing else. Streamlit's own default is to listen on every network interface, which
+would expose the corpus and API keys to the local network, so `local.sh` binds
+`127.0.0.1` explicitly.
 
-**Why.** It is a single-user tool: ingestion runs under one lock, there is no auth
-beyond an optional `APP_PASSWORD`, and the app spends the user's model API keys.
-Streamlit's own default is to listen on every network interface (checked: the LAN
-address answers), which would expose the corpus, and the effect of the keys, to the
-local network, so the launcher binds `127.0.0.1` explicitly. A domain, a certificate
-and a firewall in front of it would be a multi-user service, which this is not.
-
-**Trade-off.** No sharing. A collaborator clones the repository and runs their own
-copy on their own corpus.
+When a 5-to-50-person research group wants to share one persistent corpus on a
+customer-controlled VM without public SaaS exposure, `deploy/gcp_cpu_vm.sh` +
+`deploy/vm-startup.sh` (§19.4) layers Caddy automatic HTTPS, mandatory Secret Manager
+`APP_PASSWORD` gating with 7-day HMAC-SHA256 researcher cookies, per-owner job
+isolation, and a two-lane fair scheduler on top of the same POSIX persistent-disk
+architecture (§8.2).
 
 ### 8.2 The corpus needs a real filesystem
 
@@ -787,20 +788,12 @@ Auditing a paper's full bibliography from scratch takes 10–15 minutes on CPU V
 
 ---
 
-## 10. Things deliberately not done
+## 10. Things deliberately not done (and historical deferrals since shipped)
 
-- **No database migrations.** Schema changes (adding the summaries collection)
-  mean re-ingesting. Acceptable for a research tool with rebuildable corpora.
-- **No auth / multi-tenant.** Single-user tool. `deploy/local.sh` binds the app to
-  127.0.0.1; `APP_PASSWORD` is optional.
-- **No async / job queue.** Ingestion runs synchronously in the request. Fine
-  for one user; a shared deployment would need a queue.
-- **`model_final.pth` is a leftover.** It was the v1 layout checkpoint (gitignored,
-  ~830 MB). Nothing reads it any more and it can be deleted.
-- **No Ragas evaluation harness yet.** `evaluate_rag.py` and
-  `requirements-eval.txt` were deferred out of this merge (§11 below), not
-  rejected — the prompts it would share with Agent 4 already live in
-  `prompts.py`.
+- **No in-place vector dimension migrations.** Swapping embedding models (`nomic-embed-text` → `embeddinggemma-2` → `bge-m3`) bumps `CITATION_INDEX_VERSION` (`v2` → `v3` → `v5`) and builds a clean side-by-side table rather than mutating vectors in place. (Metadata-only backfills that preserve embeddings run via `scripts/backfill_v5_corpus_hygiene.py`.)
+- **No public multi-tenant SaaS user database.** Local runs stay open on `127.0.0.1`, while shared lab VMs (§19.4) use a stateless 7-day HMAC-SHA256 researcher cookie (`APP_PASSWORD`) and per-owner file ledgers rather than an external Postgres/OIDC account database.
+- **Historical deferrals now shipped (§19):** Server-side background job queues (`shared/run_jobs.py` two-lane fair scheduler) and a 5-surface multi-domain RAG & cross-model faithfulness benchmark harness (`scripts/evaluate_rag.py`, `eval/rag_metrics.py`) — originally deferred during the initial repository merge below — are now live in production.
+- **`model_final.pth` is a retired v1 leftover.** It was the v1 Detectron2 layout checkpoint (gitignored, ~830 MB). Nothing reads it any more and it can be deleted.
 
 ---
 
@@ -932,31 +925,27 @@ extra one is inert.
 
 ---
 
-## 12. Streamlit Application UI Architecture
+## 12. Streamlit Application UI Architecture (Editorial Workspace)
 
-The interactive user interface has seven top-level tabs, in the order `research_assistant/ui/layout.py` gives them (`MAIN_TABS`): the auditor leads because it is the mature product, and the two experimental workspaces sit one level down under **Labs** (`LAB_TABS`). `app.py` lays out the page (sidebar, first-run preflight banner and checks via `ui/preflight.py` / `shared/preflight.py`, tab bar, one call per tab); each tab's code is `research_assistant/ui/<name>_tab.py` (and `research_assistant/tasks/ui.py` for the planner), while the pieces they share are the other modules in `research_assistant/ui/`:
+The interactive user interface has seven top-level tabs, in the order `research_assistant/ui/layout.py` gives them (`MAIN_TABS`): the auditor leads because it is the flagship product, **Performance** exposes live telemetry, and **Guide & Labs** nests the in-app manual alongside the two experimental R&D engines (`LAB_TABS`). `app.py` applies the Editorial Workspace stylesheet, runs the HMAC cookie auth gate (`ui/common.py`) and preflight checks (`ui/preflight.py`), and delegates each tab to `research_assistant/ui/<name>_tab.py` (and `research_assistant/tasks/ui.py` for the planner):
 
-1. **⚖️ Citation auditor (`tab_audit`)**:
-   - The primary research verification tool. Accepts an uploaded seed PDF or searches the literature via arXiv.
-   - Extracts every in-text citation with GROBID, downloads referenced literature, and computes both factual claim–evidence verdicts and scientific reliability grades.
-   - Features top-level Scientific Evidence Reliability metrics (Supports, Partially, Contradicts, Does Not Support, Pending Evidence) and deep per-citation inspection cards with verbatim evidence highlights, missing paywall upload cards, and collection-wide synthesis.
-2. **✍️ Cite a draft (`tab_draft`)**:
-   - Authoring assistant (Agent 5). Accepts draft paragraphs or LaTeX manuscript sections.
-   - Discovers where citations are needed across the text and injects precision citations matched against the indexed corpus, followed by Agent 8 claim-evidence verification.
-3. **💡 Research idea (`tab_idea`)**:
-   - Exploratory idea discovery engine (Agent 0 & Agent 4). Users type high-level research questions, hypotheses, or topics.
-   - Automatically crawls and indexes related literature, synthesizing state-of-the-art overviews and identifying unexplored research gaps.
-4. **💬 Research chat (`tab_chat`)**:
-   - Multi-turn conversational brainstorming partner (Agent 7).
-   - Features query condensation (resolving pronouns and implicit references into standalone queries), multi-lens perspective selectors (Methodology, Contradictions, Hypotheses, Gaps, Explore), and persistent evidence scratchpad.
-5. **📚 Corpus library (`tab_corpus`)**:
-   - Direct batch ingestion and corpus management bypassing web discovery.
-   - Multi-file / ZIP upload, local folder scanning, DOI/arXiv batch resolving, dual-tier OCR (EasyOCR / Vision LLM) for scanned papers, and interactive corpus inspector.
-6. **🧪 Labs (`tab_labs`)**: two experimental workspaces, as sub-tabs:
-   - **🧩 Agent task planner (experimental)**: deconstructs papers into replication DAGs for autonomous AI agents across six canonical phases, with interactive pan/zoom Mermaid flowcharts, expandable task cards, Antigravity agent specs, and single-click wave execution with reflection scorecards.
-   - **🔄 Technique transfer (experimental)**: cross-disciplinary method translation. Accepts a target physical bottleneck, explores technique cards, maps analogies with identifiability proofs, runs an adversarial critic debate, queries arXiv/OpenAlex for prior art, and renders structured reports and derivation trees.
-7. **📖 How to use (`tab_help`)**:
-   - Comprehensive interactive documentation (`HOW_TO_USE.md`) rendering workflows, troubleshooting guides, and system architecture directly within the interface.
+1. **Audit paper (`ui/audit_tab.py`, `ui/audit.py`)**:
+   - Accepts `.pdf`, `.docx`, `.tex`, `.bib`, `.md`, `.txt`, `.zip`, or **Quick check** pasted prose + references (plus UI toggles for `Flag uncited claims` and `Max citations to judge`).
+   - Runs Phase-1 (`<10s`) OpenAlex + Crossref retraction/catalog triage, downloads OA references, and renders plain-English takeaways, count-free filter buckets, side-by-side **Manuscript statement vs. Cited passage** cards, dual-provenance VLM figure crops, secondhand primary-source traces, and DOI paywall upload cards.
+2. **Cite draft (`ui/draft_tab.py`)**:
+   - Non-destructive closed-world authoring assistant (Agent 5 + Agent 8) over `.txt`, `.md`, `.tex`, and `.docx` (+ optional `.bib`), exporting compilable round-trip **`_cited.tex`**, **`_cited.docx`**, and **`_citations.bib`** files alongside side-by-side verification cards.
+3. **Explore topic (`ui/idea_tab.py`)**:
+   - Runs local corpus literature reviews (`Fast` single-pass or `Deep` Map-Reduce) or 3-iteration adaptive discovery (`Agent 0 → 1 → 2 → 3`) with `[P#]`-checked related-work synthesis and 1-click Research Chat handoff.
+4. **Research chat (`ui/chat_tab.py`)**:
+   - Multi-turn streaming studio (Agent 7) with 5 analytical lenses (`explore`, `gaps`, `contradictions`, `hypotheses`, `methodology`), pronoun condensation, `focus_documents` retention, `32k` hosted / `4k` local context fitting, and scratchpad export.
+5. **Library (`ui/corpus_tab.py`)**:
+   - Hybrid corpus search, `PaperIndex` document explorer, 12-format Universal Extractor uploads, SSRF-guarded DOI/arXiv/URL staging, per-page hybrid OCR (`easyocr` / `vlm`), and (in local mode) folder scanning and store maintenance.
+6. **Performance (`ui/metrics_tab.py`)**:
+   - Live operational telemetry dashboard over `data/tool_metrics.jsonl` (`Calls`, `Success %`, `P50`/`P95` latencies, model & verdict distributions) plus corpus download rates and latest deterministic Auditor & Index-v5 RAG evaluation scorecards.
+7. **Guide & Labs (`ui/help_tab.py`, `tasks/ui.py`, `ui/transfer_tab.py`)**:
+   - **How to use**: Live in-app rendering of `HOW_TO_USE.md`.
+   - **Agent task planner (experimental)**: 6-phase replication DAG synthesis, `MacroCritic` + `MicroCritic` (0–100) rubric, Mermaid flowcharts, Antigravity specs, and `DRY_RUN_VALIDATED` / `autonomous` execution.
+   - **Technique transfer (experimental)**: Operator-matched cross-disciplinary method translation across `1,095` cards with active OA scouting, Proposer–Critic–Rebuttal verification, and decoupled OpenAlex + arXiv prior-art checks.
 
 ---
 
@@ -1168,4 +1157,36 @@ Unlabelled reference lists that appear inside body sections are filtered during 
 
 ### 18.4 Corpus Explorer Multi-Index Metadata Resolution (`ui/corpus_tab.py`)
 Because corpus PDFs enter from three distinct channels — reference downloads (`downloaded.json`), seed discoveries/uploads (`seed_papers.json`), and manual/batch drops (`data/pulled_pdfs/` indexed in `paper_index.json`) — keying the Corpus Explorer table solely on bare filenames against `downloaded.json` missed papers keyed by `doi:` / `arxiv:` prefixes or manual ingestions. `build_corpus_explorer_records()` joins `PaperIndex` (`data/paper_index.json`), `downloaded.json`, and `seed_papers.json` across `source_key`, `doi:<id>`, `arxiv:<id>`, normalized paths, and filename stems so titles, publication years, venues, and identifiers populate consistently across the entire corpus.
+
+---
+
+## 19. Index v5 Universal Multimodal Architecture, Multi-User Private-Cloud Runtime & Multi-Domain RAG Metrology
+
+### 19.1 Why Index v5 Replaced Raw Figure Image Vectors (`embeddinggemma-2` → `bge-m3` + 2-Pass Agentic VLM)
+Empirical ablation on `physics_papers_v3` exposed two structural limits of Index v3 (`embeddinggemma-2`, 768-d):
+1. **Scientific Plot Collapse:** Random unrelated 2D line plots had a mean image-to-image cosine similarity of `0.744` (up to `0.997`), nearly matching the `0.752` mean similarity between a figure and its own caption, while `20,144` `figure_image` rows (`11.3%` of LanceDB) sat completely unused because `EXCLUDED_FROM_EVIDENCE` filtered them out of every active evidence search.
+2. **Dense Formula & Long-Window Compression:** Complex derivations, wide Markdown tables, and stitched equation blocks exceeded v3's 4,000-character limit.
+
+**Decision (`CITATION_INDEX_VERSION=5`):** Switch dense text embeddings to `bge-m3` (`1024-d`, `8,192`-token / `8,000`-char window, `EMBED_IMAGES=False`) and replace raw pixel vectors with a **2-Pass Agentic VLM Figure Reader** (`shared/figure_agent.py`):
+- Pass 1 analyzes the full figure PNG alongside author captions and citing body sentences; when multi-panel details are dense (`is_sufficient=False`), Pass 2 crops up to `MAX_ZOOM_PANELS = 6` sub-panel bounding boxes (`crop_subpanel_zoom`) and caches SHA-256 analyses in `data/figure_vlm_cache/`.
+- **Dual-Provenance Judge Separation (`judgement/evidence.py`, `judgement/judge.py`):** Rather than mixing AI descriptions into author prose (the old v1 bug noted in §4.1), Index v5 keeps `[Author Caption — Figure N]` (`provenance="author_verbatim"`) and `[VLM Visual Readout — Figure N]` (`provenance="figure_vlm"`) strictly separated, attaches up to `JUDGEMENT_MAX_FIGURE_IMAGES = 2` cropped PNGs directly to multimodal `judge()` calls, and badges provenance explicitly on every audit card.
+
+### 19.2 12-Format Universal Extractor, 4-Tier Abstracts, Atomic Math & Bidirectional `linked_seqs`
+To generalize beyond born-digital IMRaD physics PDFs without losing scientific precision:
+- **Universal Document Ingestion (`shared/universal_extractor.py`, `shared/universal_schema.py`, `shared/tex_corpus.py`):** Magic-byte sniffing ingests `.pdf`, `.png`, `.jpg`, `.jpeg`, `.tiff`, `.tif`, `.docx`, `.html`, `.htm`, `.md`, `.txt`, and `.tex`, mapping arbitrary academic, clinical, legal, or policy headings onto an 8-role `DiscourseRole` taxonomy while `SectionHierarchyTracker` propagates parent `methods`/`results` roles to numbered subsections (`2.1 Patient Cohort` → `methods`).
+- **4-Tier Abstract Recovery & Front-Matter Quarantine (`docling_extract.py`):** Page-0 emails, affiliations, and author blocks are quarantined into `doc.front_matter` so Stage-1 summaries are never poisoned, while abstracts are recovered across headed blocks, inline `"Abstract —"` prefixes, Page-0 centered geometric blocks, and cached GROBID TEI `<abstract>` fallbacks.
+- **VLM Formula Strips & Atomic Stitching (`shared/formula_vlm.py`):** Packs up to 12 equation crops onto soft-blue-guttered RGB contact-sheet strips (`EQ_01..EQ_12`, avoiding Vertex Gemma 4 grayscale PNG HTTP 400 rejections) and stitches display equations onto surrounding lead-in colons and *"where..."* variable definitions (`Paragraph(..., atomic=True)`).
+- **Bidirectional `linked_seqs` (`shared/chunking.py`, `shared/lance_store.py`):** Connects prose chunks and `Figure N` / `Table N` / `Eq. (N)` / `[fnN]` chunks bidirectionally (`85,106` linked rows in `physics_papers_v5`), while `expand_neighbours(window=1)` isolates distinct `figure_id`s so `Figure 1` never bleeds into `Figure 2`.
+
+### 19.3 Multi-Format Auditing, Round-Trip `.tex`/`.docx`/`.bib` Citing & Provenance Forensics
+- **Format-Agnostic Auditing & Non-Destructive Authoring:** `audit/manuscript_claims.py` and `shared/bib_parser.py` enable Tab 1 to audit `.tex` (+ `.bib` or `\bibitem`), `.docx` (pure-Python OOXML), `.md`, `.txt`, and Quick-Check pasted prose + references. In Tab 2, `shared/draft_input.py` (`reconstruct_cited_tex`, `reconstruct_cited_docx`) splices Rubric V1.6-gated `\cite{cite_N}` tags back into compilable `_cited.tex` and styled `_cited.docx` manuscripts alongside `_citations.bib`, while Agent 8 resolves pre-existing author `.bib`/`\bibitem` keys against the corpus.
+- **Live Retraction Triage, Quantitative Unit Checks & Secondhand Tracing:** `audit/biblio_check.py` runs a `<10s` Phase-1 OpenAlex + Crossref `update-to` catalog/retraction check; `judge.py:build_quantitative_unit_note()` injects a deterministic `[Quantitative Unit Check]` warning whenever shared-unit claim and evidence numbers diverge by ≥ 20% (`number_swap` accuracy `0% → 100%`); and `audit/secondhand.py` resolves outbound citations inside Cited Paper B against Paper B's own bibliography to identify Primary Source Paper C.
+
+### 19.4 Scheduled Multi-User Private-Cloud Runtime (`LLM_BACKEND=vertex` + Local CPU `bge-m3`)
+To serve 5-to-50-researcher lab teams without cloud SaaS egress or 24/7 GPU idle burn (`deploy/gcp_cpu_vm.sh`, `deploy/vm-startup.sh`):
+- **Split Compute Topology:** A scheduled `e2-highmem-16` CPU VM runs embeddings (`bge-m3`), Docling parsing, GROBID, and LanceDB entirely on an encrypted persistent POSIX disk (`/mnt/disks/data`) while routing chat, synthesis, VLM, and judging calls to project-scoped Vertex AI `google/gemma-4-26b-a4b-it-maas` via auto-refreshed service-account OAuth tokens (`shared/vertex_auth.py`).
+- **Stateless 7-Day HMAC Cookie Auth & Fair Two-Lane Queues (`ui/common.py`, `shared/run_jobs.py`):** Researchers sign in with a display name + `APP_PASSWORD` (stored in Google Secret Manager), receiving a 7-day HMAC-SHA256 `marvin_auth` cookie. Jobs hash `f"{owner}:{seed}"` for per-user isolation and dispatch through a fair per-owner round-robin scheduler (`pipeline` lane = 2 concurrent slots on 16-vCPU VMs; `readonly` lane = 5 slots; 3 queued jobs/user/lane) backed by 15s heartbeats, a 30-minute stall watchdog, and automatic crash/timeout resumption.
+
+### 19.5 Five-Surface Multi-Domain RAG Metrology & Cross-Model Faithfulness (`scripts/evaluate_rag.py`)
+`scripts/build_rag_eval_cases.py`, `scripts/evaluate_rag.py`, and `research_assistant/eval/rag_metrics.py` establish end-to-end measurement across all five RAG surfaces (**Intra-Doc Passage Retrieval**, **Open-Corpus Discovery**, **Citation Auditor/Judge/Verifier**, **`[P#]` Synthesis**, and **`[S#]` Multi-Turn Chat**) across **AI/LLMs/CS**, **Materials/Chemistry**, and **Quantum/Condensed-Matter Physics** — enforcing NFKC prompt-leakage refusal (`split_held_out`), self-citation exclusion, 1,000-resample 95% bootstrap confidence intervals, `CITATION_METRICS_ENABLED=0` live-telemetry isolation, and **cross-model claim faithfulness auditing** (`gemini-3.5-flash-lite` grading `google/gemma-4-26b-a4b-it-maas` outputs under Rubric V1.6; summary numbers in [SCOPE.md](SCOPE.md)).
 

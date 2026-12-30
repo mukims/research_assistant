@@ -1,5 +1,6 @@
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -39,7 +40,7 @@ from research_assistant.shared.draft_input import sidecar_path
 from research_assistant.shared.search import expand_neighbours, hybrid_search, rerank_candidates
 from research_assistant.shared.retry import retry
 from research_assistant.shared.llm import chat
-from research_assistant.shared import seed_audit
+from research_assistant.shared import pipeline_status, seed_audit
 
 logger = get_logger("agent5")
 
@@ -466,7 +467,15 @@ def _generate_report(
     logger.info("Saved citation report to %s", report_path)
 
 
-def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None):
+def run_batch_citer(
+    file_path,
+    out_path="cited_draft.txt",
+    search_resources=None,
+    *,
+    resume: bool = True,
+    source_tex_path: str | None = None,
+    source_docx_path: str | None = None,
+):
     """Cite every claim in *file_path* that the retrieved corpus supports.
 
     Writes three files alongside *out_path*: the cited draft, a
@@ -498,6 +507,54 @@ def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None
             paragraph_ids.append(f"p_{p_idx}")
     logger.info("Split draft into %d sentences in %d paragraph(s).", len(sentences), len(set(paragraph_ids)))
 
+    partial_path = sidecar_path(out_path, "_cite_partial.json")
+    draft_sha1 = hashlib.sha1(draft_text.encode("utf-8")).hexdigest()
+    restored_completed: dict[int, dict] = {}
+    restored_needs_cite: list[bool] | None = None
+    restored_queries: dict[int, str] | None = None
+    key_registry: dict[str, str] = {}
+    citation_evidence: dict[str, dict] = {}
+
+    if not resume:
+        try:
+            if os.path.exists(partial_path):
+                os.unlink(partial_path)
+        except OSError:
+            pass
+    elif os.path.exists(partial_path):
+        try:
+            with open(partial_path, "r", encoding="utf-8") as pf:
+                partial_data = json.load(pf)
+            if (
+                isinstance(partial_data, dict)
+                and partial_data.get("draft_sha1") == draft_sha1
+                and partial_data.get("sentence_count") == len(sentences)
+            ):
+                saved_needs = partial_data.get("needs_cite")
+                if isinstance(saved_needs, list) and len(saved_needs) == len(sentences):
+                    restored_needs_cite = [bool(x) for x in saved_needs]
+                saved_q = partial_data.get("queries")
+                if isinstance(saved_q, dict):
+                    restored_queries = {int(k): v for k, v in saved_q.items() if str(k).isdigit()}
+                if isinstance(partial_data.get("key_registry"), dict):
+                    key_registry.update(partial_data["key_registry"])
+                if isinstance(partial_data.get("citation_evidence"), dict):
+                    citation_evidence.update(partial_data["citation_evidence"])
+                saved_comp = partial_data.get("completed")
+                if isinstance(saved_comp, dict):
+                    for k, v in saved_comp.items():
+                        if str(k).isdigit() and isinstance(v, dict) and "cited_text" in v and "entry" in v:
+                            restored_completed[int(k)] = v
+                if restored_completed:
+                    logger.info(
+                        "Resumed %d/%d completed sentence citation(s) from %s",
+                        len(restored_completed),
+                        len(sentences),
+                        partial_path,
+                    )
+        except Exception as exc:
+            logger.warning("Could not load partial draft citation checkpoint %s: %s", partial_path, exc)
+
     # ── Batch citation-need check ────────────────────────────────────────
     preexisting_keys = _cite_keys(draft_text)
     already_cited = {i for i, s in enumerate(sentences) if _cite_keys(s)}
@@ -507,30 +564,63 @@ def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None
     ]
     eligible_sentences = [sentences[i] for i in eligible_indices]
 
-    needs_cite = [False] * len(sentences)
-    if eligible_sentences:
-        logger.info("Checking %d eligible sentences for citation need (batched)…", len(eligible_sentences))
-        batch_size = max(1, int(CITATION_CHECK_BATCH_SIZE)) if CITATION_CHECK_BATCH_SIZE else 20
-        batch_results = []
-        try:
-            for b_start in range(0, len(eligible_sentences), batch_size):
-                sub_batch = eligible_sentences[b_start:b_start + batch_size]
-                sub_res = _batch_needs_citation(sub_batch)
-                batch_results.extend(sub_res)
-        except Exception as e:
-            # Abort rather than guess. A misaligned verdict list attributes one
-            # sentence's decision to another, and nothing has been written yet,
-            # so stopping here costs no work and avoids a misleading draft.
-            logger.error(
-                "Citation-need check failed after retries: %s\n"
-                "  → Aborting without writing output. Re-run to try again, or "
-                "shorten the draft if the model keeps truncating its reply.", e,
+    if restored_needs_cite is not None:
+        needs_cite = restored_needs_cite
+    else:
+        needs_cite = [False] * len(sentences)
+        if eligible_sentences:
+            logger.info("Checking %d eligible sentences for citation need (batched)…", len(eligible_sentences))
+            pipeline_status.add_event(
+                f"📋 Scanning {pipeline_status.pluralize(len(sentences), 'draft sentence')} for statements needing citations…"
             )
-            return None
-        for idx, needs in zip(eligible_indices, batch_results):
-            needs_cite[idx] = needs
+            batch_size = max(1, int(CITATION_CHECK_BATCH_SIZE)) if CITATION_CHECK_BATCH_SIZE else 20
+            batch_results = []
+            try:
+                for b_start in range(0, len(eligible_sentences), batch_size):
+                    sub_batch = eligible_sentences[b_start:b_start + batch_size]
+                    checked_n = min(b_start + len(sub_batch), len(eligible_sentences))
+                    pipeline_status.update_progress(
+                        item_current=checked_n,
+                        item_total=len(eligible_sentences),
+                        item_unit="sentences",
+                        substage="Evaluating which sentences need citations",
+                        detail=f"Checking citation need ({checked_n}/{len(eligible_sentences)} candidate sentences)…",
+                    )
+                    sub_res = _batch_needs_citation(sub_batch)
+                    batch_results.extend(sub_res)
+            except Exception as e:
+                if pipeline_status.is_cancellation(e):
+                    raise
+                # Abort rather than guess. A misaligned verdict list attributes one
+                # sentence's decision to another, and nothing has been written yet,
+                # so stopping here costs no work and avoids a misleading draft.
+                logger.error(
+                    "Citation-need check failed after retries: %s\n"
+                    "  → Aborting without writing output. Re-run to try again, or "
+                    "shorten the draft if the model keeps truncating its reply.", e,
+                )
+                return None
+            for idx, needs in zip(eligible_indices, batch_results):
+                needs_cite[idx] = needs
 
-    queries = contextualized_queries(sentences, contexts, paragraph_ids, needs_cite) if CITATION_CITER_CONTEXTUALIZE else {}
+    needing_total_preview = sum(1 for n in needs_cite if n)
+    pipeline_status.add_event(
+        f"🎯 Identified {pipeline_status.pluralize(needing_total_preview, 'sentence')} needing citations "
+        f"(out of {pipeline_status.pluralize(len(sentences), 'sentence')} in draft)"
+    )
+
+    if restored_queries is not None:
+        queries = restored_queries
+    else:
+        if CITATION_CITER_CONTEXTUALIZE and needing_total_preview:
+            pipeline_status.update_progress(
+                item_current=0,
+                item_total=max(1, needing_total_preview),
+                item_unit="sentences",
+                substage="Preparing literature search queries",
+                detail=f"Contextualizing search queries for {pipeline_status.pluralize(needing_total_preview, 'sentence')}…",
+            )
+        queries = contextualized_queries(sentences, contexts, paragraph_ids, needs_cite) if CITATION_CITER_CONTEXTUALIZE else {}
 
     if CITATION_CITER_JUDGE:
         # The judge's rubric prompt is the slow path on a local model; the
@@ -539,11 +629,39 @@ def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None
 
     # ── Process sentences ────────────────────────────────────────────────
     cited_sentences = [None] * len(sentences)
-    key_registry = {}      # every source offered to the model: citation → cite_N
     citation_entries = [None] * len(sentences)  # For the report
-    citation_evidence = {} # key -> {key, citation_source, document, chunk_index, evidence}
     evidence_lock = threading.Lock()
     registry_lock = threading.Lock()
+
+    def _save_partial() -> None:
+        completed_payload = {}
+        for idx_s in range(len(sentences)):
+            if needs_cite[idx_s] and cited_sentences[idx_s] is not None and citation_entries[idx_s] is not None:
+                completed_payload[str(idx_s)] = {
+                    "cited_text": cited_sentences[idx_s],
+                    "entry": citation_entries[idx_s],
+                }
+        if not completed_payload:
+            return
+        try:
+            with registry_lock:
+                reg_copy = dict(key_registry)
+            with evidence_lock:
+                ev_copy = dict(citation_evidence)
+            atomic_write_json(
+                partial_path,
+                {
+                    "draft_sha1": draft_sha1,
+                    "sentence_count": len(sentences),
+                    "needs_cite": needs_cite,
+                    "queries": {str(k): v for k, v in (queries or {}).items()},
+                    "key_registry": reg_copy,
+                    "citation_evidence": ev_copy,
+                    "completed": completed_payload,
+                },
+            )
+        except Exception as exc:
+            logger.warning("Could not write partial draft citation checkpoint %s: %s", partial_path, exc)
 
     def _lookup_source_for_key(k: str) -> str:
         with registry_lock:
@@ -559,6 +677,8 @@ def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None
                                 context=contexts[i], query=queries.get(i), paragraph_id=paragraph_ids[i],
                                 registry_lock=registry_lock)
         except Exception as e:
+            if pipeline_status.is_cancellation(e):
+                raise
             logger.error(" -> Error during citing: %s", e)
             entry["skip_reason"] = f"LLM error: {e}"
             return sentence, entry
@@ -612,9 +732,11 @@ def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None
                 entry["reasoning"] = res.reasoning
         return res.cited_text, entry
 
-    # Handle skipped sentences immediately on the main thread; only schedule
-    # sentences that actually need citation onto worker threads.
+    # Handle skipped and checkpoint-restored sentences immediately on the main thread;
+    # only schedule remaining sentences that need citation onto worker threads.
     to_cite: list[tuple[int, str]] = []
+    total_needing_cite = sum(1 for n in needs_cite if n)
+    done_needing_cite = 0
     for i, sentence in enumerate(sentences):
         if not needs_cite[i]:
             if i in already_cited:
@@ -626,6 +748,10 @@ def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None
             logger.info("[%d/%d] %s -> %s, skipping.", i + 1, len(sentences), sentence[:80], reason)
             cited_sentences[i] = sentence
             citation_entries[i] = {"original": sentence, "cited": False, "skip_reason": reason}
+        elif i in restored_completed:
+            cited_sentences[i] = restored_completed[i]["cited_text"]
+            citation_entries[i] = restored_completed[i]["entry"]
+            done_needing_cite += 1
         else:
             to_cite.append((i, sentence))
 
@@ -638,19 +764,86 @@ def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None
     except (ValueError, TypeError):
         citer_concurrency = default_concurrency
     workers = min(citer_concurrency, len(to_cite)) if to_cite else 1
-    if workers <= 1:
-        for i, sentence in to_cite:
-            cited_text, entry = _process_sentence(i, sentence)
-            cited_sentences[i] = cited_text
-            citation_entries[i] = entry
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            fut_to_idx = {executor.submit(_process_sentence, i, s): i for i, s in to_cite}
-            for fut in concurrent.futures.as_completed(fut_to_idx):
-                idx = fut_to_idx[fut]
-                cited_text, entry = fut.result()
-                cited_sentences[idx] = cited_text
-                citation_entries[idx] = entry
+
+    finished_all = False
+    newly_cited_since_ckpt = 0
+    try:
+        if workers <= 1:
+            for i, sentence in to_cite:
+                if pipeline_status.is_cancel_requested():
+                    if pipeline_status.is_timed_out_requested():
+                        raise pipeline_status.PipelineTimeoutError("Draft citation timed out")
+                    raise pipeline_status.PipelineCancelledError("Draft citation stopped by user")
+                cited_text, entry = _process_sentence(i, sentence)
+                cited_sentences[i] = cited_text
+                citation_entries[i] = entry
+                done_needing_cite += 1
+                newly_cited_since_ckpt += 1
+                cited_so_far = sum(1 for e in citation_entries if isinstance(e, dict) and e.get("cited"))
+                short_sent = pipeline_status.short_text(sentence, 60)
+                pipeline_status.update_progress(
+                    item_current=done_needing_cite,
+                    item_total=max(1, total_needing_cite),
+                    item_unit="sentences",
+                    current_item_name=short_sent,
+                    substage="Retrieving passages & inserting citations",
+                    detail=(
+                        f"Grounding sentence {done_needing_cite}/{total_needing_cite} "
+                        f"({cited_so_far} cited so far): {pipeline_status.short_text(sentence, 44)}"
+                    ),
+                )
+                if newly_cited_since_ckpt >= 5:
+                    _save_partial()
+                    newly_cited_since_ckpt = 0
+        else:
+            active_job_id = getattr(pipeline_status._local, "current_job_id", None)
+
+            def _process_with_ctx(idx_s, sent_s):
+                if active_job_id:
+                    with pipeline_status.job_status_context(active_job_id):
+                        return _process_sentence(idx_s, sent_s)
+                return _process_sentence(idx_s, sent_s)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                fut_to_idx = {executor.submit(_process_with_ctx, i, s): i for i, s in to_cite}
+                for fut in concurrent.futures.as_completed(fut_to_idx):
+                    idx = fut_to_idx[fut]
+                    cited_text, entry = fut.result()
+                    cited_sentences[idx] = cited_text
+                    citation_entries[idx] = entry
+                    done_needing_cite += 1
+                    newly_cited_since_ckpt += 1
+                    cited_so_far = sum(1 for e in citation_entries if isinstance(e, dict) and e.get("cited"))
+                    short_sent = pipeline_status.short_text(sentences[idx], 60)
+                    pipeline_status.update_progress(
+                        item_current=done_needing_cite,
+                        item_total=max(1, total_needing_cite),
+                        item_unit="sentences",
+                        current_item_name=short_sent,
+                        substage="Retrieving passages & inserting citations",
+                        detail=(
+                            f"Grounding sentence {done_needing_cite}/{total_needing_cite} "
+                            f"({cited_so_far} cited so far): {pipeline_status.short_text(sentences[idx], 44)}"
+                        ),
+                    )
+                    if newly_cited_since_ckpt >= 5:
+                        _save_partial()
+                        newly_cited_since_ckpt = 0
+                    if pipeline_status.is_cancel_requested():
+                        for pending_fut in fut_to_idx:
+                            if not pending_fut.done():
+                                pending_fut.cancel()
+                        if pipeline_status.is_timed_out_requested():
+                            raise pipeline_status.PipelineTimeoutError("Draft citation timed out")
+                        raise pipeline_status.PipelineCancelledError("Draft citation stopped by user")
+        if pipeline_status.is_cancel_requested():
+            if pipeline_status.is_timed_out_requested():
+                raise pipeline_status.PipelineTimeoutError("Draft citation timed out")
+            raise pipeline_status.PipelineCancelledError("Draft citation stopped by user")
+        finished_all = True
+    finally:
+        if not finished_all:
+            _save_partial()
 
     # ── Write outputs ────────────────────────────────────────────────────
     # Rebuilt paragraph by paragraph: a multi-paragraph draft keeps its
@@ -691,6 +884,43 @@ def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None
     atomic_write_json(mapping_file, citation_mapping, indent=4)
     logger.info("Saved citation mapping to %s", mapping_file)
 
+    # Export ready-to-compile BibTeX sidecar (_citations.bib) and non-destructive .tex / .docx outputs
+    try:
+        from research_assistant.audit.resolver import _load_downloaded_manifest
+        from research_assistant.shared.bib_parser import entries_to_bibtex
+        from research_assistant.shared.draft_input import reconstruct_cited_docx, reconstruct_cited_tex
+
+        try:
+            dl_manifest = _load_downloaded_manifest()
+        except Exception:
+            dl_manifest = {}
+        bib_content = entries_to_bibtex(citation_mapping, downloaded_manifest=dl_manifest)
+        bib_sidecar = sidecar_path(out_path, "_citations.bib")
+        with atomic_write(bib_sidecar) as bfh:
+            bfh.write(bib_content)
+
+        sentence_pairs = list(zip(sentences, [s or orig for s, orig in zip(cited_sentences, sentences)]))
+        if source_tex_path and os.path.isfile(source_tex_path):
+            with open(source_tex_path, "r", encoding="utf-8-sig") as tfh:
+                raw_tex = tfh.read()
+            cited_tex = reconstruct_cited_tex(raw_tex, sentence_pairs)
+            tex_out = sidecar_path(out_path, "_cited.tex")
+            with atomic_write(tex_out) as out_tfh:
+                out_tfh.write(cited_tex)
+        if source_docx_path and os.path.isfile(source_docx_path):
+            with open(source_docx_path, "rb") as dfh:
+                raw_docx = dfh.read()
+            cited_docx = reconstruct_cited_docx(raw_docx, sentence_pairs)
+            docx_out = sidecar_path(out_path, "_cited.docx")
+            tmp_docx = f"{docx_out}.tmp"
+            with open(tmp_docx, "wb") as out_dfh:
+                out_dfh.write(cited_docx)
+                out_dfh.flush()
+                os.fsync(out_dfh.fileno())
+            os.replace(tmp_docx, docx_out)
+    except Exception as exc:
+        logger.warning("Non-fatal sidecar (.bib/.tex/.docx) export notice: %s", exc)
+
     used_evidence = {}
     for k_item, v_item in citation_evidence.items():
         if ":" in k_item:
@@ -710,6 +940,12 @@ def run_batch_citer(file_path, out_path="cited_draft.txt", search_resources=None
         file_path, report_path, sentences, cited_sentences,
         needs_cite, citation_entries, citation_mapping, key_registry,
     )
+
+    try:
+        if os.path.exists(partial_path):
+            os.unlink(partial_path)
+    except OSError:
+        pass
 
     # Returned so callers can tell a completed run from an aborted one. The
     # early returns above yield None; only this path wrote an output file.

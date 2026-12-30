@@ -37,9 +37,13 @@ from research_assistant.shared.claim_text import (
 from research_assistant.shared.extract import normalise_section_kind
 from research_assistant.judgement.evidence import (
     assemble_evidence,
+    collect_evidence_figure_images,
+    should_hydrate_missing_figure_vlm,
     effective_evidence_max_chars,
+    load_best_section_evidence,
     load_short_paper_evidence,
     needs_escalation,
+    supplement_referenced_artifacts,
 )
 from research_assistant.judgement.judge import (
     _judge_once,
@@ -72,6 +76,7 @@ from research_assistant.config import (
     CITATION_AUDIT_DEFERRED_PAYWALL_THRESHOLD,
     CITATION_JUDGEMENT_SECOND_PASS,
 )
+from research_assistant import config as _config
 from research_assistant.shared import pipeline_status
 from research_assistant.shared.atomic import atomic_write_json
 import concurrent.futures
@@ -892,15 +897,18 @@ def contextualize_citation_queries(claims: list[dict], model: str | None = None)
 
 
 def _extract_claim_keywords(claim: str, ref_title: str = "") -> str:
-    """Extract informative keywords from a claim (using cited title only when claim is sparse)."""
-    terms = extract_salient_claim_terms(claim, max_terms=12)
-    if len(terms) < 3 and ref_title:
-        extra = extract_salient_claim_terms(ref_title, max_terms=6)
+    """Extract informative keywords from a claim, appending non-duplicate title anchors for fallback relaxation."""
+    terms = extract_salient_claim_terms(claim, max_terms=10)
+    if ref_title and len(terms) < 12:
+        cap_extra = 6 if len(terms) < 3 else 2
+        extra = extract_salient_claim_terms(ref_title, max_terms=cap_extra)
         seen = {t.lower() for t in terms}
         for e in extra:
             if e.lower() not in seen:
                 terms.append(e)
                 seen.add(e.lower())
+                if len(terms) >= 12:
+                    break
     return " ".join(terms[:12])
 
 
@@ -998,10 +1006,13 @@ def _judge_claim_entry(
     )
     search_query = item.get("search_query") or default_query
     item["search_query"] = search_query
+    from research_assistant.audit.resolver import strip_intra_doc_biblio_noise
+
+    intra_query = strip_intra_doc_biblio_noise(search_query, item.get("ref"))
 
     try:
         hits = hybrid_search(
-            search_query,
+            intra_query,
             collection,
             bm25,
             texts,
@@ -1097,7 +1108,7 @@ def _judge_claim_entry(
 
     focal_claim = item.get("target_clause") or item.get("claim") or ""
     hits = supplement_intra_doc_lexical_hits(
-        [focal_claim, item.get("claim", ""), search_query],
+        [focal_claim, item.get("claim", ""), intra_query],
         {item["document"]},
         collection,
         texts,
@@ -1106,7 +1117,7 @@ def _judge_claim_entry(
         exclude_types=EXCLUDED_FROM_EVIDENCE,
     )
     hits = rerank_candidates(
-        search_query,
+        intra_query,
         hits,
         top_k=max(pool_k, len(hits)),
         claim_text=focal_claim,
@@ -1115,6 +1126,17 @@ def _judge_claim_entry(
     )
 
     expand_neighbours(hits, texts, metadatas, window=JUDGEMENT_NEIGHBOUR_WINDOW)
+    if item.get("document"):
+        hits = supplement_referenced_artifacts(
+            hits,
+            focal_claim,
+            item["document"],
+            collection,
+            texts,
+            metadatas,
+            scan_top_k=top_k,
+            exclude_types=EXCLUDED_FROM_EVIDENCE,
+        )
     for h in hits[:top_k]:
         if isinstance(h.get("metadata"), dict):
             enrich_item_bibliometrics(item, hit_meta=h["metadata"])
@@ -1126,7 +1148,27 @@ def _judge_claim_entry(
         item["evidence_sections"] = sorted({(h.get("metadata") or {}).get("section") for h in used} - {None})
         item["evidence_pages"] = sorted({(h.get("metadata") or {}).get("page") for h in used} - {None})
 
+    def _select_judge_images(active_hits: list[dict]) -> list[str]:
+        fig_recs = collect_evidence_figure_images(
+            active_hits,
+            claim_text=focal_claim,
+            hydrate_missing_vlm=should_hydrate_missing_figure_vlm(),
+        )
+        if fig_recs:
+            item["evidence_figures"] = [
+                {k: v for k, v in fr.items() if k != "abs_path"} for fr in fig_recs
+            ]
+        if fig_recs and getattr(_config, "JUDGEMENT_MULTIMODAL_FIGURES", True):
+            return [fr["abs_path"] for fr in fig_recs]
+        return []
+
+    def _call_judge(ev_text: str, ctx_text: str | None, img_paths: list[str]):
+        if img_paths:
+            return _judge_once(judge_claim, ev_text, context=ctx_text, images=img_paths)
+        return _judge_once(judge_claim, ev_text, context=ctx_text)
+
     full_paper_used = False
+    active_img_paths: list[str] = []
     if top_k >= 2 and item.get("evidence_tier") != "abstract_only" and item.get("document"):
         short_paper = load_short_paper_evidence(
             item["document"],
@@ -1139,6 +1181,7 @@ def _judge_claim_entry(
             for ch in short_paper["chunks"]:
                 if isinstance(ch.get("metadata"), dict):
                     enrich_item_bibliometrics(item, hit_meta=ch["metadata"])
+            active_img_paths = _select_judge_images(short_paper["chunks"])
             item["evidence_tier"] = infer_evidence_tier(short_paper["chunks"], prior_tier=item.get("evidence_tier"))
             item["evidence"] = short_paper["evidence"]
             item["evidence_hits"] = short_paper["chunk_count"]
@@ -1148,6 +1191,7 @@ def _judge_claim_entry(
             full_paper_used = True
 
     if not full_paper_used:
+        active_img_paths = _select_judge_images(hits[:top_k])
         pass1_max_chars = effective_evidence_max_chars(JUDGEMENT_PASS1_MAX_CHARS)
         item["evidence"] = assemble_evidence(hits[:top_k], pass1_max_chars)
         item["evidence_scope"] = "retrieved_chunks"
@@ -1183,7 +1227,7 @@ def _judge_claim_entry(
     )
 
     try:
-        verdict = _judge_once(judge_claim, item["evidence"], context=claim_context)
+        verdict = _call_judge(item["evidence"], claim_context, active_img_paths)
         if not full_paper_used and escalate_k and needs_escalation(verdict):
             # Also merge keyword-relaxed chunks on escalation so body-section evidence is not missed
             kw_esc = _extract_claim_keywords(item.get("claim", ""), (item.get("ref") or {}).get("title", ""))
@@ -1216,26 +1260,44 @@ def _judge_claim_entry(
             eff_esc_k = max(escalate_k, min(len(hits), 10))
             if len(hits) > top_k:
                 expand_neighbours(hits[:eff_esc_k], texts, metadatas, window=max(JUDGEMENT_NEIGHBOUR_WINDOW, 2))
+                active_img_paths = _select_judge_images(hits[:eff_esc_k])
                 esc_max_chars = effective_evidence_max_chars(JUDGEMENT_ESCALATE_MAX_CHARS)
                 item["first_judgement"] = verdict.get("judgement")
                 item["evidence"] = assemble_evidence(hits[:eff_esc_k], esc_max_chars)
                 _provenance(eff_esc_k)
                 item["escalated"] = True
-                verdict = _judge_once(judge_claim, item["evidence"], context=claim_context)
+                verdict = _call_judge(item["evidence"], claim_context, active_img_paths)
 
-        # Second Judge Pass: for Unclear verdicts or Low confidence
+        # Second Judge Pass (Pass-3 Section-Wide Escalation on long papers when still Unclear)
         if CITATION_JUDGEMENT_SECOND_PASS and (
             verdict.get("judgement") == "Unclear / insufficient evidence"
             or verdict.get("confidence") == "Low"
         ):
-            if not full_paper_used and len(hits) > top_k and not item.get("escalated"):
-                expanded_k = escalate_k if escalate_k else min(len(hits), top_k + 2)
-                esc_max_chars = effective_evidence_max_chars(JUDGEMENT_ESCALATE_MAX_CHARS)
-                item["evidence"] = assemble_evidence(
-                    hits[:expanded_k], esc_max_chars
+            if not full_paper_used and item.get("document"):
+                sec_ev = load_best_section_evidence(
+                    item["document"],
+                    hits,
+                    collection,
+                    texts,
+                    metadatas,
+                    claim_text=focal_claim,
+                    exclude_types=EXCLUDED_FROM_EVIDENCE,
                 )
-                _provenance(expanded_k)
-                item["escalated"] = True
+                if sec_ev is not None and len(sec_ev["evidence"]) > len(item.get("evidence") or ""):
+                    item["evidence"] = sec_ev["evidence"]
+                    item["evidence_hits"] = sec_ev["chunk_count"]
+                    item["evidence_sections"] = sec_ev["sections"]
+                    item["evidence_pages"] = sec_ev["pages"]
+                    item["evidence_scope"] = "section_escalated"
+                    item["escalated"] = True
+                elif len(hits) > top_k and not item.get("escalated"):
+                    expanded_k = escalate_k if escalate_k else min(len(hits), top_k + 2)
+                    esc_max_chars = effective_evidence_max_chars(JUDGEMENT_ESCALATE_MAX_CHARS)
+                    item["evidence"] = assemble_evidence(
+                        hits[:expanded_k], esc_max_chars
+                    )
+                    _provenance(expanded_k)
+                    item["escalated"] = True
 
             adjudication_context = claim_context or ""
             adjudication_note = (
@@ -1243,8 +1305,10 @@ def _judge_claim_entry(
                 "Carefully inspect the passages for direct or implicit support, methodology, or contradictions.]"
             )
             second_ctx = f"{adjudication_context}{adjudication_note}".strip()
+            if not active_img_paths:
+                active_img_paths = _select_judge_images(hits[: max(top_k, escalate_k or top_k)])
             try:
-                second_verdict = _judge_once(judge_claim, item["evidence"], context=second_ctx)
+                second_verdict = _call_judge(item["evidence"], second_ctx, active_img_paths)
                 if isinstance(second_verdict, dict) and second_verdict.get("judgement"):
                     item["second_judge_verdict"] = second_verdict.get("judgement")
                     item["second_judge_confidence"] = second_verdict.get("confidence")
@@ -1505,6 +1569,57 @@ def prioritise_claims(
     return to_judge, skipped
 
 
+def _propagate_bibliography_retractions(results: list[dict], bibliography_audit: dict | None) -> None:
+    """Propagate retractions detected by Crossref/OpenAlex catalog checks onto claim records."""
+    if not isinstance(bibliography_audit, dict):
+        return
+    entries = bibliography_audit.get("entries")
+    if not isinstance(entries, list):
+        return
+    retracted_by_id: dict[str, str] = {}
+    retracted_by_doi: dict[str, str] = {}
+    retracted_by_title: dict[str, str] = {}
+    for ent in entries:
+        if not isinstance(ent, dict):
+            continue
+        if not (ent.get("is_retracted") or ent.get("status") == "Retracted"):
+            continue
+        detail = str(ent.get("retraction_detail") or "Flagged as retracted in scholarly catalog")
+        rid = str(ent.get("ref_id") or "").strip().lower()
+        if rid:
+            retracted_by_id[rid] = detail
+        rdoi = normalise_doi(ent.get("doi"))
+        if rdoi:
+            retracted_by_doi[rdoi] = detail
+        rtitle = " ".join(re.findall(r"[a-z0-9]+", str(ent.get("title") or "").lower()))[:80]
+        if rtitle:
+            retracted_by_title[rtitle] = detail
+
+    if not (retracted_by_id or retracted_by_doi or retracted_by_title):
+        return
+
+    for r in results:
+        if not isinstance(r, dict):
+            continue
+        ref = r.get("ref") if isinstance(r.get("ref"), dict) else {}
+        rid = str(ref.get("xml_id") or ref.get("num") or "").strip().lower()
+        rdoi = normalise_doi(ref.get("doi"))
+        rtitle = " ".join(re.findall(r"[a-z0-9]+", str(ref.get("title") or "").lower()))[:80]
+        matched_detail = (
+            (retracted_by_id.get(rid) if rid else None)
+            or (retracted_by_doi.get(rdoi) if rdoi else None)
+            or (retracted_by_title.get(rtitle) if rtitle else None)
+        )
+        if matched_detail:
+            if isinstance(r.get("ref"), dict):
+                r["ref"]["is_retracted"] = True
+                r["ref"]["retraction_detail"] = matched_detail
+            meta = dict(r.get("metadata") or {})
+            meta["is_retracted"] = True
+            meta["retraction_detail"] = matched_detail
+            r["metadata"] = meta
+
+
 def cross_check_seed_audit(
     seed_path: str,
     cached_report: dict,
@@ -1626,6 +1741,7 @@ def cross_check_seed_audit(
         report["aborted"] = None
 
     # 2. In-memory refresh of Source Assessor and Reliability Policy across all claims
+    _propagate_bibliography_retractions(results, report.get("bibliography_audit"))
     for r in results:
         if r.get("ref"):
             dl_match = _match_downloaded_paper(r.get("ref"), seed_pdf_name, downloaded_manifest)
@@ -1649,6 +1765,22 @@ def cross_check_seed_audit(
         r["reliability_badge"] = rel_eval["badge"]
         r["reliability_label"] = rel_eval["rating_label"]
         r["reliability_explanation"] = rel_eval["explanation"]
+        if r.get("span_cites_others") and r.get("supporting_span"):
+            from research_assistant.audit.secondhand import (
+                format_secondhand_trace,
+                trace_secondhand_primary_sources,
+            )
+
+            if "secondhand_sources" not in r:
+                r["secondhand_sources"] = trace_secondhand_primary_sources(
+                    r.get("supporting_span"),
+                    r.get("document"),
+                    ref_info=r.get("ref"),
+                    downloaded_manifest=downloaded_manifest,
+                )
+            sh_note = format_secondhand_trace(r.get("secondhand_sources"))
+            if sh_note and sh_note not in r["reliability_explanation"]:
+                r["reliability_explanation"] = f"{r['reliability_explanation']} {sh_note}".strip()
 
     # 3. Recalculate totals
     totals = compute_totals(results)
@@ -1780,6 +1912,121 @@ def detect_uncited_claims(
     return flagged
 
 
+_RESUMABLE_CLAIM_OUTCOMES = ("judged", "no_evidence")
+
+
+def partial_seed_audit_path(seed_path: str) -> str:
+    """Return the path to the incremental claim-level checkpoint file for *seed_path*."""
+    stem = os.path.splitext(os.path.basename(seed_path))[0] if seed_path else "unknown"
+    return os.path.join(AUDIT_DIR, f"{stem}_audit.partial.json")
+
+
+def clear_partial_seed_audit(seed_path: str | None) -> None:
+    """Remove any incremental partial audit checkpoint for *seed_path*."""
+    if not seed_path:
+        return
+    try:
+        path = partial_seed_audit_path(seed_path)
+        if os.path.exists(path):
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def _claim_checkpoint_key(item: dict) -> str:
+    """Build a deterministic identity key for an extracted claim-citation pair."""
+    ref = item.get("ref") or {}
+    ref_id = (
+        ref.get("xml_id")
+        or normalise_doi(ref.get("doi"))
+        or str(ref.get("index") or "")
+        or (ref.get("title") or "").strip().lower()
+        or (item.get("target") or "")
+    )
+    sent_key = (
+        str(item.get("sentence_index"))
+        if item.get("sentence_index") is not None
+        else (item.get("claim") or "")[:160]
+    )
+    return "|".join([
+        str(item.get("paragraph_id") or ""),
+        sent_key,
+        str(item.get("cite_text") or ""),
+        str(ref_id),
+        str(item.get("document") or ""),
+    ])
+
+
+def _load_partial_seed_audit(seed_path: str) -> dict[str, dict]:
+    """Load previously judged claims from `<stem>_audit.partial.json` if schema-compatible."""
+    path = partial_seed_audit_path(seed_path)
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        if not isinstance(payload, dict):
+            return {}
+        if payload.get("audit_schema_version") != AUDIT_SCHEMA_VERSION:
+            return {}
+        claims_map = payload.get("claims")
+        if isinstance(claims_map, dict):
+            return {
+                k: v for k, v in claims_map.items()
+                if isinstance(v, dict) and v.get("outcome") in _RESUMABLE_CLAIM_OUTCOMES
+            }
+    except Exception as exc:
+        logger.warning("Failed to load partial audit checkpoint %s: %s", path, exc)
+    return {}
+
+
+def _save_partial_seed_audit(seed_path: str, claims_to_judge: list[dict]) -> None:
+    """Atomically persist completed claim judgements to `<stem>_audit.partial.json`."""
+    saved_claims = {
+        _claim_checkpoint_key(c): c
+        for c in claims_to_judge
+        if c.get("outcome") in _RESUMABLE_CLAIM_OUTCOMES
+    }
+    if not saved_claims:
+        return
+    try:
+        os.makedirs(AUDIT_DIR, exist_ok=True)
+        atomic_write_json(
+            partial_seed_audit_path(seed_path),
+            {
+                "audit_schema_version": AUDIT_SCHEMA_VERSION,
+                "seed_path": seed_path,
+                "seed_name": os.path.basename(seed_path) if seed_path else "",
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+                "total_to_judge": len(claims_to_judge),
+                "completed_count": len(saved_claims),
+                "claims": saved_claims,
+            },
+        )
+    except Exception as exc:
+        logger.warning("Failed to write partial audit checkpoint for %s: %s", seed_path, exc)
+
+
+def _resolve_verify_concurrency(concurrency: int | None = None) -> int:
+    """Resolve effective claim-verification thread concurrency for the active judgement backend."""
+    if concurrency is not None:
+        return max(1, int(concurrency))
+    raw_env = os.environ.get("CITATION_VERIFY_CONCURRENCY")
+    if raw_env is not None and raw_env.strip():
+        try:
+            return max(1, int(raw_env))
+        except ValueError:
+            return 1
+    from research_assistant.shared.llm import _infer_backend
+
+    eff_backend = _infer_backend(_judgement_model(), getattr(_config, "LLM_BACKEND", None))
+    hosted = getattr(_config, "HOSTED_BACKENDS", ("openai", "vertex"))
+    if eff_backend in hosted:
+        configured = int(getattr(_config, "VERIFY_CONCURRENCY", 3) or 1)
+        return configured if configured > 1 else 3
+    return max(1, int(getattr(_config, "VERIFY_CONCURRENCY", 1) or 1))
+
+
 def audit_seed_citations(
     seed_path: str,
     search_resources=None,
@@ -1790,6 +2037,9 @@ def audit_seed_citations(
     concurrency: int | None = None,
     check_uncited: bool | None = None,
     verify_bibliography: bool | None = None,
+    bib_path: str | None = None,
+    on_progress_snapshot=None,
+    bibliography_audit: dict | None = None,
 ) -> dict:
     """Audit the in-text citation claims of an uploaded seed paper against the local corpus.
 
@@ -1805,22 +2055,39 @@ def audit_seed_citations(
     Returns:
         Structured audit report dict containing totals and detailed item results.
     """
-    if not force and skip_if_cached:
-        cached = get_cached_seed_audit(seed_path)
-        if cached:
-            logger.info("Found cached audit report for %s — running fast cross-check", seed_path)
-            cc_cap = max_claims if max_claims > 0 else -1
-            report, summary = cross_check_seed_audit(
-                seed_path, cached, search_resources=search_resources, max_new_claims=cc_cap
-            )
-            report["from_cache"] = True
-            report["cross_check_summary"] = summary
-            return report
+    saved_partial_claims: dict[str, dict] = {}
+    if force:
+        clear_partial_seed_audit(seed_path)
+    else:
+        saved_partial_claims = _load_partial_seed_audit(seed_path)
+        if not saved_partial_claims and skip_if_cached:
+            cached = get_cached_seed_audit(seed_path)
+            if cached:
+                logger.info("Found cached audit report for %s — running fast cross-check", seed_path)
+                cc_cap = max_claims if max_claims > 0 else -1
+                report, summary = cross_check_seed_audit(
+                    seed_path, cached, search_resources=search_resources, max_new_claims=cc_cap
+                )
+                report["from_cache"] = True
+                report["cross_check_summary"] = summary
+                return report
     stem = os.path.splitext(os.path.basename(seed_path))[0] if seed_path else "unknown"
     seed_pdf_name = os.path.basename(seed_path) if seed_path else ""
 
-    tei_path = find_tei_for_seed(seed_path)
-    if not tei_path:
+    from research_assistant.shared.universal_extractor import detect_document_format
+
+    doc_fmt = detect_document_format(seed_path) if (seed_path and os.path.isfile(seed_path)) else "pdf"
+    is_non_pdf_manuscript = bool(doc_fmt in {"tex", "docx", "md", "txt"})
+    non_pdf_uncited_candidates: list[dict] = []
+    tei_path = None if is_non_pdf_manuscript else find_tei_for_seed(seed_path)
+
+    if is_non_pdf_manuscript:
+        from research_assistant.audit.manuscript_claims import extract_claims_from_manuscript
+
+        claims, _parsed_bib, non_pdf_uncited_candidates = extract_claims_from_manuscript(
+            seed_path, bib_path=bib_path
+        )
+    elif not tei_path:
         logger.info("No TEI XML found for seed PDF %s — skipping citation audit.", seed_path)
         return {
             "seed_path": seed_path,
@@ -1840,8 +2107,8 @@ def audit_seed_citations(
             },
             "results": [],
         }
-
-    claims = extract_seed_citation_claims(tei_path, seed_pdf_path=seed_path)
+    else:
+        claims = extract_seed_citation_claims(tei_path, seed_pdf_path=seed_path)
     if not claims:
         logger.info("No in-text citation claims found in %s.", tei_path)
         return {
@@ -2004,104 +2271,383 @@ def audit_seed_citations(
         overflow = ordered[max_claims:]
     aborted = None
 
-    if claims_to_judge:
-        pipeline_status.update_progress(
-            detail="Reading cited summaries; contextualizing search queries",
-            item_current=0,
-            item_total=len(claims_to_judge),
-        )
-        attach_cited_summaries(claims_to_judge)
-        contextualize_citation_queries(claims_to_judge)
+    if verify_bibliography is None:
+        run_biblio = bool(CITATION_AUDIT_VERIFY_BIBLIOGRAPHY and not os.environ.get("PYTEST_CURRENT_TEST"))
+    else:
+        run_biblio = bool(verify_bibliography)
+    if verify_bibliography is False:
+        bibliography_audit = None
+    elif not isinstance(bibliography_audit, dict):
+        bibliography_audit = None
+    from research_assistant.shared.pdf_metadata import inspect_pdf_stats
 
-        if search_resources is None:
-            from research_assistant.shared.db import load_search_resources
+    seed_doc_stats = inspect_pdf_stats(seed_path) if (seed_path and os.path.isfile(seed_path)) else {}
+    base_audit_doc = (
+        {
+            **seed_doc_stats,
+            "role": "Audited manuscript",
+            "extractor": "GROBID + Judge",
+        }
+        if seed_doc_stats
+        else None
+    )
 
-            search_resources = load_search_resources()
-        collection, bm25, texts, metadatas = search_resources
+    pre_results_for_bib = claims_to_judge + overflow + cluster_skipped + undownloaded_claims + deferred_claims + skipped_claims
+    total_found_claims = len(pre_results_for_bib)
+    missing_src_count = len(undownloaded_claims) + len(deferred_claims)
+    claim_plan_bits = [f"{pipeline_status.pluralize(len(claims_to_judge), 'claim')} ready to verify"]
+    if missing_src_count:
+        claim_plan_bits.append(f"{missing_src_count} missing source text")
+    if skipped_claims:
+        claim_plan_bits.append(f"{len(skipped_claims)} background/non-claim")
+    if overflow:
+        claim_plan_bits.append(f"{len(overflow)} beyond budget cap")
+    pipeline_status.add_event(
+        f"📋 Found {pipeline_status.pluralize(total_found_claims, 'in-text citation')}: {', '.join(claim_plan_bits)}"
+    )
 
-        escalate_k = JUDGEMENT_ESCALATE_TOP_K if JUDGEMENT_ESCALATE_TOP_K > top_k else 0
-        consecutive_failures = 0
+    if bibliography_audit is not None:
+        try:
+            logger.info("Reusing precomputed bibliography catalog check for %s", seed_pdf_name)
+            _propagate_bibliography_retractions(pre_results_for_bib, bibliography_audit)
+        except Exception as exc:
+            logger.warning("Bibliography retraction propagation failed: %s", exc)
+    elif run_biblio:
+        try:
+            from research_assistant.audit.biblio_check import verify_bibliography_entries
 
-        default_concurrency = int(os.environ.get("CITATION_VERIFY_CONCURRENCY", "1"))
-        workers = concurrency if concurrency is not None else default_concurrency
-        workers = max(1, min(workers, len(claims_to_judge))) if claims_to_judge else 1
-
-        if workers <= 1:
-            # Group claims by cited document while preserving first-seen document order
-            # and relative claim order within each document. This maximizes Ollama
-            # KV-cache prefix reuse (rubric + full cited paper) across repeated citations
-            # to the same PDF without altering the final report's all_results ordering.
-            doc_first_idx: dict[str, int] = {}
-            for pos, item in enumerate(claims_to_judge):
-                doc_key = item.get("document") or ""
-                if doc_key not in doc_first_idx:
-                    doc_first_idx[doc_key] = pos
-            execution_order = sorted(
-                claims_to_judge,
-                key=lambda item: doc_first_idx[item.get("document") or ""],
+            pipeline_status.update_progress(
+                substage="Verifying bibliography metadata & retractions",
+                detail="Checking cited references against Crossref & OpenAlex…",
             )
-            for i, item in enumerate(execution_order, 1):
-                if pipeline_status.is_cancel_requested():
-                    logger.info("Citation audit halted by cancellation request at item %d/%d", i, len(claims_to_judge))
-                    aborted = {"reason": "User requested cancellation", "after_attempted": i - 1}
-                if aborted:
-                    item["outcome"] = "not_attempted"
-                    item["judgement"] = None
-                    item["reason"] = f"Audit stopped after {aborted['after_attempted']} attempts: {aborted['reason']}"
-                    continue
-                ref_info = item.get("ref") or {}
-                ref_lbl = f"[{ref_info.get('index') or '?'}] {ref_info.get('title') or item.get('cite_text', '')}"
-                pipeline_status.update_progress(
-                    item_current=i,
-                    item_total=len(claims_to_judge),
-                    current_item_name=ref_lbl[:60],
-                    detail=f"Judging citation ({i}/{len(claims_to_judge)}): {ref_lbl[:40]}",
+            bibliography_audit = verify_bibliography_entries(pre_results_for_bib)
+            _propagate_bibliography_retractions(pre_results_for_bib, bibliography_audit)
+        except Exception as exc:
+            logger.warning("Bibliography metadata check failed: %s", exc)
+
+    def _emit_live_snapshot(phase_name: str) -> None:
+        if not callable(on_progress_snapshot):
+            return
+        try:
+            live_items = []
+            for entry_c in (claims_to_judge + overflow + cluster_skipped + undownloaded_claims + deferred_claims + skipped_claims):
+                snap_c = dict(entry_c)
+                if not snap_c.get("outcome"):
+                    snap_c["outcome"] = "not_attempted"
+                live_items.append(snap_c)
+            live_totals = compute_totals(live_items)
+            if bibliography_audit is not None:
+                live_totals["bibliography"] = bibliography_audit.get("summary", {})
+            on_progress_snapshot({
+                "audit_schema_version": AUDIT_SCHEMA_VERSION,
+                "seed_path": seed_path,
+                "seed_name": seed_pdf_name,
+                "phase": phase_name,
+                "totals": live_totals,
+                "results": live_items,
+                **({"bibliography_audit": bibliography_audit} if bibliography_audit is not None else {}),
+            })
+        except Exception:
+            pass
+
+    _emit_live_snapshot("triage")
+
+    if claims_to_judge:
+        restored_count = 0
+        if saved_partial_claims:
+            for item in claims_to_judge:
+                saved_entry = saved_partial_claims.get(_claim_checkpoint_key(item))
+                if saved_entry and saved_entry.get("outcome") in _RESUMABLE_CLAIM_OUTCOMES:
+                    for field_k, field_v in saved_entry.items():
+                        item[field_k] = field_v
+                    restored_count += 1
+            if restored_count:
+                logger.info(
+                    "Resumed %d/%d already-judged citation claim(s) from partial checkpoint for %s",
+                    restored_count,
+                    len(claims_to_judge),
+                    seed_pdf_name,
                 )
-                logger.info("[%d/%d] Auditing citation %s: %s", i, len(claims_to_judge), ref_lbl[:40], item["claim"][:80])
-                _judge_claim_entry(item, collection, bm25, texts, metadatas, top_k=top_k, escalate_k=escalate_k)
+                pipeline_status.add_event(
+                    f"⏩ Resumed {restored_count}/{len(claims_to_judge)} previously judged citation claims"
+                )
 
-                # A backend that is down fails every call the same way; three in a
-                # row is that, not three unlucky citations. Stop, say so, keep
-                # the budget for a run that can use it.
-                if item.get("outcome") in BACKEND_FAILURE_OUTCOMES:
-                    consecutive_failures += 1
-                    if consecutive_failures >= MAX_CONSECUTIVE_BACKEND_FAILURES:
-                        aborted = {"reason": item.get("reason", item["outcome"]), "after_attempted": i}
-                        logger.warning("Audit stopped after %d consecutive backend failures: %s", i, aborted["reason"])
-                        pipeline_status.add_event(f"⚠️ Citation audit stopped: {aborted['reason'][:80]}")
-                else:
-                    consecutive_failures = 0
-        else:
-            def _judge_task(i_item):
-                i, item = i_item
-                if pipeline_status.is_cancel_requested():
-                    item["outcome"] = "not_attempted"
-                    item["judgement"] = None
-                    item["reason"] = "Audit stopped: User requested cancellation"
-                    return i, item
-                ref_info = item.get("ref") or {}
-                ref_lbl = f"[{ref_info.get('index') or '?'}] {ref_info.get('title') or item.get('cite_text', '')}"
-                logger.info("[%d/%d] Auditing citation %s: %s", i, len(claims_to_judge), ref_lbl[:40], item["claim"][:80])
-                _judge_claim_entry(item, collection, bm25, texts, metadatas, top_k=top_k, escalate_k=escalate_k)
-                return i, item
+        remaining_claims = [
+            c for c in claims_to_judge if c.get("outcome") not in _RESUMABLE_CLAIM_OUTCOMES
+        ]
+        if remaining_claims:
+            if base_audit_doc is not None:
+                base_audit_doc["chunks"] = None
+            pipeline_status.update_progress(
+                item_current=restored_count,
+                item_total=len(claims_to_judge),
+                item_unit="citations",
+                substage="Preparing claim context & search queries",
+                detail=f"Contextualizing {pipeline_status.pluralize(len(remaining_claims), 'citation claim')} against cited paper summaries…",
+                active_doc=base_audit_doc,
+            )
+            attach_cited_summaries(remaining_claims)
+            contextualize_citation_queries(remaining_claims)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-                future_to_idx = {
-                    executor.submit(_judge_task, (i, item)): i
-                    for i, item in enumerate(claims_to_judge, 1)
-                }
-                completed_count = 0
-                for future in concurrent.futures.as_completed(future_to_idx):
-                    completed_count += 1
-                    idx, item = future.result()
-                    ref_info = item.get("ref") or {}
-                    ref_lbl = f"[{ref_info.get('index') or '?'}] {ref_info.get('title') or item.get('cite_text', '')}"
-                    pipeline_status.update_progress(
-                        item_current=completed_count,
-                        item_total=len(claims_to_judge),
-                        current_item_name=ref_lbl[:60],
-                        detail=f"Judged ({completed_count}/{len(claims_to_judge)}): {ref_lbl[:40]}",
+            def _running_verdict_tally() -> str:
+                sup_n = 0
+                flg_n = 0
+                unc_n = 0
+                for c_it in claims_to_judge:
+                    if c_it.get("outcome") != "judged":
+                        continue
+                    v = c_it.get("judgement")
+                    if v in ("Supports", "Partially supports"):
+                        sup_n += 1
+                    elif v in ("Contradicts", "Does not support"):
+                        flg_n += 1
+                    elif v:
+                        unc_n += 1
+                if not (sup_n or flg_n or unc_n):
+                    return ""
+                parts = [f"{sup_n} supported"]
+                if flg_n:
+                    parts.append(f"{flg_n} flagged")
+                if unc_n:
+                    parts.append(f"{unc_n} unclear")
+                return ", ".join(parts)
+
+            if search_resources is None:
+                from research_assistant.shared.db import load_search_resources
+
+                search_resources = load_search_resources()
+            collection, bm25, texts, metadatas = search_resources
+
+            escalate_k = JUDGEMENT_ESCALATE_TOP_K if JUDGEMENT_ESCALATE_TOP_K > top_k else 0
+            consecutive_failures = 0
+            checkpoint_every = max(1, int(getattr(_config, "AUDIT_CHECKPOINT_EVERY", 5)))
+            newly_completed_since_ckpt = 0
+
+            workers = _resolve_verify_concurrency(concurrency)
+            workers = max(1, min(workers, len(remaining_claims))) if remaining_claims else 1
+
+            judging_finished_cleanly = False
+            try:
+                if workers <= 1:
+                    # Group claims by cited document while preserving first-seen document order
+                    # and relative claim order within each document. This maximizes Ollama
+                    # KV-cache prefix reuse (rubric + full cited paper) across repeated citations
+                    # to the same PDF without altering the final report's all_results ordering.
+                    doc_first_idx: dict[str, int] = {}
+                    for pos, item in enumerate(claims_to_judge):
+                        doc_key = item.get("document") or ""
+                        if doc_key not in doc_first_idx:
+                            doc_first_idx[doc_key] = pos
+                    execution_order = sorted(
+                        claims_to_judge,
+                        key=lambda item: doc_first_idx[item.get("document") or ""],
                     )
+                    attempted_idx = restored_count
+                    for item in execution_order:
+                        if item.get("outcome") in _RESUMABLE_CLAIM_OUTCOMES:
+                            continue
+                        attempted_idx += 1
+                        if pipeline_status.is_cancel_requested():
+                            logger.info(
+                                "Citation audit halted by cancellation request at item %d/%d",
+                                attempted_idx,
+                                len(claims_to_judge),
+                            )
+                            aborted = {"reason": "User requested cancellation", "after_attempted": attempted_idx - 1}
+                        if aborted:
+                            item["outcome"] = "not_attempted"
+                            item["judgement"] = None
+                            item["reason"] = (
+                                f"Audit stopped after {aborted['after_attempted']} attempts: {aborted['reason']}"
+                            )
+                            continue
+                        ref_info = item.get("ref") or {}
+                        ref_lbl = f"[{ref_info.get('index') or '?'}] {ref_info.get('title') or item.get('cite_text', '')}".strip()
+                        short_ref_name = pipeline_status.short_text(ref_lbl, 60)
+                        short_ref_detail = pipeline_status.short_text(ref_lbl, 44)
+                        tally_before = _running_verdict_tally()
+                        tally_suffix = f" · So far: {tally_before}" if tally_before else ""
+                        pipeline_status.update_progress(
+                            item_current=attempted_idx,
+                            item_total=len(claims_to_judge),
+                            item_unit="citations",
+                            current_item_name=short_ref_name,
+                            substage="Verifying claims against primary source passages",
+                            detail=f"Verifying citation {attempted_idx}/{len(claims_to_judge)}: {short_ref_detail}{tally_suffix}",
+                            active_doc=(
+                                {**base_audit_doc, "batch_note": f"Checking cited source: {short_ref_name}"}
+                                if base_audit_doc is not None
+                                else None
+                            ),
+                        )
+                        logger.info(
+                            "[%d/%d] Auditing citation %s: %s",
+                            attempted_idx,
+                            len(claims_to_judge),
+                            short_ref_detail,
+                            item["claim"][:80],
+                        )
+                        _judge_claim_entry(
+                            item, collection, bm25, texts, metadatas, top_k=top_k, escalate_k=escalate_k
+                        )
+
+                        if len(claims_to_judge) >= 25 and attempted_idx % 20 == 0 and attempted_idx < len(claims_to_judge):
+                            tally_now = _running_verdict_tally()
+                            if tally_now:
+                                pipeline_status.add_event(
+                                    f"⚖️ Verified {attempted_idx}/{len(claims_to_judge)} citations ({tally_now})"
+                                )
+
+                        if item.get("outcome") in _RESUMABLE_CLAIM_OUTCOMES:
+                            newly_completed_since_ckpt += 1
+                            if newly_completed_since_ckpt >= checkpoint_every:
+                                _save_partial_seed_audit(seed_path, claims_to_judge)
+                                _emit_live_snapshot("streaming")
+                                newly_completed_since_ckpt = 0
+
+                        # A backend that is down fails every call the same way; three in a
+                        # row is that, not three unlucky citations. Stop, say so, keep
+                        # the budget for a run that can use it.
+                        if item.get("outcome") in BACKEND_FAILURE_OUTCOMES:
+                            consecutive_failures += 1
+                            if consecutive_failures >= MAX_CONSECUTIVE_BACKEND_FAILURES:
+                                aborted = {"reason": item.get("reason", item["outcome"]), "after_attempted": attempted_idx}
+                                logger.warning(
+                                    "Audit stopped after %d consecutive backend failures: %s",
+                                    attempted_idx,
+                                    aborted["reason"],
+                                )
+                                pipeline_status.add_event(
+                                    f"⚠️ Citation audit stopped: {pipeline_status.short_text(aborted['reason'], 80)}"
+                                )
+                        else:
+                            consecutive_failures = 0
+                else:
+                    active_job_id = getattr(pipeline_status._local, "current_job_id", None)
+
+                    def _judge_task(i_item):
+                        i, item = i_item
+                        if active_job_id:
+                            ctx = pipeline_status.job_status_context(active_job_id)
+                        else:
+                            from contextlib import nullcontext
+                            ctx = nullcontext()
+                        with ctx:
+                            if pipeline_status.is_cancel_requested():
+                                item["outcome"] = "not_attempted"
+                                item["judgement"] = None
+                                item["reason"] = "Audit stopped: User requested cancellation"
+                                return i, item
+                            ref_info = item.get("ref") or {}
+                            ref_lbl = (
+                                f"[{ref_info.get('index') or '?'}] "
+                                f"{ref_info.get('title') or item.get('cite_text', '')}"
+                            )
+                            logger.info(
+                                "[%d/%d] Auditing citation %s: %s",
+                                i,
+                                len(claims_to_judge),
+                                ref_lbl[:40],
+                                item["claim"][:80],
+                            )
+                            _judge_claim_entry(
+                                item, collection, bm25, texts, metadatas, top_k=top_k, escalate_k=escalate_k
+                            )
+                            return i, item
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                        future_to_idx = {
+                            executor.submit(_judge_task, (i, item)): i
+                            for i, item in enumerate(claims_to_judge, 1)
+                            if item.get("outcome") not in _RESUMABLE_CLAIM_OUTCOMES
+                        }
+                        completed_count = restored_count
+                        for future in concurrent.futures.as_completed(future_to_idx):
+                            completed_count += 1
+                            idx, item = future.result()
+                            ref_info = item.get("ref") or {}
+                            ref_lbl = (
+                                f"[{ref_info.get('index') or '?'}] "
+                                f"{ref_info.get('title') or item.get('cite_text', '')}"
+                            ).strip()
+                            short_ref_name = pipeline_status.short_text(ref_lbl, 60)
+                            short_ref_detail = pipeline_status.short_text(ref_lbl, 44)
+                            tally_now = _running_verdict_tally()
+                            tally_suffix = f" · So far: {tally_now}" if tally_now else ""
+                            pipeline_status.update_progress(
+                                item_current=completed_count,
+                                item_total=len(claims_to_judge),
+                                item_unit="citations",
+                                current_item_name=short_ref_name,
+                                substage="Verifying claims against primary source passages",
+                                detail=f"Verified citation {completed_count}/{len(claims_to_judge)}: {short_ref_detail}{tally_suffix}",
+                                active_doc=(
+                                    {**base_audit_doc, "batch_note": f"Checked cited source: {short_ref_name}"}
+                                    if base_audit_doc is not None
+                                    else None
+                                ),
+                            )
+                            if len(claims_to_judge) >= 25 and completed_count % 20 == 0 and completed_count < len(claims_to_judge) and tally_now:
+                                pipeline_status.add_event(
+                                    f"⚖️ Verified {completed_count}/{len(claims_to_judge)} citations ({tally_now})"
+                                )
+                            if item.get("outcome") in _RESUMABLE_CLAIM_OUTCOMES:
+                                newly_completed_since_ckpt += 1
+                                if newly_completed_since_ckpt >= checkpoint_every:
+                                    _save_partial_seed_audit(seed_path, claims_to_judge)
+                                    _emit_live_snapshot("streaming")
+                                    newly_completed_since_ckpt = 0
+                            if item.get("outcome") in BACKEND_FAILURE_OUTCOMES:
+                                consecutive_failures += 1
+                                if consecutive_failures >= MAX_CONSECUTIVE_BACKEND_FAILURES:
+                                    aborted = {
+                                        "reason": item.get("reason", item["outcome"]),
+                                        "after_attempted": completed_count,
+                                    }
+                                    logger.warning(
+                                        "Audit stopped after %d consecutive backend failures: %s",
+                                        consecutive_failures,
+                                        aborted["reason"],
+                                    )
+                                    pipeline_status.add_event(
+                                        f"⚠️ Citation audit stopped: {pipeline_status.short_text(aborted['reason'], 80)}"
+                                    )
+                                    for pending_fut in future_to_idx:
+                                        if not pending_fut.done():
+                                            pending_fut.cancel()
+                                    break
+                            else:
+                                consecutive_failures = 0
+                            if pipeline_status.is_cancel_requested():
+                                aborted = {
+                                    "reason": "User requested cancellation",
+                                    "after_attempted": completed_count,
+                                }
+                                for pending_fut in future_to_idx:
+                                    if not pending_fut.done():
+                                        pending_fut.cancel()
+                                break
+                        if aborted:
+                            for item in claims_to_judge:
+                                if not item.get("outcome"):
+                                    item["outcome"] = "not_attempted"
+                                    item["judgement"] = None
+                                    item["reason"] = (
+                                        f"Audit stopped after {aborted['after_attempted']} attempts: "
+                                        f"{aborted['reason']}"
+                                    )
+                judging_finished_cleanly = not aborted and not pipeline_status.is_cancel_requested()
+            finally:
+                if not judging_finished_cleanly:
+                    _save_partial_seed_audit(seed_path, claims_to_judge)
+        else:
+            pipeline_status.update_progress(
+                item_current=len(claims_to_judge),
+                item_total=len(claims_to_judge),
+                item_unit="citations",
+                substage="",
+                detail=f"All {pipeline_status.pluralize(len(claims_to_judge), 'citation claim')} restored from checkpoint",
+            )
 
     for c in overflow:
         if not c.get("outcome"):
@@ -2110,6 +2656,8 @@ def audit_seed_citations(
             c["reason"] = "Maximum claims evaluation budget reached."
 
     all_results = claims_to_judge + overflow + cluster_skipped + undownloaded_claims + deferred_claims + skipped_claims
+    if bibliography_audit is not None:
+        _propagate_bibliography_retractions(all_results, bibliography_audit)
 
     for r in all_results:
         source_eval = assess_source(metadata=r.get("metadata") or {}, ref_info=r.get("ref"))
@@ -2130,28 +2678,57 @@ def audit_seed_citations(
         r["reliability_badge"] = rel_eval["badge"]
         r["reliability_label"] = rel_eval["rating_label"]
         r["reliability_explanation"] = rel_eval["explanation"]
+        if r.get("span_cites_others") and r.get("supporting_span"):
+            from research_assistant.audit.secondhand import (
+                format_secondhand_trace,
+                trace_secondhand_primary_sources,
+            )
+
+            if "secondhand_sources" not in r:
+                r["secondhand_sources"] = trace_secondhand_primary_sources(
+                    r.get("supporting_span"),
+                    r.get("document"),
+                    ref_info=r.get("ref"),
+                    downloaded_manifest=downloaded_manifest,
+                )
+            sh_note = format_secondhand_trace(r.get("secondhand_sources"))
+            if sh_note and sh_note not in r["reliability_explanation"]:
+                r["reliability_explanation"] = f"{r['reliability_explanation']} {sh_note}".strip()
 
     totals = compute_totals(all_results)
+    if bibliography_audit is not None:
+        totals["bibliography"] = bibliography_audit.get("summary", {})
 
     run_uncited = CITATION_AUDIT_CHECK_UNCITED if check_uncited is None else check_uncited
     uncited_claims: list[dict] = []
     if run_uncited and not aborted:
-        uncited_claims = detect_uncited_claims(tei_path)
+        pipeline_status.update_progress(
+            current_item_name="",
+            substage="Scanning for uncited factual claims",
+            detail="Checking body paragraphs for statements that may need attribution…",
+        )
+        if tei_path:
+            uncited_claims = detect_uncited_claims(tei_path)
+        elif non_pdf_uncited_candidates:
+            from research_assistant.agents.agent5_batch_citer import _batch_needs_citation
+            from research_assistant.config import CITATION_CHECK_BATCH_SIZE
+
+            b_sz = max(1, int(CITATION_CHECK_BATCH_SIZE or 15))
+            cands = non_pdf_uncited_candidates[:CITATION_AUDIT_MAX_UNCITED_SENTENCES]
+            for st_i in range(0, len(cands), b_sz):
+                sub = cands[st_i : st_i + b_sz]
+                try:
+                    needs = _batch_needs_citation([x["sentence"] for x in sub])
+                    for c_obj, need_b in zip(sub, needs):
+                        if need_b:
+                            uncited_claims.append(c_obj)
+                except Exception as exc:
+                    logger.warning("Uncited-claim check failed on non-PDF batch at %d: %s", st_i, exc)
         totals["uncited_claims_flagged"] = len(uncited_claims)
-
-    if verify_bibliography is None:
-        run_biblio = bool(CITATION_AUDIT_VERIFY_BIBLIOGRAPHY and not os.environ.get("PYTEST_CURRENT_TEST"))
-    else:
-        run_biblio = bool(verify_bibliography)
-    bibliography_audit: dict | None = None
-    if run_biblio:
-        try:
-            from research_assistant.audit.biblio_check import verify_bibliography_entries
-
-            bibliography_audit = verify_bibliography_entries(all_results)
-            totals["bibliography"] = bibliography_audit.get("summary", {})
-        except Exception as exc:
-            logger.warning("Bibliography metadata check failed: %s", exc)
+        if uncited_claims:
+            pipeline_status.add_event(
+                f"📌 Flagged {pipeline_status.pluralize(len(uncited_claims), 'uncited statement')} possibly needing attribution"
+            )
 
     report = {
         "audit_schema_version": AUDIT_SCHEMA_VERSION,
@@ -2187,6 +2764,9 @@ def audit_seed_citations(
         logger.info("Saved seed citation audit report to %s", out_md)
     except Exception as exc:
         logger.warning("Could not write markdown audit report: %s", exc)
+
+    if not aborted and not pipeline_status.is_cancel_requested():
+        clear_partial_seed_audit(seed_path)
 
     return report
 

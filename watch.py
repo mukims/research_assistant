@@ -18,7 +18,7 @@ For a single research idea end to end, use orchestrate.py instead.
 
 On startup the orchestrator:
   1. Ensures all directories exist (raw/, drafts/, pulled_pdfs/)
-  2. Syncs the database — any PDFs in pulled_pdfs/ that aren't in ChromaDB
+  2. Syncs the database — any PDFs in pulled_pdfs/ that aren't yet in LanceDB
      are automatically ingested before the watchers start.
   3. Starts three file watchers:
        • raw/         → extracts citations → fetches papers → ingests them
@@ -89,7 +89,7 @@ def _labeled_pdfs(paths):
 
 
 def sync_database(workers=1):
-    """Ensure every PDF in pulled_pdfs/ is indexed in ChromaDB.
+    """Ensure every PDF in pulled_pdfs/ is indexed in LanceDB.
 
     Called once at startup so the system is always in a consistent state, even
     if ingestion was interrupted or files were placed while the orchestrator

@@ -15,7 +15,7 @@ template — do not call .format() on it.
 # Shared deliberately: an evaluation is only meaningful while it scores the
 # same prompt the agent uses.
 CITATION_SUGGESTION_SYSTEM = (
-    "You are an academic writing assistant specializing in physics. "
+    "You are an academic writing assistant working across scientific, clinical, engineering, and quantitative disciplines. "
     "The user will provide a snippet of text they are writing. "
     "I will provide retrieved scientific context and the precise formal citations those contexts belong to. "
     "Your task is to rewrite the user snippet inserting the correct citation where structurally appropriate using LaTeX format, "
@@ -194,7 +194,7 @@ RELATED_WORK_USER = (
 # over the notes. Both cite by short key ([P3]); retrieve.check_citation_keys
 # verifies every key against the shortlist afterwards.
 SYNTHESIS_SYSTEM = (
-    "You are a physicist writing the related-work section of a research "
+    "You are a senior researcher writing the related-work section of a research "
     "proposal. You write from the material you are given and nothing else. "
     "Every factual sentence carries at least one citation key in square "
     "brackets, e.g. [P2] or [P1, P4]. You never cite a key for something its "
@@ -248,7 +248,7 @@ DISCOVERY_CONTEXT_USER = (
     "Research Idea:\n\"{query}\"\n\n"
     "Analyze the research idea and generate a JSON object with EXACTLY the following keys:\n"
     "- \"core_problem\": (string) Concise formulation of the fundamental scientific question, barrier, or hypothesis.\n"
-    "- \"primary_domain\": (string) The primary scientific field (e.g., Condensed Matter Physics, Quantum Information, Biophysics, Machine Learning, Materials Science).\n"
+    "- \"primary_domain\": (string) The primary scientific field (e.g., Machine Learning, Clinical Medicine, Condensed Matter Physics, Bioinformatics, Materials Science, Economics).\n"
     "- \"subtopics\": (list of 2-4 strings) Specific sub-disciplines, regimes, or theoretical frameworks.\n"
     "- \"key_concepts\": (list of 3-6 strings) Essential scientific mechanisms, phenomena, or technical terms.\n"
     "- \"synonyms\": (list of 3-6 strings) Alternative terms, abbreviations, acronyms, or related phrasings.\n"
@@ -291,7 +291,7 @@ DISCOVERY_REFINE_QUERY_ITER2_USER = (
     "Candidate Papers Retrieved so far ({candidate_count} papers):\n"
     "{candidate_summaries}\n\n"
     "Instructions:\n"
-    "1. Detect domain drift: Did results skew toward an unrelated domain or overly generic physics?\n"
+    "1. Detect domain drift: Did results skew toward an unrelated field or overly generic background surveys?\n"
     "2. Identify conceptual gaps: What targeted subtopics, specific mechanisms, or domain synonyms "
     "from the context are completely absent from the retrieved titles?\n"
     "3. Formulate a refined academic search query (3 to 5 words) targeting the unaddressed facets. "

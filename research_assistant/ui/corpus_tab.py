@@ -9,8 +9,8 @@ from research_assistant import config
 from research_assistant.shared import manifest, pipeline_status, run_jobs
 from research_assistant.shared.batch_uploader import (
     fetch_and_stage_urls_or_dois,
-    scan_and_stage_directory,
-    unpack_and_stage_uploads,
+    scan_and_stage_universal_directory,
+    unpack_and_stage_universal_uploads,
 )
 from research_assistant.shared.ingestion import ingest_pdfs
 from research_assistant.shared.paper_index import PaperIndex, normalise_arxiv
@@ -210,18 +210,18 @@ def render_corpus_tab(chunks: int, papers: int):
 
     with tab_upload:
         uploaded_files = st.file_uploader(
-            "Select one or multiple PDF papers (or a .zip archive)",
-            type=["pdf", "zip"],
+            "Select documents (PDF, DOCX, Markdown, HTML, LaTeX, TXT, scans, or .zip)",
+            type=["pdf", "docx", "md", "html", "htm", "tex", "txt", "png", "jpg", "jpeg", "tiff", "tif", "zip"],
             accept_multiple_files=True,
             key="corpus_batch_files",
-            help="Upload PDF files or ZIP folders containing research papers.",
+            help="Upload documents or ZIP archives across supported formats.",
         )
 
     if tab_dir is not None:
         with tab_dir:
             folder_path = st.text_input(
                 "Local folder path on machine",
-                placeholder="/Users/username/Downloads/physics_papers/",
+                placeholder="/Users/username/Downloads/research_papers/",
                 key="corpus_folder_path",
                 help="Absolute or relative path to a directory containing PDF papers.",
             )
@@ -272,8 +272,8 @@ def render_corpus_tab(chunks: int, papers: int):
         staged = []
 
         if uploaded_files:
-            with st.spinner("Unpacking and validating uploaded papers…"):
-                staged = unpack_and_stage_uploads(uploaded_files, destination_dir=config.RAW_DIR)
+            with st.spinner("Unpacking and validating uploaded documents…"):
+                staged = unpack_and_stage_universal_uploads(uploaded_files, destination_dir=config.RAW_DIR)
         elif not cloud_mode and folder_path.strip():
             raw_path = folder_path.strip()
             real_path = os.path.realpath(os.path.expanduser(raw_path))
@@ -281,8 +281,8 @@ def render_corpus_tab(chunks: int, papers: int):
             if not is_safe_path(real_path):
                 st.error(f"Access denied: Path '{raw_path}' is outside permitted workspace boundaries.", icon="🚫")
             else:
-                with st.spinner(f"Scanning directory {real_path} for PDFs…"):
-                    staged = scan_and_stage_directory(real_path, destination_dir=config.RAW_DIR, recursive=recursive)
+                with st.spinner(f"Scanning directory {real_path} for documents…"):
+                    staged = scan_and_stage_universal_directory(real_path, destination_dir=config.RAW_DIR, recursive=recursive)
         elif urls_text.strip():
             items = [line.strip() for line in urls_text.splitlines() if line.strip()]
             with st.spinner(f"Fetching {len(items)} online papers…"):

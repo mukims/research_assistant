@@ -97,8 +97,9 @@ def run_ingestor(
         "Ingesting and summarizing papers",
         current_step=5,
         total_steps=5,
-        detail="Ingesting referenced papers into corpus",
+        detail="Checking downloaded references for indexing…",
         mark_idle_on_exit=standalone,
+        item_unit="papers",
     ):
         with download_manifests_lock():
             if not os.path.exists(DOWNLOADED_JSON_PATH):
@@ -256,7 +257,19 @@ def run_ingestor(
                         logger.debug("Could not persist canonical_document on downloaded.json: %s", exc)
 
                 if abstract_corpus and not pipeline_status.is_cancel_requested():
+                    abs_cnt_str = pipeline_status.pluralize(len(abstract_keys), "abstract-only reference")
                     logger.info("Ingesting %d abstract-only paper(s)...", len(abstract_keys))
+                    pipeline_status.update_progress(
+                        item_current=0,
+                        item_total=len(abstract_keys),
+                        item_unit="abstracts",
+                        current_item_name="",
+                        substage="Indexing abstract-only references",
+                        detail=f"Indexing {abs_cnt_str} (full-text PDFs were paywalled)…",
+                    )
+                    pipeline_status.add_event(
+                        f"📄 Indexing {abs_cnt_str} (full-text PDFs were paywalled)…"
+                    )
                     last_summary_run.update(attempted=0, made=0, failed=0, error="", failed_docs=[])
                     upsert_corpus(abstract_corpus)
                     failed_summary_docs = set(last_summary_run.get("failed_docs", []))
@@ -271,12 +284,30 @@ def run_ingestor(
         if not pdfs:
             if abstract_corpus:
                 logger.info("Ingested %d abstract-only paper(s) (no PDF files to ingest).", len(abstract_keys))
+                pipeline_status.complete_workflow_step(
+                    "ingest_refs",
+                    summary=f"{pipeline_status.pluralize(len(abstract_keys), 'abstract')} indexed",
+                )
                 return {"processed": len(abstract_keys), "skipped": 0, "inserted": len(abstract_corpus), "failed": []}
             logger.info("No usable PDF paths in the download manifest — nothing to ingest.")
-            pipeline_status.update_progress(detail="No usable PDF paths in download manifest")
+            pipeline_status.update_progress(detail="No new reference PDFs to index")
+            pipeline_status.complete_workflow_step("ingest_refs", summary="No new PDFs to index")
             return
 
         result = ingest_pdfs(pdfs, workers=workers, skip_ingested=not force)
+        proc_n = int((result or {}).get("processed", 0) or 0)
+        skip_n = int((result or {}).get("skipped", 0) or 0)
+        summary_bits = []
+        if proc_n:
+            summary_bits.append(f"{pipeline_status.pluralize(proc_n, 'new paper')} indexed")
+        if abstract_keys:
+            summary_bits.append(f"{pipeline_status.pluralize(len(abstract_keys), 'abstract')}")
+        if skip_n:
+            summary_bits.append(f"{skip_n} already in library")
+        pipeline_status.complete_workflow_step(
+            "ingest_refs",
+            summary=", ".join(summary_bits) if summary_bits else "References ready",
+        )
 
         logger.info(
             "Done. Processed %d, skipped %d, inserted %d chunk(s), %d unreadable.",

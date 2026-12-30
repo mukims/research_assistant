@@ -185,6 +185,10 @@ def _render_rubric_diagnostics(item: dict) -> None:
         meta_bits.append(f"Confidence: `{item['confidence']}`")
     if item.get("evidence_sufficiency"):
         meta_bits.append(f"Sufficiency: `{item['evidence_sufficiency']}`")
+    if item.get("evidence_provenance") == "figure_vlm":
+        meta_bits.append("Provenance: `🖼️ Figure-derived (VLM)`")
+    if item.get("multimodal_images_used"):
+        meta_bits.append(f"Visual check: `👁️ {item['multimodal_images_used']} figure crop(s) inspected`")
     if meta_bits:
         st.caption(" · ".join(meta_bits))
 
@@ -262,7 +266,14 @@ def _render_claim_item(item: dict) -> None:
             st.caption("Manuscript statement")
             st.markdown(f"> {statement}")
         with c_quote:
-            st.caption("Passage in cited paper")
+            if item.get("multimodal_images_used") and item.get("evidence_provenance") == "figure_vlm":
+                st.caption("👁️ Multimodal figure & VLM readout in cited paper")
+            elif item.get("multimodal_images_used"):
+                st.caption("👁️ Passage + attached figure crop in cited paper")
+            elif item.get("evidence_provenance") == "figure_vlm":
+                st.caption("🖼️ Figure-derived (VLM) passage in cited paper")
+            else:
+                st.caption("Passage in cited paper")
             if item.get("supporting_span"):
                 span_txt = str(item["supporting_span"])
                 st.markdown(f'> "{span_txt}"')
@@ -296,6 +307,13 @@ def _render_claim_item(item: dict) -> None:
             if art_bits:
                 st.caption("Refers to: " + " · ".join(art_bits))
 
+        if item.get("secondhand_sources") and isinstance(item["secondhand_sources"], list):
+            from research_assistant.audit.secondhand import format_secondhand_trace
+
+            sh_md = format_secondhand_trace(item["secondhand_sources"], markdown_links=True)
+            if sh_md:
+                st.caption(f"🔗 Secondhand citation trace: {sh_md}")
+
         takeaway = _concise_item_takeaway(item)
         st.markdown(f"**Takeaway:** {takeaway}")
 
@@ -314,6 +332,24 @@ def _render_claim_item(item: dict) -> None:
             short_title = ref_title[:45]
             with st.expander(f"Rubric details · {badge} · {ref_num} {short_title}", expanded=False):
                 _render_rubric_diagnostics(item)
+                ev_figs = item.get("evidence_figures")
+                img_fn = getattr(st, "image", None)
+                if callable(img_fn) and isinstance(ev_figs, list) and ev_figs:
+                    from research_assistant import config as _ui_cfg
+
+                    valid_crops = []
+                    for ef in ev_figs:
+                        if not isinstance(ef, dict) or not ef.get("image_path"):
+                            continue
+                        rel_p = str(ef["image_path"])
+                        full_p = rel_p if os.path.isabs(rel_p) else os.path.join(_ui_cfg.IMAGES_DIR, rel_p)
+                        if os.path.isfile(full_p):
+                            pg_s = f" (p. {ef['page']})" if ef.get("page") else ""
+                            valid_crops.append((full_p, f"{ef.get('label') or 'Figure'}{pg_s}"))
+                    if valid_crops:
+                        st.caption("Cited figure evidence inspected during verification:")
+                        for crop_p, crop_cap in valid_crops[:2]:
+                            img_fn(crop_p, caption=crop_cap)
 
 
 def _render_deferred_uploads(audit: dict, final: dict, seed_path: str | None, stem: str, origin: str) -> None:
@@ -416,7 +452,97 @@ def _render_deferred_uploads(audit: dict, final: dict, seed_path: str | None, st
                 st.rerun()
 
 
-def _render_seed_citation_audit(final, origin="audit"):
+_BIBLIO_STATUS_BADGES = {
+    "Retracted": "⛔ Retracted",
+    "Major inconsistency": "🔴 Not Found / Major Mismatch",
+    "Minor inconsistency": "🟡 Details Differ",
+    "Correct": "🟢 Verified in Catalog",
+    "Skipped": "⚪ Non-Catalog Reference",
+}
+
+
+def summarize_bibliography_audit(bib_audit: dict) -> str:
+    """Plain-English editorial summary for bibliography catalog and retraction checks."""
+    if not isinstance(bib_audit, dict):
+        return ""
+    summary = bib_audit.get("summary") if isinstance(bib_audit.get("summary"), dict) else {}
+    total = int(summary.get("total") or 0)
+    if total <= 0:
+        return ""
+    n_ret = int(summary.get("Retracted") or 0)
+    n_maj = int(summary.get("Major inconsistency") or 0)
+    n_min = int(summary.get("Minor inconsistency") or 0)
+    n_ok = int(summary.get("Correct") or 0)
+    n_skip = int(summary.get("Skipped") or 0)
+
+    bits = []
+    if n_ret:
+        bits.append(f"**{n_ret} retracted**")
+    if n_maj:
+        bits.append(f"**{n_maj} unverified or major mismatch**")
+    if n_min:
+        bits.append(f"{n_min} minor metadata discrepancy")
+    if n_ok:
+        bits.append(f"{n_ok} verified in Crossref/OpenAlex")
+    if n_skip:
+        bits.append(f"{n_skip} software/web skipped")
+    joined = " · ".join(bits)
+    return f"**Bibliography & Retraction Check ({total} unique references):** {joined}"
+
+
+def _render_bibliography_audit(audit: dict, origin: str, stem: str) -> None:
+    """Render Crossref/OpenAlex bibliography verification and retraction flags without st.metric."""
+    bib_audit = audit.get("bibliography_audit")
+    if not isinstance(bib_audit, dict):
+        return
+    entries = [e for e in (bib_audit.get("entries") or []) if isinstance(e, dict)]
+    if not entries:
+        return
+    summary = bib_audit.get("summary") if isinstance(bib_audit.get("summary"), dict) else {}
+    n_ret = int(summary.get("Retracted") or 0)
+    n_maj = int(summary.get("Major inconsistency") or 0)
+    n_min = int(summary.get("Minor inconsistency") or 0)
+    auto_open = bool(n_ret > 0 or n_maj > 0)
+
+    headline = summarize_bibliography_audit(bib_audit)
+    if n_ret > 0:
+        st.error(headline)
+    elif n_maj > 0:
+        st.warning(headline)
+    else:
+        st.caption(headline)
+
+    status_rank = {
+        "Retracted": 0,
+        "Major inconsistency": 1,
+        "Minor inconsistency": 2,
+        "Correct": 3,
+        "Skipped": 4,
+    }
+    ordered_entries = sorted(entries, key=lambda e: status_rank.get(str(e.get("status") or ""), 5))
+    flagged_count = n_ret + n_maj + n_min
+    exp_label = (
+        f"Inspect bibliography & retraction details ({flagged_count} flagged of {len(entries)})"
+        if flagged_count
+        else f"Inspect bibliography catalog matches ({len(entries)} verified)"
+    )
+    with st.expander(exp_label, expanded=auto_open):
+        for ent in ordered_entries:
+            status = str(ent.get("status") or "Skipped")
+            badge = _BIBLIO_STATUS_BADGES.get(status, status)
+            ref_id = str(ent.get("ref_id") or "ref")
+            title = str(ent.get("title") or "Untitled reference")
+            src = ent.get("matched_source")
+            src_tag = f" *(via {src})*" if src else ""
+            url = ent.get("source_url")
+            link_part = f" · [Catalog record ↗]({url})" if url else ""
+            st.markdown(f"- **{badge}** · `{ref_id}` **{title}**{src_tag}{link_part}")
+            for disc in ent.get("discrepancies") or []:
+                if disc:
+                    st.caption(f"  ↳ {disc}")
+
+
+def _render_seed_citation_audit(final, origin="audit", is_streaming: bool = False):
     """The audit report for a run. `origin` is the tab drawing it ("audit" or "idea")."""
     if not isinstance(final, dict):
         return
@@ -424,10 +550,12 @@ def _render_seed_citation_audit(final, origin="audit"):
     audit = final.get("citation_audit")
     seed_path = final.get("seed_path") or (audit.get("seed_path") if isinstance(audit, dict) else None)
 
-    if not audit and seed_path and os.path.exists(seed_path):
+    if not audit and seed_path and os.path.exists(seed_path) and not is_streaming:
         from research_assistant.shared.seed_audit import find_tei_for_seed
+        from research_assistant.shared.universal_extractor import detect_document_format
 
-        if find_tei_for_seed(seed_path):
+        fmt = detect_document_format(seed_path) or "pdf"
+        if fmt in {"tex", "docx", "md", "txt"} or find_tei_for_seed(seed_path):
             with st.container(border=True):
                 st.markdown("###### Citation verification")
                 st.caption(
@@ -451,8 +579,9 @@ def _render_seed_citation_audit(final, origin="audit"):
 
     totals = audit.get("totals") if isinstance(audit.get("totals"), dict) else {}
     results = audit.get("results") if isinstance(audit.get("results"), list) else []
+    has_bib_audit = isinstance(audit.get("bibliography_audit"), dict) and bool(audit["bibliography_audit"].get("entries"))
 
-    if not results:
+    if not results and not has_bib_audit:
         if audit.get("error"):
             err_msg = audit["error"]
             st.info(f"Citation verification: {err_msg}")
@@ -491,28 +620,41 @@ def _render_seed_citation_audit(final, origin="audit"):
         # Header + Plain-English Takeaway (Option B — zero summary metric boxes!) + Exports
         c_title, c_dl1, c_dl2 = st.columns([3, 1, 1])
         with c_title:
-            st.markdown("##### Citation verification")
-            st.markdown(summarize_audit_takeaway(results, totals))
+            phase = audit.get("phase")
+            if is_streaming and phase == "triage":
+                st.markdown("##### Citation verification *(Phase 1 triage — downloading & judging full texts…)*")
+            elif is_streaming:
+                st.markdown("##### Citation verification *(streaming live verdicts…)*")
+            else:
+                st.markdown("##### Citation verification")
+            if results:
+                st.markdown(summarize_audit_takeaway(results, totals))
 
-        md_report = generate_seed_audit_markdown(audit, seed_title=stem)
-        with c_dl1:
-            st.download_button(
-                "Export Report (.md)",
-                data=md_report,
-                file_name=f"{stem}_citation_verification_report.md",
-                mime="text/markdown",
-                key=f"{origin}_btn_dl_seed_audit_md",
-                help="Download complete verification report in Markdown.",
-            )
-        with c_dl2:
-            st.download_button(
-                "Export Data (.json)",
-                data=json.dumps(audit, indent=2, ensure_ascii=False),
-                file_name=f"{stem}_citation_audit.json",
-                mime="application/json",
-                key=f"{origin}_btn_dl_seed_audit_json",
-                help="Download structured JSON verification data.",
-            )
+        if not is_streaming and results:
+            md_report = generate_seed_audit_markdown(audit, seed_title=stem)
+            with c_dl1:
+                st.download_button(
+                    "Export Report (.md)",
+                    data=md_report,
+                    file_name=f"{stem}_citation_verification_report.md",
+                    mime="text/markdown",
+                    key=f"{origin}_btn_dl_seed_audit_md",
+                    help="Download complete verification report in Markdown.",
+                )
+            with c_dl2:
+                st.download_button(
+                    "Export Data (.json)",
+                    data=json.dumps(audit, indent=2, ensure_ascii=False),
+                    file_name=f"{stem}_citation_audit.json",
+                    mime="application/json",
+                    key=f"{origin}_btn_dl_seed_audit_json",
+                    help="Download structured JSON verification data.",
+                )
+
+        _render_bibliography_audit(audit, origin=origin, stem=stem)
+
+        if not results:
+            return
 
         buckets = build_audit_filter_buckets(results)
         bucket_labels = [lbl for _key, lbl, _items in buckets]
@@ -533,7 +675,7 @@ def _render_seed_citation_audit(final, origin="audit"):
         for it in selected_items:
             _render_claim_item(it)
 
-        has_deferred = bool(
+        has_deferred = (not is_streaming) and bool(
             totals.get("deferred_paywalled", 0)
             or any(isinstance(r, dict) and r.get("outcome") == "deferred_paywalled" for r in results)
         )
@@ -556,7 +698,7 @@ def _render_seed_citation_audit(final, origin="audit"):
                     sent_txt = uc.get("sentence", "")
                     st.markdown(f'- **[{sec_lbl}]** "{sent_txt}"')
 
-        if seed_path and os.path.exists(seed_path):
+        if not is_streaming and seed_path and os.path.exists(seed_path):
             if st.button("Re-run Seed Citation Audit", key=f"{origin}_btn_rerun_seed_audit"):
                 label = final.get("seed_label") or final.get("query") or stem
                 if _start_audit_job(seed_path, label=label, origin=origin, force=True, existing_final=final):
@@ -569,11 +711,15 @@ def _start_audit_job(
     origin: str = "audit",
     force: bool = True,
     existing_final: dict | None = None,
+    check_uncited: bool | None = None,
+    max_claims: int | None = None,
+    bib_path: str | None = None,
 ) -> str | None:
     """Re-run only the citation audit for a paper whose seed and references
     are already in the corpus — the case where a cached report exists but
     the judge never ran on it, or when the user explicitly triggers a re-run.
     Same job machinery as the full pipeline, so it too survives a refresh."""
+    from research_assistant import config
     from research_assistant.shared import run_jobs
     from research_assistant.shared.seed_audit import audit_seed_citations
 
@@ -583,15 +729,67 @@ def _start_audit_job(
         owner="" if user_slug == "local" else user_slug,
     )
 
-    def runner():
+    def runner(on_snapshot):
+        short_lbl = pipeline_status.short_text(label, 55)
         pipeline_status.set_status(
-            active=True, stage="respond", stage_label="Auditing citations",
-            current_step=5, total_steps=5, detail=f"Auditing citations for: {label[:50]}",
+            active=True,
+            stage="respond",
+            stage_label="Verify in-text citations",
+            current_step=1,
+            total_steps=1,
+            item_unit="citations",
+            substage="Extracting & matching in-text citations",
+            detail=f"Auditing citations for: {short_lbl}",
+            workflow_steps=[
+                {"key": "respond", "step": 1, "label": "Verify in-text citations", "state": "active", "summary": ""}
+            ],
+            reset_log=True,
         )
-        pipeline_status.add_event(f"Auditing citations: {label[:40]}")
+        pipeline_status.add_event(f"🔍 Auditing citations: {short_lbl}")
+
+        def _push_live(live_audit: dict) -> None:
+            if callable(on_snapshot):
+                snap = dict(existing_final or {})
+                snap.update({"seed_path": seed_file_path, "seed_label": label, "citation_audit": live_audit})
+                on_snapshot(snap)
+
         try:
-            audit = audit_seed_citations(seed_file_path, force=force, skip_if_cached=not force)
-            pipeline_status.add_event("Seed citation audit complete")
+            audit_kwargs: dict = {
+                "force": force,
+                "skip_if_cached": False,
+            }
+            if max_claims is not None:
+                audit_kwargs["max_claims"] = int(max_claims)
+            if check_uncited is not None:
+                audit_kwargs["check_uncited"] = check_uncited
+            if bib_path is not None:
+                audit_kwargs["bib_path"] = bib_path
+            if callable(on_snapshot):
+                audit_kwargs["on_progress_snapshot"] = _push_live
+            audit = audit_seed_citations(
+                seed_file_path,
+                **audit_kwargs,
+            )
+            if pipeline_status.is_timed_out_requested(job_id):
+                raise pipeline_status.PipelineTimeoutError("Citation audit timed out")
+            if pipeline_status.is_cancel_requested(job_id):
+                raise pipeline_status.PipelineCancelledError("Citation audit stopped by user")
+            tot_d = (audit or {}).get("totals") if isinstance(audit, dict) else {}
+            if isinstance(tot_d, dict) and int(tot_d.get("judged", 0) or 0) > 0:
+                sup_n = int(tot_d.get("Supports", 0) or 0) + int(tot_d.get("Partially supports", 0) or 0)
+                flg_n = int(tot_d.get("Contradicts", 0) or 0) + int(tot_d.get("Does not support", 0) or 0)
+                unc_n = int(tot_d.get("Unclear / insufficient evidence", 0) or 0)
+                s_bits = [f"{sup_n} supported"]
+                if flg_n:
+                    s_bits.append(f"{flg_n} flagged for review")
+                if unc_n:
+                    s_bits.append(f"{unc_n} unclear")
+                sum_str = ", ".join(s_bits)
+                pipeline_status.add_event(f"✅ Citation audit complete ({sum_str})")
+                pipeline_status.complete_workflow_step("respond", summary=sum_str)
+            else:
+                pipeline_status.add_event("✅ Seed citation audit complete")
+                pipeline_status.complete_workflow_step("respond", summary="Citation audit complete")
             result = dict(existing_final or {})
             result.update({
                 "seed_path": seed_file_path,

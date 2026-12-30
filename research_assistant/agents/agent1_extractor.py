@@ -1314,6 +1314,7 @@ def run_extractor(target_pdfs: list[str] | None = None) -> dict:
         detail="Extracting reference list from papers",
         mark_idle_on_exit=standalone,
         last_summary="Extracted references",
+        item_unit="manuscripts",
     ):
         if target_pdfs is None:
             pdfs = sorted(glob.glob(os.path.join(RAW_DIR, "*.pdf")))
@@ -1324,21 +1325,44 @@ def run_extractor(target_pdfs: list[str] | None = None) -> dict:
             pipeline_status.update_progress(item_current=0, item_total=0, detail="No PDFs found in raw directory")
             return {"reference_count": 0, "processed": 0, "failed": 0}
 
+        from research_assistant.shared.pdf_metadata import format_pdf_stats_brief, inspect_pdf_stats
+
+        pdf_quick_stats = {p: inspect_pdf_stats(p) for p in pdfs}
+        first_qs = pdf_quick_stats.get(pdfs[0], {})
+        first_disp = pipeline_status.short_text(first_qs.get("title") or os.path.basename(pdfs[0]), 62)
+        init_doc_card = {
+            **first_qs,
+            "role": "Extracting bibliography & citations",
+            "extractor": "GROBID",
+        }
+        file_cnt_str = pipeline_status.pluralize(len(pdfs), "manuscript")
         all_tei_cached = all(os.path.exists(_tei_path_for(p)) for p in pdfs)
         if all_tei_cached:
             logger.info("All %d PDF(s) already have cached TEI XML — skipping GROBID network call.", len(pdfs))
-            pipeline_status.add_event(f"⚡ Using cached GROBID TEI for {len(pdfs)} PDF(s)")
+            pipeline_status.add_event(f"⚡ Reusing cached bibliography structure for {file_cnt_str}: {first_disp}")
             grobid_ok = True
         else:
             pipeline_status.update_progress(
                 item_current=0,
                 item_total=len(pdfs),
-                detail=f"Checking GROBID server for {len(pdfs)} PDF(s)…",
+                item_unit="manuscripts",
+                current_item_name=first_disp,
+                substage="Checking GROBID document parser",
+                detail=f"Connecting to GROBID parser for {file_cnt_str}…",
+                active_doc=init_doc_card,
             )
             grobid_ok = grobid_alive()
             if grobid_ok:
-                pipeline_status.add_event(f"📖 Querying GROBID server for reference extraction ({len(pdfs)} PDF(s))…")
-                pipeline_status.update_progress(detail="Querying GROBID batch endpoint…")
+                first_brief = format_pdf_stats_brief(first_qs, include_chunks=False)
+                brief_note = f" · {first_brief}" if (len(pdfs) == 1 and first_brief) else ""
+                pipeline_status.add_event(
+                    f"📖 Parsing layout & reference list with GROBID ({first_disp}{brief_note})…"
+                )
+                pipeline_status.update_progress(
+                    substage="Parsing layout & bibliography (GROBID)",
+                    detail=f"Extracting structured bibliography from {first_disp}…",
+                    active_doc=init_doc_card,
+                )
                 try:
                     if target_pdfs is None:
                         run_grobid_batch(RAW_DIR, XML_OUTPUT_DIR)
@@ -1362,14 +1386,14 @@ def run_extractor(target_pdfs: list[str] | None = None) -> dict:
                         "extraction for all %d PDF(s).", exc, len(pdfs),
                     )
                     grobid_ok = False
-                    pipeline_status.add_event("⚠️ GROBID batch failed, falling back to regex extraction")
+                    pipeline_status.add_event("⚠️ GROBID parser failed; falling back to built-in reference parser")
             else:
                 logger.warning(
                     "GROBID at %s is not responding — falling back to pattern-based "
                     "extraction for all %d PDF(s). Using structured regex fallback.",
                     GROBID_SERVER, len(pdfs),
                 )
-                pipeline_status.add_event("⚠️ GROBID offline, using structured regex reference extraction")
+                pipeline_status.add_event("ℹ️ GROBID service offline; using built-in reference parser")
 
         processed_dir = os.path.join(RAW_DIR, "processed")
         failed_dir = os.path.join(RAW_DIR, "failed")
@@ -1381,11 +1405,16 @@ def run_extractor(target_pdfs: list[str] | None = None) -> dict:
 
         for i, pdf in enumerate(pdfs, 1):
             name = os.path.basename(pdf)
+            p_qs = dict(pdf_quick_stats.get(pdf) or {})
+            short_name = pipeline_status.short_text(p_qs.get("title") or name, 62)
             pipeline_status.update_progress(
                 item_current=i,
                 item_total=len(pdfs),
-                current_item_name=name,
-                detail=f"Extracting references [{i}/{len(pdfs)}]: {name}",
+                item_unit="manuscripts",
+                current_item_name=short_name,
+                substage="Reading extracted reference entries",
+                detail=f"Extracting references ({i}/{len(pdfs)}): {short_name}",
+                active_doc={**p_qs, "role": f"Reading bibliography ({i} of {len(pdfs)})"},
             )
             references, method = extract_references(pdf, grobid_ok)
             by_method[method] += 1
@@ -1403,6 +1432,9 @@ def run_extractor(target_pdfs: list[str] | None = None) -> dict:
                 article = _article_from_grobid(pdf)
                 if article:
                     articles.append(article)
+                    if article.get("title"):
+                        p_qs["title"] = article["title"]
+                        pdf_quick_stats[pdf] = p_qs
 
             already_filed = os.path.dirname(os.path.abspath(pdf)) in already_filed_dirs
             if references:
@@ -1471,13 +1503,40 @@ def run_extractor(target_pdfs: list[str] | None = None) -> dict:
             # would strand the whole reference chain behind a JSONDecodeError.
             atomic_write_json(EXTRACTED_CITATIONS_PATH, payload, ensure_ascii=False)
 
-        pipeline_status.add_event(
-            f"📖 Extracted {len(all_references)} references ({by_method['grobid']} via GROBID, {by_method['regex']} via regex)"
-        )
+        ref_cnt_str = pipeline_status.pluralize(len(all_references), "reference")
+        final_qs = dict(pdf_quick_stats.get(pdfs[-1]) or {})
+        final_qs["references"] = len(all_references)
+        final_qs["role"] = "Bibliography extracted"
+        if len(pdfs) == 1:
+            if by_method["grobid"]:
+                how_note = "parsed with GROBID"
+            elif by_method["regex"]:
+                how_note = "parsed with built-in reference parser"
+            else:
+                how_note = "no bibliography detected"
+            only_disp = pipeline_status.short_text(final_qs.get("title") or os.path.basename(pdfs[0]), 54)
+            pp_cnt = int(final_qs.get("pages") or 0)
+            pp_part = f"{pp_cnt} pages · " if pp_cnt > 0 else ""
+            pipeline_status.add_event(
+                f'📖 Extracted {ref_cnt_str} from "{only_disp}" ({pp_part}{how_note})'
+            )
+        else:
+            method_parts = []
+            if by_method["grobid"]:
+                method_parts.append(f"{pipeline_status.pluralize(by_method['grobid'], 'file')} via GROBID")
+            if by_method["regex"]:
+                method_parts.append(f"{pipeline_status.pluralize(by_method['regex'], 'file')} via built-in parser")
+            how_suffix = f" ({', '.join(method_parts)})" if method_parts else ""
+            pipeline_status.add_event(
+                f"📖 Extracted {ref_cnt_str} across {pipeline_status.pluralize(len(pdfs), 'manuscript')}{how_suffix}"
+            )
         pipeline_status.update_progress(
             item_current=len(pdfs),
             item_total=len(pdfs),
-            detail=f"Extracted {len(all_references)} references across {len(pdfs)} paper(s)",
+            item_unit="manuscripts",
+            substage="",
+            detail=f"Extracted {ref_cnt_str} across {pipeline_status.pluralize(len(pdfs), 'manuscript')}",
+            active_doc=final_qs,
         )
 
         logger.info(

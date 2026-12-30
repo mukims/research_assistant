@@ -68,13 +68,18 @@ SLOT_VOCAB = {
 # Added by enforce_rubric(); merged into the verifier's record alongside
 # REQUIRED_FIELDS. Additive: no existing field changes meaning.
 DERIVED_FIELDS = {
-    "model_judgement", "rubric_mismatch", "rubric_violations", "span_verified", "span_cites_others",
+    "model_judgement",
+    "rubric_mismatch",
+    "rubric_violations",
+    "span_verified",
+    "span_cites_others",
+    "evidence_provenance",
 }
 
 # Added by judge() itself: which model produced the verdict, and the vote that
 # produced it. `votes` / `vote_split` are absent from a single-vote verdict, so
 # every copy site takes these only when present (`if k in verdict`).
-PROVENANCE_FIELDS = ("judge_model", "judge_model_version", "votes", "vote_split")
+PROVENANCE_FIELDS = ("judge_model", "judge_model_version", "votes", "vote_split", "multimodal_images_used")
 
 _CONFIDENCE_RANK = {"Low": 0, "Medium": 1, "High": 2}
 
@@ -131,27 +136,261 @@ def _normalise(text: str) -> str:
 
 
 _SPAN_PIECE_MIN_CHARS = 12
+_AUTHOR_CAP_PREFIX_RE = re.compile(r"^\s*\[Author Caption(?:\s*[—\-–]\s*[^\]]+)?\]:\s*", re.IGNORECASE)
+_VLM_READOUT_PREFIX_RE = re.compile(r"^\s*\[VLM Visual Readout(?:\s*[—\-–]\s*[^\]]+)?\]:\s*", re.IGNORECASE)
+_VLM_CONTINUATION_RE = re.compile(
+    r"^\s*(?:[-*•|]|\(?[a-z0-9]\)|panel\b|axis\b|axes\b|trend\b|inset\b|legend\b|ocr\b|summary\b)",
+    re.IGNORECASE,
+)
+
+_LATEX_WRAPPER_RE = re.compile(r"\\(?:mathrm|text|textrm|textbf|textit|mathbf|mathit|mathcal|mathsf|operatorname)\s*\{([^{}]*)\}")
+_LATEX_FRAC_RE = re.compile(r"\\d?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}")
+_LATEX_SPACE_RE = re.compile(r"\\(?:[,;:!]|quad|qquad|left|right|displaystyle|textstyle)\b|\\[,;:!]")
+_LATEX_DELIM_RE = re.compile(r"\$\$|\$|\\\(|\\\)|\\\[|\\\]")
+_LATEX_OP_SPACE_RE = re.compile(r"\s*([=_^/])\s*")
+_LATEX_SYMBOLS = (
+    ("\\Delta", "Δ"),
+    ("\\delta", "δ"),
+    ("\\Sigma", "Σ"),
+    ("\\sigma", "σ"),
+    ("\\Omega", "Ω"),
+    ("\\omega", "ω"),
+    ("\\Lambda", "Λ"),
+    ("\\lambda", "λ"),
+    ("\\Gamma", "Γ"),
+    ("\\gamma", "γ"),
+    ("\\alpha", "α"),
+    ("\\beta", "β"),
+    ("\\theta", "θ"),
+    ("\\vartheta", "θ"),
+    ("\\phi", "φ"),
+    ("\\varphi", "φ"),
+    ("\\epsilon", "ε"),
+    ("\\varepsilon", "ε"),
+    ("\\mu", "μ"),
+    ("\\nu", "ν"),
+    ("\\tau", "τ"),
+    ("\\rho", "ρ"),
+    ("\\pi", "π"),
+    ("\\kappa", "κ"),
+    ("\\chi", "χ"),
+    ("\\psi", "ψ"),
+    ("\\eta", "η"),
+    ("\\zeta", "ζ"),
+    ("\\pm", "±"),
+    ("\\times", "×"),
+    ("\\cdot", "·"),
+    ("\\approx", "≈"),
+    ("\\sim", "~"),
+    ("\\leq", "<="),
+    ("\\le", "<="),
+    ("\\geq", ">="),
+    ("\\ge", ">="),
+    ("\\neq", "!="),
+    ("\\ne", "!="),
+    ("\\infty", "∞"),
+)
+_ALIGN_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|[a-z0-9\u0370-\u03ff]+")
+_SIGNED_NUM_TOKEN_RE = re.compile(r"^-?\d")
+
+
+def _normalise_latex_math(text: str) -> str:
+    """Canonicalize LaTeX formulas, math macros, and braces while preserving numeric signs."""
+    s = _LATEX_DELIM_RE.sub(" ", text or "")
+    for _ in range(3):
+        next_s = _LATEX_WRAPPER_RE.sub(r"\1", s)
+        next_s = _LATEX_FRAC_RE.sub(r"(\1)/(\2)", next_s)
+        if next_s == s:
+            break
+        s = next_s
+    s = _LATEX_SPACE_RE.sub(" ", s)
+    for cmd, sym in _LATEX_SYMBOLS:
+        s = re.sub(re.escape(cmd) + r"(?![A-Za-z])\s*", sym, s)
+    s = s.replace("{", "").replace("}", "")
+    norm = _normalise(s)
+    norm = _LATEX_OP_SPACE_RE.sub(r"\1", norm)
+    return norm
+
+
+def _contains_sign_safe(needle: str, haystack: str) -> bool:
+    """Return True if *needle* occurs in *haystack* without matching '+X' inside '-X'."""
+    if not needle:
+        return True
+    start = 0
+    starts_with_digit = needle[0].isdigit()
+    while True:
+        idx = haystack.find(needle, start)
+        if idx < 0:
+            return False
+        if starts_with_digit and idx > 0 and haystack[idx - 1] == "-":
+            prev2 = haystack[idx - 2] if idx >= 2 else " "
+            if not prev2.isalnum():
+                start = idx + 1
+                continue
+        return True
+
+
+def _bounded_token_window_match(piece_math: str, hay_math: str) -> bool:
+    """Tight contiguous-window alignment tolerating table pipes or minor OCR punctuation
+    while enforcing exact numeric literals (including signs), grounded opening/closing tokens,
+    and >= 92% ordered token recall."""
+    p_tokens = _ALIGN_TOKEN_RE.findall(piece_math)
+    if len(p_tokens) < 6:
+        return False
+    h_tokens = _ALIGN_TOKEN_RE.findall(hay_math)
+    if len(h_tokens) < len(p_tokens):
+        return False
+
+    p_nums = [t for t in p_tokens if _SIGNED_NUM_TOKEN_RE.match(t)]
+    win_width = min(len(h_tokens), int(len(p_tokens) * 1.25) + 2)
+    anchor_first = p_tokens[0]
+    anchor_second = p_tokens[1]
+    anchor_last = p_tokens[-1]
+
+    for i, tok in enumerate(h_tokens):
+        if tok != anchor_first and tok != anchor_second:
+            continue
+        start = max(0, i - 1)
+        window = h_tokens[start : start + win_width]
+        if anchor_first not in window[:3] or anchor_second not in window[:4]:
+            continue
+        if anchor_last not in window[-4:]:
+            continue
+        if p_nums and not all(num in window for num in p_nums):
+            continue
+        # Ordered subsequence match across the contiguous window
+        pos = 0
+        matched = 0
+        for pt in p_tokens:
+            while pos < len(window) and window[pos] != pt:
+                pos += 1
+            if pos < len(window):
+                matched += 1
+                pos += 1
+            else:
+                break
+        if (matched / len(p_tokens)) >= 0.92:
+            return True
+    return False
+
+
+def _piece_matches_evidence(piece: str, raw_evidence: str, norm_evidence: str, math_evidence: str) -> bool:
+    norm_piece = _normalise(piece)
+    if not norm_piece:
+        return True
+    if _contains_sign_safe(norm_piece, norm_evidence):
+        return True
+    math_piece = _normalise_latex_math(piece)
+    if math_piece and _contains_sign_safe(math_piece, math_evidence):
+        return True
+    if math_piece and _bounded_token_window_match(math_piece, math_evidence):
+        return True
+    return False
+
+
+def _split_dual_provenance_evidence(evidence: str) -> tuple[str, str]:
+    """Separate author-written evidence (prose, tables, captions) from VLM visual readouts."""
+    raw = evidence or ""
+    if "[VLM Visual Readout" not in raw and "[vlm visual readout" not in raw.lower():
+        if "[Author Caption" not in raw and "[author caption" not in raw.lower():
+            return raw, ""
+    author_lines: list[str] = []
+    vlm_lines: list[str] = []
+    in_vlm_block = False
+    for line in raw.splitlines():
+        if _VLM_READOUT_PREFIX_RE.match(line):
+            vlm_body = _VLM_READOUT_PREFIX_RE.sub("", line).strip()
+            if vlm_body:
+                vlm_lines.append(vlm_body)
+            in_vlm_block = True
+            continue
+        if _AUTHOR_CAP_PREFIX_RE.match(line):
+            cap_body = _AUTHOR_CAP_PREFIX_RE.sub("", line).strip()
+            if cap_body:
+                author_lines.append(cap_body)
+            in_vlm_block = False
+            continue
+        stripped = line.strip()
+        if not stripped or stripped in ("[…]", "[...]"):
+            in_vlm_block = False
+            author_lines.append(line)
+            continue
+        if in_vlm_block and (line.startswith(("  ", "\t")) or _VLM_CONTINUATION_RE.match(line)):
+            vlm_lines.append(stripped)
+            continue
+        in_vlm_block = False
+        author_lines.append(line)
+    return "\n".join(author_lines), "\n".join(vlm_lines)
+
+
+def verify_span_with_provenance(span, evidence: str) -> tuple[bool | None, str | None]:
+    """Verify *span* against *evidence* and classify its provenance.
+
+    Returns ``(span_verified, evidence_provenance)`` where:
+      - ``(None, None)`` when *span* is empty/null,
+      - ``(True, "author_verbatim")`` when grounded solely in author prose/tables/captions,
+      - ``(True, "figure_vlm")`` when grounded in ``[VLM Visual Readout]`` (or jointly across caption + VLM readout),
+      - ``(False, None)`` when unverified.
+    """
+    if span is None or not str(span).strip() or str(span).strip().lower() == "null":
+        return None, None
+    pieces = [piece.strip() for piece in _ELLIPSIS_RE.split(str(span)) if piece and piece.strip()]
+    pieces = [piece for piece in pieces if len(piece) >= _SPAN_PIECE_MIN_CHARS] or pieces
+
+    author_ev, vlm_ev = _split_dual_provenance_evidence(evidence or "")
+    author_norm = _normalise(author_ev)
+    author_math = _normalise_latex_math(author_ev)
+
+    if author_ev and all(_piece_matches_evidence(p, author_ev, author_norm, author_math) for p in pieces):
+        return True, "author_verbatim"
+
+    if vlm_ev:
+        vlm_norm = _normalise(vlm_ev)
+        vlm_math = _normalise_latex_math(vlm_ev)
+        combined_raw = f"{author_ev}\n{vlm_ev}" if author_ev else vlm_ev
+        combined_norm = _normalise(combined_raw)
+        combined_math = _normalise_latex_math(combined_raw)
+        if all(
+            _piece_matches_evidence(p, author_ev, author_norm, author_math)
+            or _piece_matches_evidence(p, vlm_ev, vlm_norm, vlm_math)
+            or _piece_matches_evidence(p, combined_raw, combined_norm, combined_math)
+            for p in pieces
+        ):
+            return True, "figure_vlm"
+
+    return False, None
 
 
 def span_is_verbatim(span, evidence: str):
-    """Is the supporting span a substring of the evidence, up to whitespace,
-    case, ligatures and quote style? A span the model joined with an
-    ellipsis counts when every piece of it is verbatim — grounded is what
-    the check is for, contiguity is not. None when there is no span."""
-    if span is None or not str(span).strip() or str(span).strip().lower() == "null":
-        return None
-    haystack = _normalise(evidence)
-    pieces = [piece.strip() for piece in _ELLIPSIS_RE.split(str(span)) if piece and piece.strip()]
-    pieces = [piece for piece in pieces if len(piece) >= _SPAN_PIECE_MIN_CHARS] or pieces
-    return all(_normalise(piece) in haystack for piece in pieces)
+    """Is the supporting span grounded in the evidence, up to whitespace,
+    case, ligatures, quote style, canonical LaTeX/Unicode math equivalence, and
+    sign-exact bounded token alignment? None when there is no span."""
+    verified, _ = verify_span_with_provenance(span, evidence)
+    return verified
 
 
 # A supporting sentence that itself carries a citation — "[12]", "Ref. 7",
-# "Smith et al.", or GROBID's spaced superscript "proved 18 ." — is the cited
-# paper attributing the statement to someone else. The verdict stands; the
-# support is secondhand and the reliability policy treats it as such.
+# "Smith et al.", "(Smith, 2020)", "Smith (2020)", or GROBID's spaced
+# superscript "proved 18 ." — is the cited paper attributing the statement to
+# someone else. The verdict stands; the support is secondhand and the
+# reliability policy treats it as such.
+_NON_AUTHOR_YEAR_WORDS = (
+    r"(?:Fig|Figure|Tab|Table|Eq|Equation|Sec|Section|Appendix|Supplementary|Chapter|"
+    r"Model|Dataset|Version|Release|Year|January|February|March|April|May|June|July|"
+    r"August|September|October|November|December|Spring|Summer|Autumn|Fall|Winter|"
+    r"COVID|ISO|IEEE|ASTM|NIST|In|Since|From|Until|During|Before|After|Around|Circa|By)"
+)
 _CITES_OTHERS_RE = re.compile(
-    r"(\[\d+[^\]]*\]|\bRefs?\.\s*\d|\bet al\.|[A-Za-z]\s\d{1,3}\s[.,;])"
+    r"("
+    r"\[[1-9]\d{0,2}(?:[a-z]|\s*[,;–—\-]\s*\d{1,3}[a-z]?)*\]"
+    r"|\bRefs?\.\s*\d"
+    r"|\bet\s+al\."
+    r"|[A-Za-z]\s\d{1,3}\s[.,;]"
+    rf"|\(\s*(?:(?:see|cf\.|e\.g\.,?)\s+)?(?!{_NON_AUTHOR_YEAR_WORDS}\b)[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ\-']{{1,}}"
+    r"(?:\s+(?:et\s+al\.|(?:and|&)\s+[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ\-']{1,}))?,?\s*(?:1[89]\d{2}|20\d{2})[a-z]?(?:\s*[;,][^)]*)?\)"
+    rf"|\b(?!{_NON_AUTHOR_YEAR_WORDS}\b)[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ\-']{{1,}}"
+    r"(?:\s+(?:et\s+al\.|(?:and|&)\s+[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ\-']{1,}))?\s*\((?:1[89]\d{2}|20\d{2})[a-z]?\)"
+    r")"
 )
 
 
@@ -267,7 +506,9 @@ def enforce_rubric(result: dict, evidence: str, claim: str | None = None) -> dic
                     f"{name}: assertion drift — {overlap:.0%} of its content words occur in the claim"
                 )
     derived = derive_judgement(slots)
-    span_verified = span_is_verbatim(result.get("supporting_span"), evidence)
+    span_verified, evidence_provenance = verify_span_with_provenance(
+        result.get("supporting_span"), evidence
+    )
     if derived == "Does not support" and result.get("evidence_sufficiency") == "insufficient":
         violations.append(
             "absence asserted from insufficient evidence: retrieved passages were silent, "
@@ -286,6 +527,7 @@ def enforce_rubric(result: dict, evidence: str, claim: str | None = None) -> dic
     result["judgement"] = derived
     result["span_verified"] = span_verified
     result["span_cites_others"] = span_cites_others(result.get("supporting_span"))
+    result["evidence_provenance"] = evidence_provenance
 
     if violations or result["rubric_mismatch"] or result["span_verified"] is False:
         if _CONFIDENCE_RANK[result["confidence"]] > _CONFIDENCE_RANK["Medium"]:
@@ -368,6 +610,76 @@ _MULTI_CITE_CONTEXT_HEADER = (
     "sibling clauses, and use surrounding context only to resolve what its words refer to — "
     "never as evidence):\n"
 )
+
+_QUANT_UNIT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])([+-]?\d+(?:\.\d+)?)\s*"
+    r"(µm|um|μm|nm|mm|cm|meV|keV|GeV|eV|mK|μK|µK|K|kHz|MHz|GHz|THz|Hz|"
+    r"mA|uA|μA|µA|mV|V|F/g|Wh/kg|W/kg|wt%|at\.?%|mol%|%|MPa|GPa|bar|dB|"
+    r"ns|ps|fs|ms)\b"
+)
+_QUANT_UNIT_CANON = {
+    "um": "µm",
+    "μm": "µm",
+    "uA": "µA",
+    "μA": "µA",
+    "μK": "µK",
+    "at.%": "at%",
+}
+
+
+def _extract_unit_numbers(text: str | None) -> dict[str, list[float]]:
+    """Extract canonicalized unit -> numeric value lists from *text*."""
+    by_unit: dict[str, list[float]] = {}
+    if not text:
+        return by_unit
+    for m in _QUANT_UNIT_RE.finditer(text):
+        try:
+            val = float(m.group(1))
+        except ValueError:
+            continue
+        raw_u = m.group(2)
+        unit = _QUANT_UNIT_CANON.get(raw_u, raw_u)
+        bucket = by_unit.setdefault(unit, [])
+        if val not in bucket:
+            bucket.append(val)
+    return by_unit
+
+
+def build_quantitative_unit_note(claim: str | None, citation_evidence: str | None) -> str | None:
+    """Return a neutral verification cue when *claim* and *citation_evidence* report
+    non-matching numerical values (>= 20% relative difference) for the same physical unit."""
+    clean_claim = _strip_claim_annotations(claim or "")
+    c_units = _extract_unit_numbers(clean_claim)
+    if not c_units:
+        return None
+    e_units = _extract_unit_numbers(citation_evidence)
+    if not e_units:
+        return None
+
+    mismatches: list[str] = []
+    for unit, c_vals in c_units.items():
+        e_vals = e_units.get(unit)
+        if not e_vals:
+            continue
+        unmatched = [
+            cv
+            for cv in c_vals
+            if all(abs(cv - ev) / max(abs(cv), abs(ev), 1e-9) >= 0.20 for ev in e_vals)
+        ]
+        if unmatched:
+            c_fmt = ", ".join(f"{v:g} {unit}" for v in unmatched)
+            e_fmt = ", ".join(f"{v:g} {unit}" for v in e_vals[:5])
+            mismatches.append(f"claim states {c_fmt} vs. evidence {e_fmt}")
+
+    if not mismatches:
+        return None
+    joined = "; ".join(mismatches)
+    return (
+        f"**Quantitative Unit Check** ({joined} — in Step 2, verify whether both numbers refer to "
+        "the same measured quantity under matching scope: if the claim asserts a value or bound "
+        "incompatible with the reported measurement, set `finding` = `Contradicts`; if an inequality "
+        "threshold is satisfied or they describe different parameters/conditions, judge accordingly)."
+    )
 
 ARTIFACT_CAPTION_CHARS = 200
 _ARTIFACT_LABEL_RE = re.compile(
@@ -477,15 +789,18 @@ def compose_context(
 def build_prompt(claim: str, citation_evidence: str, context: str | None = None) -> str:
     """Fill the prompt input template. The context block is present only when
     there is context, so the six regression cases render exactly as before."""
+    blocks: list[str] = []
     if context and context.strip():
         header = (
             _MULTI_CITE_CONTEXT_HEADER
             if ("[THIS CITATION:" in context or "[THIS CITATION:" in (claim or ""))
             else _CONTEXT_HEADER
         )
-        context_block = f"{header}{context.strip()}\n\n"
-    else:
-        context_block = ""
+        blocks.append(f"{header}{context.strip()}")
+    quant_note = build_quantitative_unit_note(claim, citation_evidence)
+    if quant_note:
+        blocks.append(quant_note)
+    context_block = ("\n\n".join(blocks) + "\n\n") if blocks else ""
     return (
         PROMPT_TEMPLATE
         .replace("{{CONTEXT_BLOCK}}", context_block)
@@ -576,8 +891,9 @@ def judge(
     model: str | None = None,
     context: str | None = None,
     backend: str | None = None,
+    images: list[str] | None = None,
 ) -> dict:
-    """Verdict on whether *citation_evidence* supports *claim*.
+    """Verdict on whether *citation_evidence* (plus optional cropped figure *images*) supports *claim*.
 
     A Gemini key routes the judgement to Gemini's OpenAI-compatible endpoint —
     but only as a default. An operator who sets LLM_BACKEND (to run the audit
@@ -588,21 +904,53 @@ def judge(
     effective_backend = backend or (LLM_BACKEND if GEMINI_API_KEY else None)
     gemini = (effective_backend or LLM_BACKEND) == "openai" and GEMINI_API_KEY
     effective_model = model or JUDGEMENT_MODEL or (DEFAULT_GEMINI_MODEL if gemini else None)
-    messages = [{"role": "user", "content": build_prompt(claim, citation_evidence, context=context)}]
+    valid_images = [p for p in (images or []) if p and isinstance(p, str)]
+    prompt_txt = build_prompt(claim, citation_evidence, context=context)
+    if valid_images:
+        prompt_txt = (
+            f"{prompt_txt}\n\n[Attached Figure Image(s): {len(valid_images)} cropped figure image(s) "
+            "from the cited paper are attached for visual verification alongside Citation Evidence.]"
+        )
+    messages = [{"role": "user", "content": prompt_txt}]
     with track_tool(
         "validation",
         "citation_judge",
-        {"model": effective_model or LLM_MODEL, "backend": effective_backend or LLM_BACKEND},
+        {
+            "model": effective_model or LLM_MODEL,
+            "backend": effective_backend or LLM_BACKEND,
+            **({"images": len(valid_images)} if valid_images else {}),
+        },
     ) as _metric_meta:
         votes = [
-            _judge_vote(messages, effective_model, effective_backend, citation_evidence, claim)
+            _judge_vote(
+                messages,
+                effective_model,
+                effective_backend,
+                citation_evidence,
+                claim,
+                images=valid_images or None,
+            )
             for _ in range(JUDGEMENT_VOTES)
         ]
         if len(votes) == 1:
             if JUDGEMENT_SELECTIVE_VOTES and votes[0]["judgement"] in _SELECTIVE_VOTE_TRIGGERS:
                 try:
-                    v1 = _judge_vote(messages, effective_model, effective_backend, citation_evidence, claim)
-                    v2 = _judge_vote(messages, effective_model, effective_backend, citation_evidence, claim)
+                    v1 = _judge_vote(
+                        messages,
+                        effective_model,
+                        effective_backend,
+                        citation_evidence,
+                        claim,
+                        images=valid_images or None,
+                    )
+                    v2 = _judge_vote(
+                        messages,
+                        effective_model,
+                        effective_backend,
+                        citation_evidence,
+                        claim,
+                        images=valid_images or None,
+                    )
                     res = _tally([votes[0], v1, v2])
                 except StopIteration:
                     # Single-reply test mocks keep their single vote
@@ -615,15 +963,50 @@ def judge(
         return res
 
 
-def _judge_vote(messages, effective_model, effective_backend, citation_evidence, claim) -> dict:
-    """One model call, parsed and rubric-enforced, stamped with the model."""
-    result = chat(
-        messages,
-        model=effective_model,
-        temperature=JUDGEMENT_TEMPERATURE,
-        options=JUDGEMENT_OLLAMA_OPTIONS,
-        backend=effective_backend,
+def _is_vision_unsupported_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "image_url",
+            "does not support image",
+            "vision",
+            "multimodal",
+            "images are not supported",
+            "unsupported content",
+            "invalid content type",
+        )
     )
+
+
+def _judge_vote(
+    messages,
+    effective_model,
+    effective_backend,
+    citation_evidence,
+    claim,
+    images: list[str] | None = None,
+) -> dict:
+    """One model call, parsed and rubric-enforced, stamped with the model."""
+    used_images = 0
+    chat_kwargs: dict = {
+        "model": effective_model,
+        "temperature": JUDGEMENT_TEMPERATURE,
+        "options": JUDGEMENT_OLLAMA_OPTIONS,
+        "backend": effective_backend,
+    }
+    if images:
+        try:
+            result = chat(messages, images=images, **chat_kwargs)
+            used_images = len(images)
+        except Exception as exc:
+            if not _is_vision_unsupported_error(exc):
+                raise
+            logger.debug("Model %s rejected multimodal image attachment (%s); retrying text-only.", effective_model, exc)
+            result = chat(messages, **chat_kwargs)
+    else:
+        result = chat(messages, **chat_kwargs)
+
     if not result.content:
         raise JudgementParseError("LLM returned an empty response.", raw="")
     verdict = enforce_rubric(parse_judgement(result.content), citation_evidence, claim=claim)
@@ -632,6 +1015,8 @@ def _judge_vote(messages, effective_model, effective_backend, citation_evidence,
     # was asked for; judge_model_version is what the provider says answered.
     verdict["judge_model"] = effective_model or LLM_MODEL
     verdict["judge_model_version"] = getattr(result, "model", None)
+    if used_images > 0:
+        verdict["multimodal_images_used"] = used_images
     return verdict
 
 
@@ -666,7 +1051,15 @@ _JUDGE_ATTEMPTS = 2
 
 
 @retry(max_retries=_JUDGE_ATTEMPTS, backoff=1.0)
-def _judge_once(claim: str, evidence: str, context: str | None = None, model: str | None = None):
+def _judge_once(
+    claim: str,
+    evidence: str,
+    context: str | None = None,
+    model: str | None = None,
+    images: list[str] | None = None,
+):
+    if images:
+        return judge(claim, evidence, context=context, model=model, images=images)
     return judge(claim, evidence, context=context, model=model)
 
 

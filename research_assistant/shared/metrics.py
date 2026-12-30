@@ -410,10 +410,12 @@ def collect_system_snapshot(
     if workspace_runs_dir is None:
         workspace_runs_dir = os.path.join(os.path.dirname(os.path.abspath(data_dir)), "workspace_runs")
 
-    # 1. Fetch & Corpus manifests
+    # 1. Fetch & Corpus manifests (prefer active ingested_v5.json, fallback to ingested_v3.json)
     downloaded = _read_json_safe(os.path.join(data_dir, "downloaded.json"))
     failed = _read_json_safe(os.path.join(data_dir, "failed_downloads.json"))
-    ingested = _read_json_safe(os.path.join(data_dir, "ingested_v3.json"))
+    ingested = _read_json_safe(os.path.join(data_dir, "ingested_v5.json"))
+    if ingested is None:
+        ingested = _read_json_safe(os.path.join(data_dir, "ingested_v3.json"))
     extracted = _read_json_safe(os.path.join(data_dir, "extracted_citations.json"))
 
     dl_count = len(downloaded) if isinstance(downloaded, (dict, list)) else 0
@@ -449,7 +451,52 @@ def collect_system_snapshot(
                 ),
             }
 
-    # 3. Task planner runs
+    # 3. Latest RAG eval scorecard (open-corpus, intra-doc, judge, synthesis, chat)
+    rag_eval: Optional[dict[str, Any]] = None
+    rag_files = sorted(
+        glob.glob(os.path.join(data_dir, "eval", "rag", "results", "*-rag-eval.json"))
+    )
+    if rag_files:
+        raw_rag = _read_json_safe(rag_files[-1])
+        if isinstance(raw_rag, dict):
+            r_corpus = raw_rag.get("corpus") or {}
+            doc_suite = (raw_rag.get("expanded_open_corpus_document_retrieval") or {}).get("raw_query") or (
+                raw_rag.get("open_corpus_document_retrieval") or {}
+            ).get("raw_query") or {}
+            doc_hyb = doc_suite.get("hybrid") or doc_suite.get("fts") or {}
+            intra_deliv = (
+                ((raw_rag.get("passage_context_retrieval") or {}).get("intra_document") or {}).get("delivered_context")
+                or {}
+            )
+            intra_hyb = intra_deliv.get("hybrid") or intra_deliv.get("fts") or {}
+            intra_rerank = intra_deliv.get("hybrid_rerank") or intra_deliv.get("fts_rerank") or {}
+            live_j = raw_rag.get("live_judge_held_out") or {}
+            live_v = raw_rag.get("live_verifier_held_out") or {}
+            syn_ev = raw_rag.get("synthesis_rag_evaluation") or {}
+            chat_ev = raw_rag.get("multiturn_chat_rag_evaluation") or {}
+            rag_eval = {
+                "file": os.path.basename(rag_files[-1]),
+                "generated": raw_rag.get("generated", ""),
+                "table": r_corpus.get("table", ""),
+                "embedder": r_corpus.get("embedder", ""),
+                "total_chunks": r_corpus.get("total_chunks", 0),
+                "unique_documents": r_corpus.get("unique_documents", 0),
+                "doc_mrr": doc_hyb.get("mrr"),
+                "doc_recall10": ((doc_hyb.get("at_k") or {}).get("10") or {}).get("recall"),
+                "intra_mrr": intra_hyb.get("mrr"),
+                "intra_hit5": ((intra_hyb.get("at_k") or {}).get("5") or {}).get("hit_rate"),
+                "intra_rerank_mrr": intra_rerank.get("mrr"),
+                "intra_rerank_hit5": ((intra_rerank.get("at_k") or {}).get("5") or {}).get("hit_rate"),
+                "judge_strict_acc": live_j.get("strict_acc"),
+                "judge_lenient_acc": live_j.get("lenient_acc"),
+                "verifier_strict_acc": live_v.get("strict_acc"),
+                "synthesis_faithful_rate": ((syn_ev.get("claim_faithfulness") or {}).get("faithful_rate")),
+                "synthesis_key_validity": syn_ev.get("key_validity_rate"),
+                "chat_faithful_rate": ((chat_ev.get("claim_faithfulness") or {}).get("faithful_rate")),
+                "chat_condense_recovery": chat_ev.get("condensation_entity_recovery_rate"),
+            }
+
+    # 4. Task planner runs
     task_runs = 0
     total_planned_tasks = 0
     task_statuses: dict[str, int] = {}
@@ -477,6 +524,7 @@ def collect_system_snapshot(
             "extracted_citations": extracted_count,
         },
         "auditor_eval": auditor_eval,
+        "rag_eval": rag_eval,
         "task_planner": {
             "runs": task_runs,
             "total_tasks": total_planned_tasks,
@@ -570,6 +618,21 @@ def format_metrics_report(
                     f"  - corpus_tei_resolution: {ae['tei_claims_resolved']}/{ae['tei_claims_total']} "
                     f"({ae['tei_resolution_rate'] * 100:.1f}%)"
                 )
+        re_snap = snapshot.get("rag_eval")
+        if re_snap:
+            lines.append(
+                f"Latest RAG Eval ({re_snap.get('file', '')}, table={re_snap.get('table', '')}):"
+            )
+            if re_snap.get("intra_hit5") is not None:
+                lines.append(f"  - intra_doc_delivered_hit@5: {re_snap['intra_hit5'] * 100:.1f}%")
+            if re_snap.get("doc_recall10") is not None:
+                lines.append(f"  - open_corpus_doc_recall@10: {re_snap['doc_recall10'] * 100:.1f}%")
+            if re_snap.get("judge_strict_acc") is not None:
+                lines.append(f"  - held_out_judge_strict_acc: {re_snap['judge_strict_acc'] * 100:.1f}%")
+            if re_snap.get("synthesis_faithful_rate") is not None:
+                lines.append(f"  - synthesis_claim_faithfulness: {re_snap['synthesis_faithful_rate'] * 100:.1f}%")
+            if re_snap.get("chat_faithful_rate") is not None:
+                lines.append(f"  - chat_claim_faithfulness: {re_snap['chat_faithful_rate'] * 100:.1f}%")
         tp = snapshot.get("task_planner") or {}
         if tp.get("runs"):
             lines.append(

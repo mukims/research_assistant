@@ -63,6 +63,43 @@ class TestZeroMetricBoxesAndBranding(unittest.TestCase):
             self.assertNotIn("Citebot", text, f"{rel} still mentions 'Citebot'")
 
 
+class TestStickyMainTabs(unittest.TestCase):
+    def test_only_primary_main_tabs_carry_main_tabs_key(self):
+        app_path = ROOT / "app.py"
+        tree = ast.parse(app_path.read_text(encoding="utf-8"), filename=str(app_path))
+        tabs_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "tabs"
+        ]
+        self.assertGreaterEqual(len(tabs_calls), 2)
+
+        keyed_main = []
+        for call in tabs_calls:
+            kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+            is_main = bool(call.args and isinstance(call.args[0], ast.Name) and call.args[0].id == "MAIN_TABS")
+            if is_main:
+                self.assertIn("key", kw_map, "MAIN_TABS st.tabs() call must set key='main_tabs'")
+                self.assertIsInstance(kw_map["key"], ast.Constant)
+                self.assertEqual(kw_map["key"].value, "main_tabs")
+                keyed_main.append(call)
+            else:
+                if "key" in kw_map and isinstance(kw_map["key"], ast.Constant):
+                    self.assertNotEqual(kw_map["key"].value, "main_tabs")
+        self.assertEqual(len(keyed_main), 1)
+
+    def test_sticky_css_pins_only_top_level_tablist_with_opaque_theme_background(self):
+        app_css = (ROOT / "app.py").read_text(encoding="utf-8")
+        self.assertIn(".stTabs.st-key-main_tabs", app_css)
+        self.assertIn('> div > :is([role="tablist"], [data-baseweb="tab-list"])', app_css)
+        self.assertNotIn('.st-key-main_tabs [role="tablist"]', app_css)
+        self.assertIn("position: sticky;", app_css)
+        self.assertIn("top: 3.75rem;", app_css)
+        self.assertIn("light-dark(#ffffff, #0e1117)", app_css)
+
+
 class TestPlainEnglishTakeawaysAndBuckets(unittest.TestCase):
     def test_attention_leads_when_contradicted_or_unsupported_items_exist(self):
         items = [
@@ -128,22 +165,70 @@ class TestAnswerFirstResultOrdering(unittest.TestCase):
         self.assertEqual(order, ["synthesis", "supporting", "audit"])
 
 
+class TestInlineOptionsAndFastSynthesisDefault(unittest.TestCase):
+    def test_explore_and_audit_tabs_do_not_hide_controls_in_options_expander(self):
+        for rel in ("research_assistant/ui/idea_tab.py", "research_assistant/ui/audit_tab.py"):
+            path = ROOT / rel
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            options_expanders = [
+                node.lineno
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == "Options"
+            ]
+            self.assertEqual(
+                options_expanders,
+                [],
+                f"{rel} must show form controls directly without an 'Options' expander (lines {options_expanders})",
+            )
+
+    def test_explore_topic_synthesis_depth_defaults_to_fast_single_pass(self):
+        path = ROOT / "research_assistant" / "ui" / "idea_tab.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        depth_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "selectbox"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == "Synthesis depth"
+        ]
+        self.assertEqual(len(depth_calls), 1)
+        kw_map = {kw.arg: kw.value for kw in depth_calls[0].keywords if kw.arg is not None}
+        options = ast.literal_eval(kw_map["options"])
+        index = ast.literal_eval(kw_map["index"]) if "index" in kw_map else 0
+        self.assertEqual(options[index], "single")
+
+
 @unittest.skipUnless(HAVE_STREAMLIT, "needs streamlit")
 class TestCloudPageAndOptionsDefaults(unittest.TestCase):
-    def test_audit_tab_keeps_synthesize_on_by_default_and_cloud_hides_model_pickers(self):
+    def test_audit_tab_defaults_synthesize_off_for_fast_triage_and_cloud_hides_model_pickers(self):
         page = run_page(
             before='config.LLM_BACKEND = "vertex"',
             after="""
-            out["toggle_defaults"] = {t.label: t.value for t in at.toggle}
+            out["synthesize_toggles"] = [t.value for t in at.toggle if t.label == "Synthesize answer"]
             out["sidebar_selectboxes"] = [s.label for s in at.sidebar.selectbox]
             out["metrics_count"] = len(at.metric) + len(at.sidebar.metric)
+            out["expanders"] = [e.label for e in at.expander]
+            out["synthesis_depth"] = [s.value for s in at.selectbox if s.label == "Synthesis depth"]
+            out["inline_inputs"] = [ti.label for ti in at.text_input]
             """,
         )
         self.assertEqual(page["exceptions"], [])
-        self.assertTrue(page["toggle_defaults"].get("Synthesize answer"))
+        # Audit tab defaults Synthesize answer OFF for fast triage; Explore topic defaults it ON
+        self.assertEqual(page["synthesize_toggles"], [False, True])
         self.assertEqual(page["sidebar_selectboxes"], [])
         # Only the Performance tab's operational KPIs exist on the page (4 + 4 = 8)
         self.assertEqual(page["metrics_count"], 8)
+        # Controls on Explore topic and Audit paper render inline without an Options expander
+        self.assertNotIn("Options", page["expanders"])
+        self.assertEqual(page["synthesis_depth"], ["single"])
+        self.assertIn("Seed paper URL (optional)", page["inline_inputs"])
+        self.assertIn("Research topic / question (optional)", page["inline_inputs"])
 
 
 if __name__ == "__main__":

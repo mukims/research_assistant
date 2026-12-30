@@ -421,7 +421,7 @@ class TestPipelineStatus(unittest.TestCase):
         assert status["item_total"] == 2
         assert status["item_current"] == 2
         events = status["recent_events"]
-        assert any("✅ Ingested 2 PDFs" in e for e in events)
+        assert any("✅ Ingested 2 papers" in e for e in events)
 
     def test_orchestrate_lifecycle_status_integration(self):
         temp_status_file = self.temp_status_file
@@ -472,7 +472,7 @@ class TestPipelineStatus(unittest.TestCase):
         render_fn = getattr(ui_status._render_sidebar_pipeline_status, "__wrapped__", ui_status._render_sidebar_pipeline_status)
         render_fn()
 
-        assert any("🟢 **Pipeline: Idle**" in m for m in markdown_calls)
+        assert any("Ready for a new run" in m for m in markdown_calls)
         assert any("+10 papers indexed" in c for c in caption_calls)
 
         # Test active rendering
@@ -496,7 +496,7 @@ class TestPipelineStatus(unittest.TestCase):
 
         render_fn()
 
-        assert any("⚡ **Pipeline Active**" in i for i in info_calls)
+        assert any("Active run" in i for i in info_calls)
         assert any("Fetching referenced papers" in m for m in markdown_calls)
         assert any("doi:10.1038/sample" in m for m in markdown_calls)
         self.assertTrue(any(abs(p[0] - 45 / 111) < 1e-2 for p in progress_calls))
@@ -734,7 +734,7 @@ class TestPipelineStatus(unittest.TestCase):
         assert st["active"] is False
         assert st["stage"] == "idle"
         assert "+1 papers ingested" in st["last_summary"]
-        assert any("✅ Ingested 1 PDFs" in e for e in st["recent_events"])
+        assert any("✅ Ingested 1 paper (" in e for e in st["recent_events"])
 
     def test_is_ingest_locked_fallback(self):
         """Verify _is_ingest_locked falls back to thread lock when fcntl is None."""
@@ -878,7 +878,7 @@ class TestPipelineStatus(unittest.TestCase):
         render_fn = getattr(ui_status._render_sidebar_pipeline_status, "__wrapped__", ui_status._render_sidebar_pipeline_status)
         render_fn()
 
-        assert any("Last run completed: 10:00 UTC (+111 papers indexed)" in c for c in caption_calls)
+        assert any("Last completed: 10:00 UTC (+111 papers indexed)" in c for c in caption_calls)
         assert not any("((+111 papers indexed))" in c for c in caption_calls)
 
     def test_format_exception_detail(self):
@@ -1033,6 +1033,505 @@ class TestPipelineStatus(unittest.TestCase):
         assert st["stage"] == "idle"
         assert any("⏹️ Indexing seed paper stopped by user via UI" in ev for ev in st["recent_events"])
         assert not any("❌ Error" in ev for ev in st["recent_events"])
+
+    def test_short_text_and_pluralize_eliminate_mid_word_cuts_and_plural_typos(self):
+        raw = "[185] Roformer: enhanced transformer with rotary position embeddings"
+        truncated = pipeline_status.short_text(raw, 45)
+        self.assertTrue(truncated.endswith("…"))
+        self.assertLessEqual(len(truncated), 45)
+        self.assertNotIn(" wit…", truncated)
+        self.assertEqual(truncated, "[185] Roformer: enhanced transformer with…")
+
+        q = "flow matching models in quantum transport"
+        self.assertEqual(pipeline_status.short_text(q, 40), "flow matching models in quantum…")
+        self.assertEqual(pipeline_status.pluralize(1, "paper"), "1 paper")
+        self.assertEqual(pipeline_status.pluralize(2, "paper"), "2 papers")
+        self.assertEqual(pipeline_status.pluralize(1, "paper summary", "paper summaries"), "1 paper summary")
+        self.assertEqual(pipeline_status.pluralize(3, "paper summary", "paper summaries"), "3 paper summaries")
+        self.assertEqual(pipeline_status.pluralize(8707, "chunk", thousands=True), "8,707 chunks")
+
+    def test_workflow_steps_pure_audit_vs_topic_exploration(self):
+        audit_steps = pipeline_status.build_pipeline_workflow_steps(
+            has_file=True, ask=False, audit_citations=True
+        )
+        self.assertEqual(
+            [s["key"] for s in audit_steps],
+            ["discover", "extract", "fetch", "ingest_refs", "respond"],
+        )
+        self.assertEqual([s["step"] for s in audit_steps], [1, 2, 3, 4, 5])
+        self.assertEqual(audit_steps[-1]["label"], "Verify in-text citations")
+
+        # Entering track_stage("extract") with audit_steps active resolves Step 2/5 (not 3/5)
+        pipeline_status.set_status(
+            active=True, stage="discover", workflow_steps=audit_steps, reset_log=True
+        )
+        pipeline_status.complete_workflow_step("discover", summary="manuscript.pdf")
+        with pipeline_status.track_stage("extract", "Extracting reference list", current_step=3, total_steps=5):
+            st_ext = pipeline_status.get_status()
+            self.assertEqual(st_ext["current_step"], 2)
+            self.assertEqual(st_ext["total_steps"], 5)
+            self.assertEqual(st_ext["stage_label"], "Extract bibliography & check catalog")
+            self.assertEqual(st_ext["workflow_steps"][0]["state"], "done")
+            self.assertEqual(st_ext["workflow_steps"][0]["summary"], "manuscript.pdf")
+            self.assertEqual(st_ext["workflow_steps"][1]["state"], "active")
+
+        with pipeline_status.track_stage("respond", "Synthesizing answer", current_step=5, total_steps=5):
+            st_resp = pipeline_status.get_status()
+            self.assertEqual(st_resp["current_step"], 5)
+            self.assertEqual(st_resp["total_steps"], 5)
+            self.assertEqual(st_resp["stage_label"], "Verify in-text citations")
+
+        # Topic exploration separates ingest_refs (Step 5) from respond (Step 6)
+        explore_steps = pipeline_status.build_pipeline_workflow_steps(
+            has_file=False, ask=True, audit_citations=False
+        )
+        self.assertEqual(len(explore_steps), 6)
+        self.assertEqual(explore_steps[4]["key"], "ingest_refs")
+        self.assertEqual(explore_steps[4]["step"], 5)
+        self.assertEqual(explore_steps[5]["key"], "respond")
+        self.assertEqual(explore_steps[5]["step"], 6)
+
+    def test_agent2_fetcher_reports_run_scoped_counts_not_global_library_history(self):
+        monkeypatch = self.monkeypatch
+        tmp_path = self.tmp_path
+        from research_assistant.agents import agent2_fetcher
+
+        refs = [
+            {"title": "Cached Paper", "doi": "10.1001/cached", "doi_confidence": "high", "source_file": "ms.pdf"},
+            {"title": "Fresh Open Paper", "doi": "10.1002/fresh", "doi_confidence": "high", "source_file": "ms.pdf"},
+            {"title": "Paywalled Paper", "doi": "10.1003/paywall", "doi_confidence": "high", "source_file": "ms.pdf"},
+        ]
+        cached_key = agent2_fetcher.source_key(refs[0])
+        historical_downloaded = {
+            f"doi:10.9999/hist_{i}": {"key": f"doi:10.9999/hist_{i}", "path": f"/tmp/h{i}.pdf", "evidence_tier": "full_text"}
+            for i in range(500)
+        }
+        historical_downloaded[cached_key] = {
+            "key": cached_key,
+            "path": "/tmp/cached.pdf",
+            "evidence_tier": "full_text",
+        }
+        historical_failed = {
+            f"doi:10.8888/fail_{i}": {"key": f"doi:10.8888/fail_{i}", "reason": "paywalled"}
+            for i in range(120)
+        }
+
+        def _mock_load_state(path, default):
+            if "failed" in str(path):
+                return dict(historical_failed)
+            return dict(historical_downloaded)
+
+        monkeypatch.setattr(agent2_fetcher, "_load_references", lambda: refs)
+        monkeypatch.setattr(agent2_fetcher, "_load_state", _mock_load_state)
+        monkeypatch.setattr(agent2_fetcher, "_checkpoint", lambda dl, f: None)
+        monkeypatch.setattr(agent2_fetcher, "PULLED_PDFS_DIR", str(tmp_path))
+        monkeypatch.setattr(agent2_fetcher, "resolve_doi", lambda ref: (ref["doi"], "grobid"))
+        monkeypatch.setattr(
+            agent2_fetcher,
+            "try_unpaywall",
+            lambda doi, dest: (True, "unpaywall: saved") if "fresh" in doi else (False, "paywalled"),
+        )
+        monkeypatch.setattr(agent2_fetcher, "try_europepmc", lambda doi, ref, dest: (False, "not found"))
+        monkeypatch.setattr(agent2_fetcher, "try_arxiv", lambda ref, dest: (False, "not found"))
+
+        pipeline_status.clear_status(keep_events=False)
+        agent2_fetcher.fetch_papers(source_file="ms.pdf")
+
+        st = pipeline_status.get_status()
+        complete_ev = [e for e in st["recent_events"] if "🌐 Fetch complete:" in e]
+        self.assertEqual(len(complete_ev), 1)
+        # Must report 2 downloaded, 1 unavailable for this 3-ref manuscript — NOT 502 / 121!
+        self.assertIn("🌐 Fetch complete: 2 downloaded, 1 unavailable", complete_ev[0])
+        self.assertIn("1 reused from library", complete_ev[0])
+        self.assertNotIn("502", complete_ev[0])
+        self.assertNotIn("121", complete_ev[0])
+
+    def test_progress_bar_units_and_timestamped_event_log(self):
+        from research_assistant.ui import status as ui_status
+
+        pipeline_status.set_status(
+            active=True,
+            stage="ingest_refs",
+            stage_label="Read & index new references",
+            current_step=4,
+            total_steps=5,
+            item_current=320,
+            item_total=1240,
+            item_unit="chunks",
+            substage="Building semantic search vectors",
+            reset_log=True,
+        )
+        pipeline_status.add_event("🚀 Pipeline started for: Quantum transport manuscript")
+        pipeline_status.add_event("📖 Extracted 42 references (parsed with GROBID)")
+
+        st = pipeline_status.get_status()
+        self.assertEqual(len(st["event_log"]), 2)
+        self.assertIn("UTC", st["event_log"][0]["ts"])
+        self.assertEqual(st["event_log"][0]["message"], "🚀 Pipeline started for: Quantum transport manuscript")
+
+        pct, bar_txt = ui_status.format_progress_bar(st, include_stage_prefix=True)
+        self.assertAlmostEqual(pct, 320 / 1240, places=4)
+        self.assertIn("320 / 1,240 chunks", bar_txt)
+        self.assertNotIn("papers", bar_txt)
+
+    def test_render_job_progress_displays_stepper_substage_and_timestamped_log(self):
+        import threading as _th
+        from research_assistant.shared import run_jobs
+        from research_assistant.ui import jobs as ui_jobs
+
+        try:
+            from streamlit.testing.v1 import AppTest
+        except Exception:
+            self.skipTest("streamlit AppTest unavailable")
+
+        gate = _th.Event()
+        self.addCleanup(gate.set)
+        job_id = "test-live-log-card"
+        self.addCleanup(lambda: run_jobs.remove_job(job_id))
+
+        def _hold():
+            wf = pipeline_status.build_pipeline_workflow_steps(
+                has_file=True, ask=False, audit_citations=True
+            )
+            pipeline_status.set_status(
+                active=True,
+                stage="discover",
+                workflow_steps=wf,
+                reset_log=True,
+            )
+            pipeline_status.add_event("🚀 Pipeline started for: Quantum transport manuscript")
+            pipeline_status.complete_workflow_step("discover", summary="Quantum transport manuscript")
+            pipeline_status.set_status(
+                active=True,
+                stage="fetch",
+                item_current=14,
+                item_total=42,
+                item_unit="references",
+                current_item_name="RoFormer: Enhanced Transformer with Rotary Position Embeddings",
+                substage="Retrieving open-access full texts & abstracts",
+                detail="Checked 14/42 · Available: 22/42 (10 new PDFs, 12 reused from library) · Unavailable: 4",
+            )
+            pipeline_status.add_event("📖 Extracted 42 references (parsed with GROBID)")
+            gate.wait(5)
+            return {}
+
+        job = run_jobs.start_job(
+            job_id,
+            "Quantum transport manuscript",
+            _hold,
+            origin="audit",
+            lane="readonly",
+            queue=True,
+            owner="local",
+        )
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if len(pipeline_status.get_status(job_id=job.job_id).get("event_log") or []) >= 2:
+                break
+            time.sleep(0.03)
+
+        def _script():
+            import streamlit as st
+            from research_assistant.ui import jobs as _uj
+
+            fn = getattr(_uj._render_job_progress, "__wrapped__", _uj._render_job_progress)
+            fn(st.session_state["_jid"])
+
+        at = AppTest.from_function(_script)
+        at.session_state["_jid"] = job.job_id
+        at.session_state["current_user"] = "local"
+        at.run(timeout=10)
+        self.assertEqual([e.value for e in at.exception], [])
+
+        import html as _html
+
+        md_blob = _html.unescape("\n".join(m.value for m in at.markdown))
+        self.assertIn("Step 1. Prepare manuscript", md_blob)
+        self.assertIn("Step 3. Retrieve cited papers", md_blob)
+        self.assertIn("Retrieving open-access full texts & abstracts", md_blob)
+        self.assertIn("RoFormer: Enhanced Transformer with Rotary Position Embeddings", md_blob)
+        self.assertIn("33% | 14/42 references", md_blob)
+        self.assertIn("Extracted 42 references (parsed with GROBID)", md_blob)
+        self.assertTrue(
+            any("Pipeline activity log (2)" in e.label and getattr(e.proto, "expanded", True) for e in at.expander)
+        )
+
+        gate.set()
+
+    def test_inspect_pdf_stats_extracts_pages_unique_images_title_and_size(self):
+        from research_assistant.shared.pdf_metadata import format_pdf_stats_brief, inspect_pdf_stats
+
+        try:
+            import fitz
+        except ImportError:
+            self.skipTest("PyMuPDF (fitz) unavailable")
+
+        pdf_file = str(self.tmp_path / "arxiv_2404.18921v2.pdf")
+        png_1x1_a = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x02"
+            b"\x08\x02\x00\x00\x00\xfd\xd4\x9as\x00\x00\x00\x14IDATx\x9cc\xf8\xcf"
+            b"\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        doc = fitz.open()
+        doc.set_metadata({"title": "A Survey on Hypothesis Generation for Scientific Discovery"})
+        p0 = doc.new_page()
+        p0.insert_text((72, 72), "A Survey on Hypothesis Generation for Scientific Discovery")
+        pix1 = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 12, 12), False)
+        pix1.clear_with(200)
+        pix2 = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 16, 16), False)
+        pix2.clear_with(80)
+        xref1 = p0.insert_image(fitz.Rect(72, 100, 140, 168), pixmap=pix1)
+        p1 = doc.new_page()
+        # Reuse xref1 on page 2 + insert second unique image pix2
+        p1.insert_image(fitz.Rect(72, 100, 140, 168), xref=xref1)
+        p1.insert_image(fitz.Rect(160, 100, 220, 160), pixmap=pix2)
+        doc.new_page()
+        doc.save(pdf_file)
+        doc.close()
+        del png_1x1_a
+
+        stats = inspect_pdf_stats(pdf_file, title_hint="arxiv_2404.18921v2.pdf")
+        self.assertEqual(stats["pages"], 3)
+        self.assertEqual(stats["images"], 2)
+        self.assertEqual(stats["title"], "A Survey on Hypothesis Generation for Scientific Discovery")
+        self.assertEqual(stats["filename"], "arxiv_2404.18921v2.pdf")
+        self.assertTrue(stats["size_label"])
+        brief = format_pdf_stats_brief(stats, include_chunks=False)
+        self.assertIn("3 pages", brief)
+        self.assertIn("2 images", brief)
+
+    def test_compute_tqdm_metrics_tracks_fast_rates_slow_rates_warmup_and_resets(self):
+        pipeline_status.clear_status(keep_events=False)
+        t_base = 1_700_000_000.0
+        st0 = pipeline_status.set_status(
+            active=True,
+            stage="ingest_refs",
+            item_current=0,
+            item_total=133,
+            item_unit="chunks",
+            progress_t0=t_base,
+        )
+        m_warm = pipeline_status.compute_tqdm_metrics(st0, now_epoch=t_base + 3.0)
+        self.assertEqual(m_warm["pct_int"], 0)
+        self.assertIn("[00:03<?, warming up]", m_warm["readout"])
+
+        st_fast = pipeline_status.update_progress(item_current=64)
+        m_fast = pipeline_status.compute_tqdm_metrics(st_fast, now_epoch=t_base + 8.0)
+        self.assertEqual(m_fast["pct_int"], 48)
+        self.assertIn("8.0 chunks/s", m_fast["readout"])
+        self.assertIn("[00:08<00:09, 8.0 chunks/s]", m_fast["readout"])
+
+        # Transitioning unit from chunks -> summaries resets progress_t0 while preserving started_at
+        orig_started = st_fast["started_at"]
+        st_slow = pipeline_status.update_progress(item_current=1, item_total=2, item_unit="papers")
+        self.assertEqual(st_slow["started_at"], orig_started)
+        self.assertGreater(st_slow["progress_t0"], t_base)
+
+        st_slow_fixed = dict(st_slow, progress_t0=t_base + 100.0)
+        m_slow = pipeline_status.compute_tqdm_metrics(st_slow_fixed, now_epoch=t_base + 124.0)
+        self.assertEqual(m_slow["pct_int"], 50)
+        self.assertIn("24.0s/paper", m_slow["readout"])
+        self.assertIn("[00:24<00:24, 24.0s/paper]", m_slow["readout"])
+
+    def test_upsert_corpus_preserves_doc_name_and_pdf_stats_during_chunk_embedding(self):
+        from research_assistant.shared import ingestion
+
+        class _FakeEmbedder:
+            model = "fake-bge-m3"
+
+            def embed_documents(self, texts):
+                return [[0.1, 0.2, 0.3, 0.4] for _ in texts]
+
+            def embed_query(self, text):
+                return [0.1, 0.2, 0.3, 0.4]
+
+        class _FakeCollection:
+            is_lancedb = True
+
+            def __init__(self):
+                self.added = []
+
+            def get(self, **kwargs):
+                return {"documents": [], "metadatas": []}
+
+            def add(self, **kwargs):
+                self.added.append(kwargs)
+
+        class _FakeClient:
+            def __init__(self):
+                self.col = _FakeCollection()
+
+            def get_or_create_collection(self, **kwargs):
+                return self.col
+
+        import research_assistant.shared.llm as llm_mod
+
+        self.monkeypatch.setattr(llm_mod, "get_embeddings", lambda: _FakeEmbedder())
+        self.monkeypatch.setattr(ingestion, "open_store", lambda: _FakeClient())
+        self.monkeypatch.setattr(ingestion, "check_embedder", lambda col: None)
+        self.monkeypatch.setattr(ingestion, "embedder_record", lambda emb: {"embed_model": "fake"})
+        self.monkeypatch.setattr(ingestion, "upsert_summaries", lambda *a, **kw: 2)
+
+        corpus = [
+            {
+                "document": "arxiv_2404.18921.pdf",
+                "citation": "A Survey on Hypothesis Generation for Scientific Discovery",
+                "page": 0,
+                "type": "text_chunk",
+                "content": "Hypothesis generation with large language models enables automated discovery across domains." * 2,
+                "embed_text": "Title: A Survey on Hypothesis Generation. Hypothesis generation...",
+                "meta": {"seq": 1, "section": "introduction"},
+            },
+            {
+                "document": "arxiv_2404.18921.pdf",
+                "citation": "A Survey on Hypothesis Generation for Scientific Discovery",
+                "page": 0,
+                "type": "summary_source",
+                "content": "Summary input A",
+                "doc_stats": {
+                    "document": "arxiv_2404.18921.pdf",
+                    "title": "A Survey on Hypothesis Generation for Scientific Discovery",
+                    "filename": "arxiv_2404.18921.pdf",
+                    "pages": 18,
+                    "figures": 5,
+                    "tables": 3,
+                    "chunks": 1,
+                    "size_label": "2.1 MB",
+                    "extractor": "Docling",
+                },
+            },
+            {
+                "document": "doi_10.1038_test.pdf",
+                "citation": "Automated Scientific Discovery via Large Language Models",
+                "page": 1,
+                "type": "text_chunk",
+                "content": "Experimental validation of LLM-proposed hypotheses demonstrates higher novelty." * 2,
+                "embed_text": "Title: Automated Scientific Discovery. Experimental validation...",
+                "meta": {"seq": 1, "section": "results"},
+            },
+            {
+                "document": "doi_10.1038_test.pdf",
+                "citation": "Automated Scientific Discovery via Large Language Models",
+                "page": 0,
+                "type": "summary_source",
+                "content": "Summary input B",
+                "doc_stats": {
+                    "document": "doi_10.1038_test.pdf",
+                    "title": "Automated Scientific Discovery via Large Language Models",
+                    "filename": "doi_10.1038_test.pdf",
+                    "pages": 14,
+                    "figures": 4,
+                    "tables": 2,
+                    "chunks": 1,
+                    "size_label": "1.6 MB",
+                    "extractor": "Docling",
+                },
+            },
+        ]
+
+        pipeline_status.clear_status(keep_events=False)
+        pipeline_status.set_status(active=True, stage="ingest_refs", reset_log=True)
+        captured_chunk_ticks = []
+        unreg = pipeline_status.register_progress_callback(
+            lambda s: captured_chunk_ticks.append(s) if s.get("item_unit") == "chunks" else None
+        )
+        try:
+            inserted = ingestion.upsert_corpus(corpus)
+        finally:
+            unreg()
+
+        self.assertEqual(inserted, 2)
+        self.assertGreaterEqual(len(captured_chunk_ticks), 2)
+        for tick in captured_chunk_ticks:
+            self.assertTrue(tick.get("current_item_name"), f"current_item_name blanked during chunk tick: {tick}")
+            ad = tick.get("active_doc")
+            self.assertIsInstance(ad, dict)
+            self.assertEqual(ad["pages"], 18)
+            self.assertEqual(ad["figures"], 5)
+            self.assertIn("32 pages", ad["batch_note"])
+            self.assertIn("9 figures", ad["batch_note"])
+
+        st_after = pipeline_status.get_status()
+        embed_events = [e for e in st_after["recent_events"] if "🧠 Embedding" in e]
+        self.assertEqual(len(embed_events), 1)
+        self.assertIn("A Survey on Hypothesis Generation", embed_events[0])
+
+    def test_ui_renders_document_inspector_tqdm_bar_and_single_expander_across_reruns(self):
+        try:
+            from streamlit.testing.v1 import AppTest
+        except Exception:
+            self.skipTest("streamlit AppTest unavailable")
+
+        code = """
+import streamlit as st
+from research_assistant.ui import status as ui_status
+
+st_dict = st.session_state["mock_status"]
+ui_status._render_status_body(st_dict, sidebar=False, log_key="test_live_log_key")
+"""
+        at = AppTest.from_string(code)
+        at.session_state["mock_status"] = {
+            "active": True,
+            "stage": "ingest_refs",
+            "stage_label": "Read & summarize referenced papers",
+            "current_step": 5,
+            "total_steps": 6,
+            "item_current": 1,
+            "item_total": 2,
+            "item_unit": "papers",
+            "current_item_name": "A Survey on Hypothesis Generation for Scientific Discovery",
+            "substage": "Extracting text, equations, tables & figures",
+            "detail": "Parsed paper (1/2)",
+            "started_at": "2026-12-21T15:17:46Z",
+            "progress_t0": 100.0,
+            "active_doc": {
+                "role": "Parsed PDF (1 of 2)",
+                "title": "A Survey on Hypothesis Generation for Scientific Discovery",
+                "filename": "arxiv_2404.18921v2.pdf",
+                "arxiv_id": "2404.18921",
+                "pages": 18,
+                "figures": 5,
+                "tables": 3,
+                "chunks": 64,
+                "size_label": "2.1 MB",
+                "extractor": "Docling",
+            },
+            "event_log": [
+                {"ts": "15:20:35 UTC", "message": '📑 Parsed "A Survey on Hypothesis Generation" — 18 pages, 5 figures, 3 tables, 64 chunks'},
+            ],
+        }
+        at.run(timeout=10)
+        self.assertEqual([e.value for e in at.exception], [])
+        self.assertEqual(len(at.expander), 1)
+        md_1 = "\n".join(m.value for m in at.markdown)
+        self.assertIn("A Survey on Hypothesis Generation for Scientific Discovery", md_1)
+        self.assertIn("arxiv_2404.18921v2.pdf", md_1)
+        self.assertIn("18 pages", md_1)
+        self.assertIn("5 figures", md_1)
+        self.assertIn("3 tables", md_1)
+        self.assertIn("64 chunks", md_1)
+        self.assertIn("2.1 MB", md_1)
+
+        # Simulate next fragment tick transitioning to 0/133 chunks embedding
+        at.session_state["mock_status"] = {
+            **at.session_state["mock_status"],
+            "item_current": 0,
+            "item_total": 133,
+            "item_unit": "chunks",
+            "substage": "Building semantic search vectors",
+            "detail": "Embedding text & figure passages (0/133)…",
+            "event_log": [
+                *at.session_state["mock_status"]["event_log"],
+                {"ts": "15:22:05 UTC", "message": "🧠 Embedding 133 chunks for hybrid search…"},
+            ],
+        }
+        at.run(timeout=10)
+        self.assertEqual([e.value for e in at.exception], [])
+        self.assertEqual(len(at.expander), 1)
+        md_2 = "\n".join(m.value for m in at.markdown)
+        self.assertIn("0% | 0/133 chunks", md_2)
+        self.assertIn("warming up", md_2)
+        self.assertIn("A Survey on Hypothesis Generation for Scientific Discovery", md_2)
 
 
 if __name__ == "__main__":

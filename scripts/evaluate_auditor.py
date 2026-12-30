@@ -247,7 +247,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--live-judge", action="store_true", help="Also run live held-out LLM judge benchmark (selective context)")
     ap.add_argument("--out", default=RESULTS_DIR)
+    ap.add_argument("--record-telemetry", action="store_true")
     args = ap.parse_args()
+
+    if not args.record_telemetry and os.environ.get("CITATION_RECORD_EVAL_METRICS") != "1":
+        os.environ.setdefault("CITATION_METRICS_ENABLED", "0")
 
     summary = run_deterministic_suite()
     print("=== Citation Auditor Deterministic Pipeline Benchmark ===")

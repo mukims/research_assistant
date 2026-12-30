@@ -159,12 +159,19 @@ class TestVmRuntime(unittest.TestCase):
                 "LLM_BACKEND=vertex",
                 "VERTEX_PROJECT=proj-1",
                 "CITATION_EMBED_BACKEND=ollama",
-                "CITATION_EMBED_MODEL=embeddinggemma-2",
-                "CITATION_INDEX_VERSION=3",
+                "CITATION_EMBED_MODEL=bge-m3",
+                "CITATION_INDEX_VERSION=5",
+                "CITATION_FIGURE_VLM_ENABLED=1",
                 "OLLAMA_HOST=http://ollama:11434",
                 "GROBID_SERVER=http://grobid:8070",
                 "CITATION_DOCLING_NUM_THREADS=4",
                 "CITATION_DOCLING_BATCH_SIZE=1",
+                "CITATION_DOCLING_FORMULA_ENGINE=vlm",
+                "CITATION_FORMULA_VLM_CONCURRENCY=2",
+                "CITATION_FIGURE_VLM_CONCURRENCY=3",
+                "CITATION_VERIFY_CONCURRENCY=3",
+                "CITATION_EMBED_CONCURRENCY=2",
+                "CITATION_EMBED_NUM_THREADS=2",
                 "CITATION_INGEST_WORKERS=1",
                 "CITATION_MAX_CONCURRENT_PIPELINES=1",
                 "CITATION_MAX_CONCURRENT_READONLY_JOBS=5",
@@ -190,6 +197,9 @@ class TestVmRuntime(unittest.TestCase):
         lines16 = set(env16.read_text(encoding="utf-8").splitlines())
         self.assertIn("CITATION_DOCLING_NUM_THREADS=3", lines16)
         self.assertIn("CITATION_INGEST_WORKERS=2", lines16)
+        self.assertIn("CITATION_EMBED_CONCURRENCY=4", lines16)
+        self.assertIn("CITATION_EMBED_NUM_THREADS=3", lines16)
+        self.assertIn("CITATION_VERIFY_CONCURRENCY=3", lines16)
         self.assertIn("CITATION_MAX_CONCURRENT_PIPELINES=2", lines16)
         self.assertIn("CITATION_MAX_CONCURRENT_READONLY_JOBS=5", lines16)
         self.assertIn("CITATION_MAX_QUEUED_JOBS_PER_USER=3", lines16)
@@ -240,7 +250,7 @@ class TestVmRuntime(unittest.TestCase):
         self.assertNotIn("docker compose", calls_empty.read_text(encoding="utf-8"))
         self.assertFalse(env_empty.exists())
 
-    def test_pulls_embeddinggemma_once(self):
+    def test_pulls_bge_m3_once(self):
         res1, _, calls1 = _run_startup(
             self.tmp_path / "absent", ollama_list_out="NAME ID SIZE MODIFIED"
         )
@@ -248,13 +258,13 @@ class TestVmRuntime(unittest.TestCase):
         pull_lines_1 = [
             l
             for l in calls1.read_text(encoding="utf-8").splitlines()
-            if "ollama pull embeddinggemma-2" in l
+            if "ollama pull bge-m3" in l
         ]
         self.assertEqual(len(pull_lines_1), 1)
 
         res2, _, calls2 = _run_startup(
             self.tmp_path / "present",
-            ollama_list_out="NAME ID SIZE MODIFIED\nembeddinggemma-2:latest abc123 1.3 GB",
+            ollama_list_out="NAME ID SIZE MODIFIED\nbge-m3:latest abc123 1.2 GB",
         )
         self.assertEqual(res2.returncode, 0, res2.stderr)
         pull_lines_2 = [

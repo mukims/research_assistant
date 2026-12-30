@@ -1484,10 +1484,62 @@ def fetch_papers(
         effective_workers = max(1, int(workers if workers is not None else FETCH_WORKERS))
         limiter = _SHARED_DOMAIN_LIMITER
 
+        already_in_library_keys = {
+            k for k in unique
+            if k in downloaded and k not in upgradable_abstracts
+        }
+        already_in_library_count = len(already_in_library_keys)
+        run_counts = {
+            "new_fulltext": 0,
+            "new_abstract": 0,
+            "failed": 0,
+        }
+        verbose_item_events = len(remaining) <= 6
+
+        _PROVIDER_LABELS = {
+            "oa_pdf_url": "open-access link",
+            "unpaywall": "Unpaywall",
+            "arxiv": "arXiv",
+            "europepmc": "Europe PMC",
+            "openalex": "OpenAlex",
+            "semanticscholar": "Semantic Scholar",
+            "corpus": "shared library",
+            "crossref": "Crossref",
+        }
+
+        def _human_reason(reasons_list: list[str]) -> str:
+            joined = " | ".join(r for r in reasons_list if r).lower()
+            if not joined:
+                return "no open-access copy found"
+            if "paywall" in joined or "no oa" in joined or "403" in joined:
+                return "paywalled / no open-access PDF"
+            if "429" in joined or "rate" in joined:
+                return "repository rate-limited"
+            if "timeout" in joined or "timed out" in joined:
+                return "download timed out"
+            if "not found" in joined or "no doi" in joined:
+                return "not found in open-access catalogs"
+            return pipeline_status.short_text(" | ".join(r for r in reasons_list if r), 42)
+
+        def _scoped_progress_detail(completed_idx: int, current_label: str = "") -> str:
+            scoped_avail = sum(1 for k in unique if k in downloaded)
+            scoped_unavail = sum(1 for k in unique if k in failed and k not in downloaded)
+            bits = []
+            if run_counts["new_fulltext"]:
+                bits.append(f"{pipeline_status.pluralize(run_counts['new_fulltext'], 'new PDF')}")
+            if run_counts["new_abstract"]:
+                bits.append(f"{pipeline_status.pluralize(run_counts['new_abstract'], 'abstract')}")
+            if already_in_library_count:
+                bits.append(f"{already_in_library_count} reused from library")
+            breakdown = f" ({', '.join(bits)})" if bits else ""
+            prefix = f"Checked {completed_idx}/{len(remaining)} · " if remaining else ""
+            return f"{prefix}Available: {scoped_avail}/{len(unique)}{breakdown} · Unavailable: {scoped_unavail}"
+
         def _apply_outcome(completed_idx: int, outcome: dict) -> None:
             key = outcome["key"]
             ref = outcome["ref"]
             label = outcome["label"]
+            short_lbl = pipeline_status.short_text(label, 58)
             saved = outcome["saved"]
             saved_fulltext = outcome["saved_fulltext"]
             rec_dict = outcome["record"]
@@ -1509,18 +1561,22 @@ def fetch_papers(
                     delta["cleared_failed"].add(key)
                     delta["failed"].pop(key, None)
                     if saved_fulltext:
-                        if provider == "oa_pdf_url":
-                            pipeline_status.add_event(f"⬇️ Fetched OA PDF: {label[:50]}")
-                        else:
+                        run_counts["new_fulltext"] += 1
+                        if provider != "oa_pdf_url":
                             logger.info("    saved -> %s", os.path.basename(outcome["record_path"]))
-                            pipeline_status.add_event(f"✅ Downloaded ({provider or 'oa'}): {label[:50]}")
+                        if verbose_item_events:
+                            prov_lbl = _PROVIDER_LABELS.get(str(provider or "").lower(), provider or "open-access")
+                            pipeline_status.add_event(f"✅ Downloaded ({prov_lbl}): {short_lbl}")
                     else:
-                        pipeline_status.add_event(f"📄 Abstract-only: {label[:50]}")
+                        run_counts["new_abstract"] += 1
+                        if verbose_item_events:
+                            pipeline_status.add_event(f"📄 Saved abstract (full text paywalled): {short_lbl}")
                 pipeline_status.update_progress(
                     item_current=completed_idx,
                     item_total=len(remaining),
-                    current_item_name=label,
-                    detail=f"Downloaded {len(downloaded)} / Unavailable {len(failed)}",
+                    item_unit="references",
+                    current_item_name=short_lbl,
+                    detail=_scoped_progress_detail(completed_idx, short_lbl),
                 )
             elif outcome["is_upgradable_abstract"] and key in downloaded:
                 if not any(_is_retryable(r) for r in reasons):
@@ -1533,8 +1589,9 @@ def fetch_papers(
                 pipeline_status.update_progress(
                     item_current=completed_idx,
                     item_total=len(remaining),
-                    current_item_name=label,
-                    detail=f"Downloaded {len(downloaded)} / Unavailable {len(failed)}",
+                    item_unit="references",
+                    current_item_name=short_lbl,
+                    detail=_scoped_progress_detail(completed_idx, short_lbl),
                 )
             else:
                 reason_str = " | ".join(r for r in reasons if r) or "fetch failed"
@@ -1552,136 +1609,169 @@ def fetch_papers(
                 }
                 failed[key] = record
                 delta["failed"][key] = record
+                run_counts["failed"] += 1
                 logger.info("    unavailable: %s", record["reason"])
-                reason_short = reason_str[:35]
-                pipeline_status.add_event(f"⚠️ {label[:45]} ({reason_short})")
+                if verbose_item_events:
+                    pipeline_status.add_event(f"⚠️ Unavailable ({_human_reason(reasons)}): {short_lbl}")
                 pipeline_status.update_progress(
                     item_current=completed_idx,
                     item_total=len(remaining),
-                    current_item_name=label,
-                    detail=f"Downloaded {len(downloaded)} / Unavailable {len(failed)}",
+                    item_unit="references",
+                    current_item_name=short_lbl,
+                    detail=_scoped_progress_detail(completed_idx, short_lbl),
+                )
+            if not verbose_item_events and len(remaining) >= 30 and completed_idx % 25 == 0 and completed_idx < len(remaining):
+                pipeline_status.add_event(
+                    f"📥 Checked {completed_idx}/{len(remaining)} references "
+                    f"({pipeline_status.pluralize(run_counts['new_fulltext'], 'new PDF')}, "
+                    f"{pipeline_status.pluralize(run_counts['new_abstract'], 'abstract')}, "
+                    f"{run_counts['failed']} paywalled)"
                 )
 
         standalone = not pipeline_status.get_status().get("active")
+        init_scoped_avail = sum(1 for k in unique if k in downloaded)
+        init_scoped_unavail = sum(1 for k in unique if k in failed and k not in downloaded)
         with pipeline_status.track_stage(
             "fetch",
             "Fetching referenced papers",
             current_step=4,
             total_steps=5,
             item_total=len(remaining),
-            detail=f"0/{len(remaining)} papers checked ({len(downloaded)} downloaded, {len(failed)} unavailable)",
+            detail=(
+                f"Checking {pipeline_status.pluralize(len(remaining), 'reference')} "
+                f"({already_in_library_count} already in library)"
+                if already_in_library_count
+                else f"0/{len(remaining)} references checked ({init_scoped_avail} available, {init_scoped_unavail} unavailable)"
+            ),
             mark_idle_on_exit=standalone,
-            last_summary=f"+{len(downloaded)} papers fetched",
+            last_summary=f"+{init_scoped_avail} papers fetched",
+            item_unit="references",
+            substage="Retrieving open-access full texts & abstracts",
         ):
+            if already_in_library_count and remaining:
+                pipeline_status.add_event(
+                    f"♻️ {pipeline_status.pluralize(already_in_library_count, 'cited paper')} already in shared library; "
+                    f"fetching {pipeline_status.pluralize(len(remaining), 'remaining reference')}…"
+                )
+            elif already_in_library_count and not remaining:
+                pipeline_status.add_event(
+                    f"♻️ All {pipeline_status.pluralize(already_in_library_count, 'available reference')} already in shared library"
+                )
             if deferred_count:
                 pipeline_status.add_event(
-                    f"🎯 Triaged to top {len(remaining)} references ({deferred_count} lower-priority deferred)"
+                    f"🎯 Prioritized top {pipeline_status.pluralize(len(remaining), 'reference')} "
+                    f"({deferred_count} lower-priority deferred)"
                 )
 
-            if effective_workers <= 1 or len(remaining) <= 1:
-                for i, (key, ref) in enumerate(remaining, start=1):
-                    if pipeline_status.is_cancel_requested():
-                        logger.info("Fetch cancelled by user via UI at paper %d/%d", i, len(remaining))
-                        pipeline_status.add_event(f"⏹️ Fetch stopped by user ({len(downloaded)} downloaded)")
-                        break
-                    label = (ref.get("title") or ref.get("raw_reference") or key)[:70]
-                    logger.info("[%d/%d] %s", i, len(remaining), label)
-                    pipeline_status.update_progress(
-                        item_current=i,
-                        item_total=len(remaining),
-                        current_item_name=label,
-                        detail=f"Checking [{i}/{len(remaining)}]: {label[:50]} ({len(downloaded)} downloaded)",
-                    )
-                    outcome = _fetch_single_reference(
-                        key,
-                        ref,
-                        paper_index=paper_index,
-                        existing_rec=downloaded.get(key) if isinstance(downloaded.get(key), dict) else None,
-                        is_upgradable_abstract=(key in upgradable_abstracts),
-                        limiter=limiter,
-                    )
-                    _apply_outcome(i, outcome)
-                    if i % 5 == 0 or i == len(remaining):
-                        _checkpoint(downloaded, failed)
-            else:
-                max_workers = min(effective_workers, len(remaining))
-                logger.info("Fetching %d references concurrently with %d workers.", len(remaining), max_workers)
-                completed = 0
-                active_job_id = getattr(pipeline_status._local, "current_job_id", None)
-
-                def _run_fetch_in_ctx(*args, **kwargs):
-                    ctx = (
-                        pipeline_status.job_status_context(active_job_id)
-                        if active_job_id
-                        else contextlib.nullcontext()
-                    )
-                    with ctx:
-                        return _fetch_single_reference(*args, **kwargs)
-
-                # Submit in bounded waves so cancellation stops pending work promptly
-                with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    in_flight: dict = {}
-                    next_idx = 0
-                    wave_limit = max_workers * 2
-
-                    while next_idx < len(remaining) and len(in_flight) < wave_limit:
+            try:
+                if effective_workers <= 1 or len(remaining) <= 1:
+                    for i, (key, ref) in enumerate(remaining, start=1):
                         if pipeline_status.is_cancel_requested():
+                            logger.info("Fetch cancelled by user via UI at paper %d/%d", i, len(remaining))
+                            scoped_dl_now = sum(1 for k in unique if k in downloaded)
+                            pipeline_status.add_event(f"⏹️ Fetch stopped by user ({scoped_dl_now} available)")
                             break
-                        key, ref = remaining[next_idx]
-                        next_idx += 1
-                        label = (ref.get("title") or ref.get("raw_reference") or key)[:70]
-                        logger.info("[%d/%d] %s", next_idx, len(remaining), label)
-                        fut = executor.submit(
-                            _run_fetch_in_ctx,
+                        raw_label = ref.get("title") or ref.get("raw_reference") or key
+                        label = pipeline_status.short_text(raw_label, 65)
+                        logger.info("[%d/%d] %s", i, len(remaining), label)
+                        pipeline_status.update_progress(
+                            item_current=i,
+                            item_total=len(remaining),
+                            item_unit="references",
+                            current_item_name=label,
+                            detail=f"Checking ({i}/{len(remaining)}): {pipeline_status.short_text(raw_label, 52)}",
+                        )
+                        outcome = _fetch_single_reference(
                             key,
                             ref,
                             paper_index=paper_index,
-                            existing_rec=dict(downloaded[key]) if isinstance(downloaded.get(key), dict) else None,
+                            existing_rec=downloaded.get(key) if isinstance(downloaded.get(key), dict) else None,
                             is_upgradable_abstract=(key in upgradable_abstracts),
                             limiter=limiter,
                         )
-                        in_flight[fut] = key
+                        _apply_outcome(i, outcome)
+                        if i % 5 == 0 or i == len(remaining):
+                            _checkpoint(downloaded, failed)
+                else:
+                    max_workers = min(effective_workers, len(remaining))
+                    logger.info("Fetching %d references concurrently with %d workers.", len(remaining), max_workers)
+                    completed = 0
+                    active_job_id = getattr(pipeline_status._local, "current_job_id", None)
 
-                    while in_flight:
-                        done_futs = []
-                        for fut in as_completed(list(in_flight.keys())):
-                            done_futs.append(fut)
-                            break
-                        for fut in done_futs:
-                            in_flight.pop(fut, None)
-                            completed += 1
-                            outcome = fut.result()
-                            _apply_outcome(completed, outcome)
-                            if completed % 5 == 0 or completed == len(remaining):
-                                _checkpoint(downloaded, failed)
+                    def _run_fetch_in_ctx(*args, **kwargs):
+                        ctx = (
+                            pipeline_status.job_status_context(active_job_id)
+                            if active_job_id
+                            else contextlib.nullcontext()
+                        )
+                        with ctx:
+                            return _fetch_single_reference(*args, **kwargs)
 
+                    # Submit in bounded waves so cancellation stops pending work promptly
+                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                        in_flight: dict = {}
+                        next_idx = 0
+                        wave_limit = max_workers * 2
+
+                        while next_idx < len(remaining) and len(in_flight) < wave_limit:
                             if pipeline_status.is_cancel_requested():
-                                for pending in list(in_flight.keys()):
-                                    pending.cancel()
-                                in_flight.clear()
-                                logger.info("Fetch cancelled by user via UI at paper %d/%d", completed, len(remaining))
-                                pipeline_status.add_event(f"⏹️ Fetch stopped by user ({len(downloaded)} downloaded)")
                                 break
+                            key, ref = remaining[next_idx]
+                            next_idx += 1
+                            label = (ref.get("title") or ref.get("raw_reference") or key)[:70]
+                            logger.info("[%d/%d] %s", next_idx, len(remaining), label)
+                            fut = executor.submit(
+                                _run_fetch_in_ctx,
+                                key,
+                                ref,
+                                paper_index=paper_index,
+                                existing_rec=dict(downloaded[key]) if isinstance(downloaded.get(key), dict) else None,
+                                is_upgradable_abstract=(key in upgradable_abstracts),
+                                limiter=limiter,
+                            )
+                            in_flight[fut] = key
 
-                            while next_idx < len(remaining) and len(in_flight) < wave_limit:
+                        while in_flight:
+                            done_futs = []
+                            for fut in as_completed(list(in_flight.keys())):
+                                done_futs.append(fut)
+                                break
+                            for fut in done_futs:
+                                in_flight.pop(fut, None)
+                                completed += 1
+                                outcome = fut.result()
+                                _apply_outcome(completed, outcome)
+                                if completed % 5 == 0 or completed == len(remaining):
+                                    _checkpoint(downloaded, failed)
+
                                 if pipeline_status.is_cancel_requested():
+                                    for pending in list(in_flight.keys()):
+                                        pending.cancel()
+                                    in_flight.clear()
+                                    logger.info("Fetch cancelled by user via UI at paper %d/%d", completed, len(remaining))
+                                    scoped_dl_now = sum(1 for k in unique if k in downloaded)
+                                    pipeline_status.add_event(f"⏹️ Fetch stopped by user ({scoped_dl_now} available)")
                                     break
-                                key, ref = remaining[next_idx]
-                                next_idx += 1
-                                label = (ref.get("title") or ref.get("raw_reference") or key)[:70]
-                                logger.info("[%d/%d] %s", next_idx, len(remaining), label)
-                                nfut = executor.submit(
-                                    _run_fetch_in_ctx,
-                                    key,
-                                    ref,
-                                    paper_index=paper_index,
-                                    existing_rec=dict(downloaded[key]) if isinstance(downloaded.get(key), dict) else None,
-                                    is_upgradable_abstract=(key in upgradable_abstracts),
-                                    limiter=limiter,
-                                )
-                                in_flight[nfut] = key
 
-            _checkpoint(downloaded, failed)
+                                while next_idx < len(remaining) and len(in_flight) < wave_limit:
+                                    if pipeline_status.is_cancel_requested():
+                                        break
+                                    key, ref = remaining[next_idx]
+                                    next_idx += 1
+                                    label = (ref.get("title") or ref.get("raw_reference") or key)[:70]
+                                    logger.info("[%d/%d] %s", next_idx, len(remaining), label)
+                                    nfut = executor.submit(
+                                        _run_fetch_in_ctx,
+                                        key,
+                                        ref,
+                                        paper_index=paper_index,
+                                        existing_rec=dict(downloaded[key]) if isinstance(downloaded.get(key), dict) else None,
+                                        is_upgradable_abstract=(key in upgradable_abstracts),
+                                        limiter=limiter,
+                                    )
+                                    in_flight[nfut] = key
+            finally:
+                _checkpoint(downloaded, failed)
 
             try:
                 run_sweep()
@@ -1692,19 +1782,49 @@ def fetch_papers(
                 logger.info("Fetch aborted early due to user stop request.")
                 return set(unique.keys())
 
-            manual = [r for r in failed.values() if r.get("doi")]
+            manual = [r for k, r in failed.items() if k in unique and isinstance(r, dict) and r.get("doi")]
+            scoped_downloaded = sum(1 for k in unique if k in downloaded)
+            scoped_unavailable = sum(1 for k in unique if k in failed and k not in downloaded)
+            scoped_fulltext = sum(
+                1
+                for k in unique
+                if isinstance(downloaded.get(k), dict)
+                and downloaded[k].get("evidence_tier") != "abstract_only"
+            )
+            scoped_abstract = max(0, scoped_downloaded - scoped_fulltext)
+            breakdown_parts = []
+            if run_counts["new_fulltext"] and (already_in_library_count or scoped_abstract):
+                breakdown_parts.append(f"{pipeline_status.pluralize(run_counts['new_fulltext'], 'new PDF')}")
+            elif scoped_fulltext and scoped_abstract:
+                breakdown_parts.append(f"{pipeline_status.pluralize(scoped_fulltext, 'full-text PDF')}")
+            if scoped_abstract:
+                breakdown_parts.append(f"{pipeline_status.pluralize(scoped_abstract, 'abstract')}")
+            if already_in_library_count:
+                breakdown_parts.append(f"{already_in_library_count} reused from library")
+            breakdown_suffix = f" ({', '.join(breakdown_parts)})" if breakdown_parts else ""
+
             pipeline_status.add_event(
-                f"🌐 Fetch complete: {len(downloaded)} downloaded, {len(failed)} unavailable"
+                f"🌐 Fetch complete: {scoped_downloaded} downloaded, {scoped_unavailable} unavailable{breakdown_suffix}"
             )
             pipeline_status.update_progress(
                 item_current=len(remaining),
                 item_total=len(remaining),
-                detail=f"Fetch complete: {len(downloaded)} downloaded, {len(failed)} unavailable",
+                item_unit="references",
+                current_item_name="",
+                substage="",
+                detail=f"Fetch complete: {scoped_downloaded} available{breakdown_suffix}, {scoped_unavailable} unavailable",
+            )
+            pipeline_status.complete_workflow_step(
+                "fetch",
+                summary=f"{scoped_downloaded}/{len(unique)} available"
+                + (f" ({scoped_unavailable} paywalled)" if scoped_unavailable else ""),
             )
             logger.info(
-                "Done. %d downloaded, %d unavailable (%d have a DOI and can be fetched by hand).",
+                "Done. %d/%d available for this run (%d global downloaded), %d unavailable (%d have a DOI and can be fetched by hand).",
+                scoped_downloaded,
+                len(unique),
                 len(downloaded),
-                len(failed),
+                scoped_unavailable,
                 len(manual),
             )
             return set(unique.keys())

@@ -118,7 +118,7 @@ def render_transfer_tab():
             "Target Problem or Bottleneck",
             key="transfer_query_input",
             placeholder="e.g. recovering continuous parameters from noisy spectra",
-            help="Describe the physical problem, bottleneck, or mathematical challenge.",
+            help="Describe the scientific, clinical, engineering, or mathematical bottleneck.",
         )
         source_topic = st.text_input(
             "Source Discipline or Second Topic to Bridge From (optional)",

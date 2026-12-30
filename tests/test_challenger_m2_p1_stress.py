@@ -507,7 +507,11 @@ class TestBoundedConcurrencyStress(unittest.TestCase):
              patch.object(retrieve, "paper_notes", side_effect=mock_paper_notes), \
              patch.object(retrieve, "synthesise", return_value="Final consolidated synthesis."):
 
-            res = retrieve.research_answer("What are the bounds on superconducting gap?", mode="map_reduce")
+            res = retrieve.research_answer(
+                "What are the bounds on superconducting gap?",
+                mode="map_reduce",
+                backend="openai",
+            )
 
         # 1. Concurrency verified
         self.assertGreater(len(active_threads), 1, "retrieve.paper_notes did not run concurrently!")

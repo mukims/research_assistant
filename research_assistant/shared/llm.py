@@ -344,8 +344,9 @@ def _ollama_chat(
 
     # Copied, not mutated: callers pass a module-level config dict.
     opts = dict(options) if options is not None else {}
-    opt_think = opts.pop("think", None)
-    eff_think = think if think is not None else opt_think
+    explicit_think = opts.pop("think", None)
+    if think is not None:
+        explicit_think = think
     opts.setdefault("num_ctx", 4096)
     if opts.get("num_thread", 0) > 2:
         logger.warning("Clamping excessive num_thread %d to CPU-safe bound (1)", opts["num_thread"])
@@ -354,8 +355,8 @@ def _ollama_chat(
         opts["temperature"] = temperature
 
     kwargs: dict[str, Any] = {"model": model, "messages": messages, "stream": False, "options": opts}
-    if eff_think is not None:
-        kwargs["think"] = eff_think
+    if explicit_think is not None:
+        kwargs["think"] = bool(explicit_think)
     if schema is not None:
         if BaseModel is not None and isinstance(schema, type) and issubclass(schema, BaseModel):
             kwargs["format"] = schema.model_json_schema() if hasattr(schema, "model_json_schema") else schema.schema()
@@ -392,7 +393,32 @@ def _ollama_chat(
 
 def _b64_data_url(path):
     import base64
+    import io
     import mimetypes
+
+    # Vertex Gemma 4 MaaS rejects grayscale PNGs (including RGB-mode PNGs where R==G==B on every pixel).
+    try:
+        from PIL import Image
+        import numpy as np
+
+        with Image.open(path) as im:
+            rgb = im.convert("RGB") if im.mode != "RGB" else im
+            arr = np.asarray(rgb).copy()
+            pure_gray_rgb = bool(
+                arr.ndim == 3
+                and arr.shape[2] == 3
+                and arr.size > 0
+                and np.array_equal(arr[:, :, 0], arr[:, :, 1])
+                and np.array_equal(arr[:, :, 0], arr[:, :, 2])
+            )
+            if im.mode != "RGB" or pure_gray_rgb:
+                if pure_gray_rgb:
+                    arr[0, 0, 2] = np.uint8(int(arr[0, 0, 2]) ^ 1)
+                buf = io.BytesIO()
+                Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
+                return f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode()}"
+    except Exception:
+        pass
 
     mime = mimetypes.guess_type(path)[0] or "image/png"
     with open(path, "rb") as fh:
@@ -776,6 +802,69 @@ class _GemmaEmbeddings:
         return data["embeddings"][0]
 
 
+class _OllamaDenseEmbeddings:
+    """High-context dense text embedder (e.g. bge-m3, 1024-d, 8192-token context) via Ollama /api/embed."""
+
+    def __init__(self, model: str, num_ctx: int = 8192, num_thread: int | None = None):
+        self._model = model
+        self._num_ctx = int(num_ctx)
+        self._num_thread = None if num_thread is None else max(0, int(num_thread))
+
+    def _options(self) -> dict[str, int]:
+        from research_assistant import config
+
+        opts: dict[str, int] = {"num_ctx": self._num_ctx}
+        nt = (
+            self._num_thread
+            if self._num_thread is not None
+            else int(getattr(config, "EMBED_NUM_THREADS", 0) or 0)
+        )
+        if nt > 0:
+            opts["num_thread"] = nt
+        return opts
+
+    def _post(self, inputs: list[str]) -> dict:
+        import requests
+
+        resp = requests.post(
+            f"{_ollama_host()}/api/embed",
+            json={
+                "model": self._model,
+                "input": inputs,
+                "truncate": True,
+                "options": self._options(),
+            },
+            timeout=600,
+        )
+        if resp.status_code != 200:
+            error_msg = resp.text.strip()
+            raise RuntimeError(f"Ollama /api/embed error {resp.status_code}: {error_msg}")
+        return resp.json()
+
+    def embed_documents(self, texts):
+        items = list(texts)
+        if not items:
+            return []
+        return self._post(items)["embeddings"]
+
+    def embed_query(self, text):
+        return self._post([text])["embeddings"][0]
+
+    def build_id(self):
+        """Short digest of the local model build, or None when Ollama is unreachable."""
+        import requests
+
+        try:
+            tags = requests.get(f"{_ollama_host()}/api/tags", timeout=5).json()
+        except Exception:  # noqa: BLE001
+            return None
+        for entry in tags.get("models", []):
+            name = entry.get("name", "")
+            if name == self._model or name.startswith(self._model + ":"):
+                return (entry.get("digest") or "")[:12] or None
+        return None
+
+
 _embeddings_singleton = None
 # (embeddings object, width) keyed by id(); the object is kept so its id is never reused.
 _dim_cache: dict = {}
@@ -816,6 +905,9 @@ def get_embeddings(model=None):
             elif EMBED_BACKEND == "ollama" and model.startswith("embeddinggemma"):
                 logger.info("Embeddings: %s (text and images) via Ollama", model)
                 instance = _GemmaEmbeddings(model)
+            elif EMBED_BACKEND == "ollama" and model.startswith("bge-m3"):
+                logger.info("Embeddings: %s (1024-d dense text, 8192 ctx) via Ollama", model)
+                instance = _OllamaDenseEmbeddings(model, num_ctx=8192)
             elif EMBED_BACKEND == "ollama":
                 from langchain_ollama import OllamaEmbeddings
 

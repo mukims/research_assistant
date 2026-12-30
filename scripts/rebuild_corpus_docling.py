@@ -47,7 +47,7 @@ from research_assistant.shared.db import (
     embedder_record,
     open_store,
 )
-from research_assistant.shared.docling_extract import extract_docling, needs_ocr
+from research_assistant.shared.docling_extract import extract_docling, is_stale_formula_cache, needs_ocr
 from research_assistant.shared.ingest_v2 import process_pdf_v2
 from research_assistant.shared.ingestion import (
     pdf_key,
@@ -308,6 +308,11 @@ def main():
     parser.add_argument("--skip-summaries", action="store_true", help="Skip pre-seeding summaries")
     parser.add_argument("--skip-abstracts", action="store_true", help="Skip ingesting abstract_only records")
     parser.add_argument("--no-ocr", action="store_true", help="Disable OCR to prevent memory spikes on scanned PDFs")
+    parser.add_argument(
+        "--refresh-stale-formulas",
+        action="store_true",
+        help="Selectively re-parse and re-index only PDFs whose cached Docling JSON has unenriched blank formulas",
+    )
     args = parser.parse_args()
 
     if args.no_ocr:
@@ -367,6 +372,9 @@ def main():
             logger.error("The following keys are not in kept keys: %s", unknown)
             sys.exit(1)
         candidates = {k: p for k, p in candidates.items() if k in target_keys}
+    elif args.refresh_stale_formulas:
+        candidates = {k: p for k, p in candidates.items() if is_stale_formula_cache(p)}
+        logger.info("Found %d PDFs with stale unenriched formula caches to refresh.", len(candidates))
     elif not args.force:
         already_ingested = manifest.load()
         candidates = {k: p for k, p in candidates.items() if k not in already_ingested}

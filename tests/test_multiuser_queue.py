@@ -19,7 +19,17 @@ from tests.app_harness import HAVE_STREAMLIT
 
 
 def _run_app_test(at):
-    """Run an AppTest and restore sys.modules['__main__'] so spawn tests stay clean."""
+    """Run an AppTest with clean singleton DG form state and restore sys.modules['__main__']."""
+    try:
+        from streamlit.delta_generator_singletons import context_dg_stack, get_dg_singleton_instance
+
+        inst = get_dg_singleton_instance()
+        for dg in (getattr(inst, "main_dg", None), getattr(inst, "sidebar_dg", None), getattr(inst, "event_dg", None)):
+            if dg is not None and hasattr(dg, "_form_data"):
+                dg._form_data = None
+        context_dg_stack.set((inst.main_dg,))
+    except Exception:
+        pass
     main = sys.modules["__main__"]
     try:
         at.run()

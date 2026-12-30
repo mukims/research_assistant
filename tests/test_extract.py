@@ -121,7 +121,8 @@ class TestPyMuPDFFallback(unittest.TestCase):
                 return [(0, 0, 1, 1, b, i, 0) for i, b in enumerate(self._blocks)]
 
         class _Doc(list):
-            pass
+            def close(self):
+                pass
 
         fitz = types.ModuleType("fitz")
         fitz.open = lambda path: _Doc(_Page(p) for p in pages)

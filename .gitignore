@@ -48,3 +48,16 @@ notimportant/
 
 # Local implementation plans (kept on disk, not in the repo)
 docs/superpowers/plans/
+
+# ARC Hub for ICT proposal drafts and research: private, never push to the public repo
+arc_hub_ict_tool_evaluations/
+
+# Private pitch materials, standalone audit/RAG reports, and local scratch files
+pitch_deck/
+MARVIN_COMPREHENSIVE_REPORT.md
+MARVIN_STATUS_REPORT.md
+RAG_ISSUES.md
+RAG_PERFORMANCE_REPORT.md
+.licenses/
+rerun_7papers.log
+research_assistant/shared/test.ipynb

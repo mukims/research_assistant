@@ -22,6 +22,8 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from research_assistant.config import DATA_DIR, LLM_MODEL, TASK_OLLAMA_OPTIONS, LANCEDB_PATH
+from research_assistant.shared import pipeline_status
+from research_assistant.shared.atomic import atomic_write_json
 from research_assistant.shared.log import get_logger
 from research_assistant.tasks.harness import generate_task_test_script, run_task_test_script
 from research_assistant.tasks.models import (
@@ -277,6 +279,7 @@ class TaskRunner:
         model: Optional[str] = None,
         backend: Optional[str] = None,
         on_task_update: Optional[Callable[[Task, TaskStatus], None]] = None,
+        resume: bool = True,
     ):
         self.graph = graph
         self.workspace_dir = os.path.abspath(workspace_dir)
@@ -284,6 +287,7 @@ class TaskRunner:
         self.model = model or LLM_MODEL
         self.backend = backend
         self.on_task_update = on_task_update
+        self.resume = resume
 
         # Storage Invariant Guardrail: Never point workspace to persistent DATA_DIR or LANCEDB_PATH
         abs_vdb = os.path.abspath(LANCEDB_PATH)
@@ -302,13 +306,113 @@ class TaskRunner:
 
         os.makedirs(self.workspace_dir, exist_ok=True)
 
-    def execute(self) -> ExecutionReport:
+    def _checkpoint_path(self) -> str:
+        return os.path.join(self.workspace_dir, ".task_checkpoint.json")
+
+    def _load_workspace_checkpoint(self) -> Dict[str, Dict[str, Any]]:
+        """Load task completion state from workspace `.task_checkpoint.json` or `plan.json`."""
+        for cand_name in (".task_checkpoint.json", "plan.json"):
+            cand_path = os.path.join(self.workspace_dir, cand_name)
+            if not os.path.exists(cand_path):
+                continue
+            try:
+                with open(cand_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if not isinstance(data, dict):
+                    continue
+                if data.get("paper_id") and self.graph.paper_id and data.get("paper_id") != self.graph.paper_id:
+                    continue
+                tasks_raw = data.get("tasks")
+                if isinstance(tasks_raw, dict):
+                    return {
+                        str(tid): t
+                        for tid, t in tasks_raw.items()
+                        if isinstance(t, dict)
+                    }
+                if isinstance(tasks_raw, list):
+                    return {
+                        str(t["task_id"]): t
+                        for t in tasks_raw
+                        if isinstance(t, dict) and t.get("task_id")
+                    }
+            except Exception as exc:
+                logger.debug("Could not load task checkpoint %s: %s", cand_path, exc)
+        return {}
+
+    def _persist_graph_checkpoint(self) -> None:
+        """Atomically persist current TaskGraph state after each task completes."""
+        try:
+            payload = self.graph.to_dict()
+            atomic_write_json(self._checkpoint_path(), payload)
+            plan_path = os.path.join(self.workspace_dir, "plan.json")
+            if os.path.exists(plan_path):
+                atomic_write_json(plan_path, payload)
+        except Exception as exc:
+            logger.debug("Could not persist task graph checkpoint: %s", exc)
+
+    def _try_resume_task(
+        self, task: Task, saved_tasks: Dict[str, Dict[str, Any]]
+    ) -> Optional[TaskExecutionResult]:
+        """Return a cached TaskExecutionResult if *task* already completed with verified outputs."""
+        saved_entry = saved_tasks.get(task.task_id) or {}
+        is_completed = (
+            task.status == TaskStatus.COMPLETED
+            or saved_entry.get("status") == TaskStatus.COMPLETED.value
+        )
+        if not is_completed:
+            return None
+
+        saved_meta = dict(saved_entry.get("metadata") or {})
+        if isinstance(task.metadata, dict):
+            saved_meta.update(task.metadata)
+        expected_hashes = saved_meta.get("artifact_hashes")
+        if not isinstance(expected_hashes, dict):
+            expected_hashes = {}
+
+        if not task.outputs and not saved_meta.get("completed_at") and task.status != TaskStatus.COMPLETED:
+            return None
+
+        current_hashes: Dict[str, str] = {}
+        for out in task.outputs:
+            out_path = os.path.join(self.workspace_dir, out)
+            if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+                return None
+            actual_hash = _compute_sha256(out_path)
+            if out in expected_hashes and expected_hashes[out] and expected_hashes[out] != actual_hash:
+                return None
+            current_hashes[out] = actual_hash
+
+        task.status = TaskStatus.COMPLETED
+        if isinstance(task.metadata, dict):
+            task.metadata["artifact_hashes"] = current_hashes
+        logger.info("Resuming task %s from verified workspace artifacts.", task.task_id)
+        return TaskExecutionResult(
+            task_id=task.task_id,
+            status=TaskStatus.COMPLETED,
+            duration_seconds=float(saved_meta.get("duration_seconds", 0.0) or 0.0),
+            output_artifacts=list(task.outputs),
+            artifact_hashes=current_hashes,
+            logs="[RUNNER] Resumed completed task from verified workspace checkpoint.",
+        )
+
+    def execute(self, resume: Optional[bool] = None) -> ExecutionReport:
         """
         Executes the task graph wave by wave and returns an ExecutionReport.
         """
         validation_errors = self.graph.validate()
         if validation_errors:
             raise ValueError(f"Cannot execute invalid TaskGraph: {', '.join(validation_errors)}")
+
+        use_resume = self.resume if resume is None else bool(resume)
+        if not use_resume:
+            try:
+                if os.path.exists(self._checkpoint_path()):
+                    os.unlink(self._checkpoint_path())
+            except OSError:
+                pass
+            saved_tasks: Dict[str, Dict[str, Any]] = {}
+        else:
+            saved_tasks = self._load_workspace_checkpoint()
 
         started_at = datetime.now(timezone.utc).isoformat()
         results: Dict[str, TaskExecutionResult] = {}
@@ -324,6 +428,12 @@ class TaskRunner:
 
             for task in wave_tasks:
                 tid = task.task_id
+
+                if pipeline_status.is_cancel_requested():
+                    self._persist_graph_checkpoint()
+                    if pipeline_status.is_timed_out_requested():
+                        raise pipeline_status.PipelineTimeoutError(f"Task graph timed out before {tid}")
+                    raise pipeline_status.PipelineCancelledError(f"Task graph cancelled before {tid}")
 
                 # Check upstream dependencies
                 upstream_failed = any(
@@ -341,12 +451,28 @@ class TaskRunner:
                         duration_seconds=0.0,
                         error_message="Upstream dependency failed or blocked",
                     )
+                    self._persist_graph_checkpoint()
                     continue
+
+                if use_resume:
+                    resumed_res = self._try_resume_task(task, saved_tasks)
+                    if resumed_res is not None:
+                        results[tid] = resumed_res
+                        if self.on_task_update:
+                            self.on_task_update(task, TaskStatus.COMPLETED)
+                        continue
 
                 # Execute task
                 res = self._execute_task(task)
                 results[tid] = res
                 task.status = res.status
+                if isinstance(task.metadata, dict):
+                    if res.artifact_hashes:
+                        task.metadata["artifact_hashes"] = dict(res.artifact_hashes)
+                    task.metadata["duration_seconds"] = round(res.duration_seconds, 3)
+                    if res.status == TaskStatus.COMPLETED:
+                        task.metadata["completed_at"] = datetime.now(timezone.utc).isoformat()
+                self._persist_graph_checkpoint()
                 if self.on_task_update:
                     self.on_task_update(task, res.status)
 

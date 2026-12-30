@@ -60,30 +60,53 @@ def format_context(results: list[dict], max_chars: int) -> tuple[str, list[dict]
     parts: list[str] = []
     sources: list[dict[str, Any]] = []
     total = 0
+    seen_doc_pieces: dict[Any, set[str]] = {}
 
     for r in results:
         m = r.get("metadata") or {}
         key = f"S{len(sources) + 1}"
+        doc = m.get("document")
         citation = m.get("citation_source") or "Unknown"
         page = m.get("page_first", m.get("page", "?"))
         section = m.get("section") or "text"
         raw_text = r.get("text", "")
-        block = f"[{key}] {citation} — p.{page}, {section}\n{raw_text}"
-        
+        primary_text = r.get("formatted_text") if "formatted_text" in r else raw_text
+        cb = str(r.get("context_before") or "").strip()
+        ca = str(r.get("context_after") or "").strip()
+
+        if cb or ca:
+            doc_seen = seen_doc_pieces.setdefault(doc, set())
+            pieces = [p for p in (cb, primary_text, ca) if p and p not in doc_seen]
+            if not pieces and primary_text:
+                pieces = [primary_text]
+            for p in pieces:
+                doc_seen.add(p)
+            body_text = "\n".join(pieces)
+        else:
+            if primary_text:
+                seen_doc_pieces.setdefault(doc, set()).add(primary_text)
+            body_text = primary_text
+
+        block = f"[{key}] {citation} — p.{page}, {section}\n{body_text}"
+
         if parts and total + len(block) + 2 > max_chars:
             break
-        block = block[:max_chars]
+        if len(block) > max_chars:
+            header_prefix = f"[{key}] {citation} — p.{page}, {section}\n"
+            block = block[:max_chars]
+            body_text = block[len(header_prefix):] if block.startswith(header_prefix) else body_text[:max_chars]
         parts.append(block)
         total += len(block) + 2
         sources.append({
             "key": key,
-            "document": m.get("document"),
+            "document": doc,
             "citation": citation,
             "page": page,
             "section": m.get("section"),
             "chunk_index": r.get("chunk_index"),
             "rrf_score": r.get("rrf_score"),
             "text": raw_text[:400] if raw_text else "",
+            "delivered_text": body_text,
             "cited": False,
         })
     return "\n\n".join(parts), sources

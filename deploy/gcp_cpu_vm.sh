@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Provision and manage a scheduled GCE CPU VM running Marvin with Vertex AI Gemma 4 26B MaaS
-# and local CPU embeddinggemma-2 (LanceDB Index v3), behind Caddy automatic HTTPS.
+# and local CPU bge-m3 (LanceDB Index v5), behind Caddy automatic HTTPS.
 
 set -euo pipefail
 
@@ -367,6 +367,6 @@ if [[ "${DUCKDNS_SUB}" != "${DOMAIN}" ]]; then
   echo "  curl -fsS \"https://www.duckdns.org/update?domains=${DUCKDNS_SUB}&token=<YOUR_TOKEN>&ip=${EXT_IP}\""
   echo ""
 fi
-echo "Copy your local Index v3 corpus to the persistent disk:"
+echo "Copy your local corpus to the persistent disk:"
 echo "  gcloud compute scp --recurse data/ ${VM_NAME}:/mnt/disks/data/marvin/ --zone=${ZONE} --project=${PROJECT_ID}"
 echo "=================================================================="

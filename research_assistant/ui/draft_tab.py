@@ -13,24 +13,93 @@ from research_assistant.ui.common import _get_resources_mtime, get_cached_search
 from research_assistant.ui.jobs import _handle_job_state
 
 
-def _run_cite(draft_path: str, out_path: str, search_resources) -> dict:
+def _run_cite(
+    draft_path: str,
+    out_path: str,
+    search_resources,
+    *,
+    source_tex_path: str | None = None,
+    source_docx_path: str | None = None,
+) -> dict:
     """Job runner: cite the draft. Runs in a job thread (see shared/run_jobs.py),
     so it must never touch Streamlit; the session resolves *search_resources*
     first because the cache that holds them is a Streamlit one."""
     from research_assistant.agents import agent5_batch_citer
+    from research_assistant.shared import pipeline_status
 
-    written = agent5_batch_citer.run_batch_citer(draft_path, out_path, search_resources=search_resources)
-    return {"written": written}
+    pipeline_status.set_status(
+        active=True,
+        stage="respond",
+        stage_label="Cite draft sentences",
+        current_step=1,
+        total_steps=1,
+        item_unit="sentences",
+        substage="Scanning draft sentences",
+        detail="Grounding draft sentences against shared library…",
+        workflow_steps=[
+            {"key": "respond", "step": 1, "label": "Cite draft sentences", "state": "active", "summary": ""}
+        ],
+        reset_log=True,
+    )
+    pipeline_status.add_event("🚀 Started grounding and citing draft against shared library")
+    try:
+        citer_kwargs: dict = {"search_resources": search_resources}
+        if source_tex_path:
+            citer_kwargs["source_tex_path"] = source_tex_path
+        if source_docx_path:
+            citer_kwargs["source_docx_path"] = source_docx_path
+        written = agent5_batch_citer.run_batch_citer(
+            draft_path,
+            out_path,
+            **citer_kwargs,
+        )
+        if written and not pipeline_status.is_cancel_requested():
+            pipeline_status.add_event("✅ Draft citing complete")
+            pipeline_status.complete_workflow_step("respond", summary="Draft cited")
+        return {"written": written}
+    finally:
+        pipeline_status.set_status(active=False, stage="idle", stage_label="Idle", detail="Draft citing complete")
 
 
-def _run_verify(written: str) -> dict:
+def _run_verify(written: str, bib_path: str | None = None) -> dict:
     """Job runner: judge every citation in a cited draft. No Streamlit (job thread).
     The draft's path rides along so a session that was not there when the run
     started can file the result under the right draft."""
-    return {"verification": verify_draft(written), "written": written}
+    from research_assistant.shared import pipeline_status
+
+    pipeline_status.set_status(
+        active=True,
+        stage="respond",
+        stage_label="Verify draft citations",
+        current_step=1,
+        total_steps=1,
+        item_unit="citations",
+        substage="Extracting cited claims from draft",
+        detail="Verifying inserted citations against primary passages…",
+        workflow_steps=[
+            {"key": "respond", "step": 1, "label": "Verify draft citations", "state": "active", "summary": ""}
+        ],
+        reset_log=True,
+    )
+    pipeline_status.add_event("🚀 Started verifying cited draft against primary passages")
+    try:
+        ver_res = verify_draft(written, bib_path=bib_path) if bib_path else verify_draft(written)
+        if not pipeline_status.is_cancel_requested():
+            pipeline_status.add_event("✅ Draft citation verification complete")
+            pipeline_status.complete_workflow_step("respond", summary="Verification complete")
+        return {"verification": ver_res, "written": written}
+    finally:
+        pipeline_status.set_status(active=False, stage="idle", stage_label="Idle", detail="Draft verification complete")
 
 
-def _start_draft_job(kind: Literal["cite", "verify"], text_or_path: str) -> str | None:
+def _start_draft_job(
+    kind: Literal["cite", "verify"],
+    text_or_path: str,
+    *,
+    raw_upload_name: str | None = None,
+    raw_upload_bytes: bytes | None = None,
+    bib_bytes: bytes | None = None,
+) -> str | None:
     """Start citing a draft (*text_or_path* is its text) or verifying a cited
     one (*text_or_path* is the cited draft's path) as a server-side job and
     remember it in the URL, so a refresh finds the run again.
@@ -44,6 +113,10 @@ def _start_draft_job(kind: Literal["cite", "verify"], text_or_path: str) -> str 
     user_slug, user_display = get_current_user()
     owner_for_id = "" if user_slug == "local" else user_slug
     draft_path = None
+    out_path = None
+    source_tex_path = None
+    source_docx_path = None
+    staged_bib_path = None
     if kind == "cite":
         try:
             cached_res = get_cached_search_resources(_get_resources_mtime())
@@ -59,19 +132,43 @@ def _start_draft_job(kind: Literal["cite", "verify"], text_or_path: str) -> str 
             fh.write(text_or_path)
             draft_path = fh.name
         out_path = sidecar_path(draft_path, "_cited.txt")
+        low_up = (raw_upload_name or "").lower()
+        if raw_upload_bytes and low_up.endswith(".tex"):
+            source_tex_path = sidecar_path(draft_path, "_orig.tex")
+            with open(source_tex_path, "wb") as tfh:
+                tfh.write(raw_upload_bytes)
+        elif raw_upload_bytes and low_up.endswith(".docx"):
+            source_docx_path = sidecar_path(draft_path, "_orig.docx")
+            with open(source_docx_path, "wb") as dfh:
+                dfh.write(raw_upload_bytes)
+        if bib_bytes:
+            staged_bib_path = sidecar_path(out_path, ".bib")
+            with open(staged_bib_path, "wb") as bfh:
+                bfh.write(bib_bytes)
         job_id = run_jobs.job_id_for(f"draft-cite:{draft_path}", owner=owner_for_id)
         label = "Citing the draft"
 
         def runner():
-            return _run_cite(draft_path, out_path, cached_res)
+            return _run_cite(
+                draft_path,
+                out_path,
+                cached_res,
+                source_tex_path=source_tex_path,
+                source_docx_path=source_docx_path,
+            )
     else:
+        cand_bib = sidecar_path(text_or_path, ".bib")
+        if os.path.isfile(cand_bib):
+            staged_bib_path = cand_bib
         job_id = run_jobs.job_id_for(f"draft-verify:{text_or_path}", owner=owner_for_id)
         label = "Verifying citations"
 
         def runner():
-            return _run_verify(text_or_path)
+            return _run_verify(text_or_path, bib_path=staged_bib_path)
 
     metadata = {"kind": kind, "label": label, "draft_path": draft_path or text_or_path}
+    if out_path:
+        metadata["out_path"] = out_path
     try:
         run_jobs.start_job(
             job_id,
@@ -154,8 +251,8 @@ def render_draft_tab(chunks):
     """Tab: cite and verify a whole draft. `chunks` is the corpus size shown in the sidebar."""
     st.subheader("Cite and verify a draft")
     st.caption(
-        "Upload a draft (.txt, .md or .tex) or paste text below. Existing \\cite keys are preserved, "
-        "factual claims are grounded against your shared library, and inserted citations can be verified."
+        "Upload a draft (.txt, .md, .tex, or .docx) or paste text below. Compilable LaTeX (.tex) and Word (.docx) "
+        "layouts are preserved on export, and an optional .bib file resolves pre-existing \\cite keys during verification."
     )
     if chunks == 0:
         st.info("No corpus yet — add papers in **Audit paper**, **Explore topic**, or **Library** first.")
@@ -165,20 +262,35 @@ def render_draft_tab(chunks):
     if _handle_job_state("draft"):
         return
 
-    uploaded = st.file_uploader("Draft (.txt, .md, .tex)", type=["txt", "md", "tex"], key="batch_upload")
+    up_c1, up_c2 = st.columns([2, 1])
+    with up_c1:
+        uploaded = st.file_uploader("Draft (.txt, .md, .tex, .docx)", type=["txt", "md", "tex", "docx"], key="batch_upload")
+    with up_c2:
+        uploaded_bib = st.file_uploader("Companion .bib (optional)", type=["bib"], key="batch_upload_bib")
     pasted = st.text_area("…or paste it here", height=200, key="batch_paste")
     run_batch = st.button("Cite the draft", type="primary", disabled=chunks == 0)
 
     if run_batch:
+        raw_up_name = None
+        raw_up_bytes = None
+        bib_up_bytes = uploaded_bib.read() if uploaded_bib else None
         try:
             if uploaded:
-                text = read_draft(uploaded.name, uploaded.read())
+                raw_up_name = uploaded.name
+                raw_up_bytes = uploaded.read()
+                text = read_draft(raw_up_name, raw_up_bytes)
             else:
                 text = read_draft("pasted.txt", pasted.encode("utf-8"))
         except DraftInputError as exc:
             st.error(str(exc))
         else:
-            if _start_draft_job("cite", text):
+            if _start_draft_job(
+                "cite",
+                text,
+                raw_upload_name=raw_up_name,
+                raw_upload_bytes=raw_up_bytes,
+                bib_bytes=bib_up_bytes,
+            ):
                 st.rerun()
 
     written = st.session_state.get("batch_result")
@@ -193,8 +305,49 @@ def render_draft_tab(chunks):
             cited = fh.read()
         st.markdown("###### Cited draft")
         st.text_area("Result", cited, height=260, key="batch_out")
-        st.download_button("Download cited draft", cited,
-                           file_name=os.path.basename(written))
+
+        cited_tex_path = sidecar_path(written, "_cited.tex")
+        cited_docx_path = sidecar_path(written, "_cited.docx")
+        bib_out_path = sidecar_path(written, "_citations.bib")
+        dl_cols = st.columns(4)
+        dl_cols[0].download_button(
+            "Download cited text",
+            cited,
+            file_name=os.path.basename(written),
+            key=f"dl_cited_txt_{os.path.basename(written)}",
+        )
+        col_i = 1
+        if os.path.isfile(cited_tex_path):
+            with open(cited_tex_path, "r", encoding="utf-8") as tfh:
+                dl_cols[col_i].download_button(
+                    "Download cited .tex",
+                    tfh.read(),
+                    file_name="cited_manuscript.tex",
+                    mime="application/x-tex",
+                    key=f"dl_cited_tex_{os.path.basename(written)}",
+                )
+            col_i += 1
+        if os.path.isfile(cited_docx_path):
+            with open(cited_docx_path, "rb") as dfh:
+                dl_cols[col_i].download_button(
+                    "Download cited .docx",
+                    dfh.read(),
+                    file_name="cited_manuscript.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    key=f"dl_cited_docx_{os.path.basename(written)}",
+                )
+            col_i += 1
+        if os.path.isfile(bib_out_path):
+            with open(bib_out_path, "r", encoding="utf-8") as bfh:
+                bib_txt = bfh.read()
+            if bib_txt.strip():
+                dl_cols[min(col_i, 3)].download_button(
+                    "Download BibTeX (.bib)",
+                    bib_txt,
+                    file_name="citations.bib",
+                    mime="application/x-bibtex",
+                    key=f"dl_cited_bib_{os.path.basename(written)}",
+                )
 
         mapping_path = sidecar_path(written, "_citations.json")
         if os.path.exists(mapping_path):

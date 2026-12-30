@@ -468,6 +468,48 @@ class TestExpandNeighbours(unittest.TestCase):
         # Should have cross_encoder_score or keep original items
         self.assertTrue("text" in reranked[0])
 
+    def test_rerank_does_not_let_conclusion_summary_displace_top_rrf_consensus(self):
+        from research_assistant.shared.search import rerank_candidates
+        claim = "Sidewall graphene ribbons recrystallization causes increased width compared with sidewall width."
+        candidates = [
+            {
+                "chunk_index": 29,
+                "text": "The increased width compared with the sidewall width is caused by recrystallization of vertical steps.",
+                "rrf_score": 0.03279,
+                "metadata": {"document": "p.pdf", "section": "introduction", "discourse_role": "framing"},
+            },
+            {
+                "chunk_index": 39,
+                "text": "In this work, we have investigated sidewall graphene ribbons recrystallization width.",
+                "rrf_score": 0.03080,
+                "metadata": {"document": "p.pdf", "section": "conclusion", "discourse_role": "synthesis"},
+            },
+        ]
+        ranked = rerank_candidates(claim, candidates, top_k=2, claim_text=claim)
+        self.assertEqual(ranked[0]["chunk_index"], 29)
+
+    def test_unnumbered_quantitative_table_supplement_rescues_matching_table(self):
+        from research_assistant.judgement.evidence import supplement_referenced_artifacts
+        texts = [
+            "We measure carrier mobility across samples.",
+            "Table: Sample B achieves mobility of 145 cm2/Vs at 300 K.",
+        ]
+        metas = [
+            {"document": "p.pdf", "section": "results", "stored_form": "text_chunk", "seq": 0},
+            {"document": "p.pdf", "section": "table", "stored_form": "table", "seq": 1},
+        ]
+        hits = [{"chunk_index": 0, "text": texts[0], "metadata": metas[0]}]
+        out = supplement_referenced_artifacts(
+            hits,
+            "Sample B achieves carrier mobility of 145 cm2/Vs at 300 K.",
+            "p.pdf",
+            None,
+            texts,
+            metas,
+        )
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[1]["chunk_index"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

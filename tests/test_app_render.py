@@ -182,7 +182,7 @@ class TestJobResolution(unittest.TestCase):
 
     def test_start_audit_job_registers_and_clears_stale_state(self):
         import time
-        from unittest.mock import patch
+        from unittest.mock import ANY, patch
         import streamlit as st
         st.session_state["audit_result"] = {"stale": True}
         st.session_state["build_result"] = {"stale": True}
@@ -199,7 +199,7 @@ class TestJobResolution(unittest.TestCase):
             while job.state == "running" and time.time() < deadline:
                 time.sleep(0.01)
             self.assertEqual(job.state, "done")
-            mock_audit.assert_called_once_with("p.pdf", force=True, skip_if_cached=False)
+            mock_audit.assert_called_once_with("p.pdf", force=True, skip_if_cached=False, on_progress_snapshot=ANY)
             self.assertEqual(job.result.get("answer"), "saved")
             self.assertEqual(job.result.get("citation_audit"), {"totals": {"total": 1}, "results": []})
 

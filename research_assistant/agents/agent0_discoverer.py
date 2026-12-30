@@ -348,6 +348,10 @@ def _parse_openalex_works(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+OPENALEX_MAX_RETRY_WAIT_SECONDS = 5.0
+OPENALEX_QUOTA_ABORT_THRESHOLD_SECONDS = 15.0
+
+
 def _search_openalex(query, limit, retries=3):
     def _fetch(q_str: str) -> list[dict[str, Any]]:
         params = {"search": q_str, "per_page": limit}
@@ -367,11 +371,35 @@ def _search_openalex(query, limit, retries=3):
                 raise RuntimeError(f"OpenAlex request failed: {redact_api_key(str(exc))}") from None
             if res.status_code == 429:
                 body_txt = (getattr(res, "text", "") or "")[:300]
-                if "plan upgrade required" in body_txt.lower():
+                body_low = body_txt.lower()
+                if "plan upgrade required" in body_low:
                     raise RuntimeError("OpenAlex returned HTTP 429 (Plan upgrade required)")
+                raw_hdr = (getattr(res, "headers", None) or {}).get("Retry-After")
+                raw_wait: Optional[float] = None
+                if raw_hdr is not None:
+                    try:
+                        raw_wait = float(raw_hdr)
+                    except (ValueError, TypeError):
+                        raw_wait = None
+                if (
+                    (raw_wait is not None and raw_wait > OPENALEX_QUOTA_ABORT_THRESHOLD_SECONDS)
+                    or "daily" in body_low
+                    or "insufficient" in body_low
+                    or "quota" in body_low
+                ):
+                    wait_desc = f"{int(raw_wait)}s" if raw_wait is not None else "quota exhausted"
+                    logger.warning(
+                        "OpenAlex quota/rate limit reached (Retry-After=%s); skipping OpenAlex immediately without sleeping.",
+                        wait_desc,
+                    )
+                    raise RuntimeError(
+                        f"OpenAlex HTTP 429 daily quota/rate limit reached (Retry-After={wait_desc})"
+                    )
                 if attempt < retries - 1:
-                    wait = float(res.headers.get("Retry-After", 2 ** (attempt + 1)))
-                    logger.warning("OpenAlex rate limited; retrying in %.0fs…", wait)
+                    fallback_wait = float(2 ** (attempt + 1))
+                    eff_raw = raw_wait if raw_wait is not None else fallback_wait
+                    wait = min(OPENALEX_MAX_RETRY_WAIT_SECONDS, max(0.0, eff_raw))
+                    logger.warning("OpenAlex rate limited; retrying in %.1fs…", wait)
                     time.sleep(wait)
                     continue
             try:
@@ -986,8 +1014,9 @@ def formulate_context(query: str) -> dict[str, Any]:
 
     try:
         pipeline_status.update_progress(
-            detail="Formulating scientific context profile...",
-            current_item_name=clean_query[:50],
+            substage="Analyzing research topic",
+            detail="Identifying scientific domain and search queries…",
+            current_item_name=pipeline_status.short_text(clean_query, 60),
         )
     except Exception:
         pass
@@ -1007,8 +1036,9 @@ def formulate_context(query: str) -> dict[str, Any]:
         parsed = json.loads(json_text)
         profile = _sanitize_and_merge_context(parsed, fallback)
         try:
+            paper_type_lbl = str(profile.get("ideal_paper_type") or "research").replace("_", " ")
             pipeline_status.add_event(
-                f"🧠 Context formulated: {profile['primary_domain']} | Type: {profile['ideal_paper_type']}"
+                f"🧠 Topic profile: {profile['primary_domain']} (target: {paper_type_lbl})"
             )
         except Exception:
             pass
@@ -1020,7 +1050,7 @@ def formulate_context(query: str) -> dict[str, Any]:
         )
         try:
             pipeline_status.add_event(
-                f"🧠 Context formulated (fallback): {fallback['primary_domain']}"
+                f"🧠 Topic profile (keyword fallback): {fallback['primary_domain']}"
             )
         except Exception:
             pass
@@ -1325,7 +1355,8 @@ def _multi_facet_anchor(context_profile: dict[str, Any], max_words: int = 4) -> 
 def _fallback_query_iter2(context_profile: dict[str, Any]) -> str:
     subtopics = [str(s) for s in (context_profile.get("subtopics") or []) if s and str(s).strip()]
     syn_list = _flatten_synonyms(context_profile.get("synonyms"))
-    domain = str(context_profile.get("primary_domain") or "physics").strip() or "physics"
+    core_p = str(context_profile.get("core_problem") or context_profile.get("initial_query") or "").strip()
+    domain = str(context_profile.get("primary_domain") or core_p or "scientific research").strip() or "scientific research"
     facet_anchor = _multi_facet_anchor(context_profile, max_words=3)
     if facet_anchor and syn_list:
         cand = f"{facet_anchor} {syn_list[0]}"
@@ -1341,7 +1372,7 @@ def _fallback_query_iter2(context_profile: dict[str, Any]) -> str:
     if cleaned:
         return cleaned
     clean = re.sub(r"[^\w\s\-]", " ", cand)
-    return " ".join(clean.split()[:5]) or "physics review"
+    return " ".join(clean.split()[:5]) or "scientific literature review"
 
 
 def _fallback_query_iter3(context_profile: dict[str, Any]) -> str:
@@ -1483,7 +1514,11 @@ def _is_http_429_error(exc: Exception) -> bool:
     if getattr(resp, "status_code", None) == 429:
         return True
     msg = str(exc).lower()
-    return "429" in msg and ("too many requests" in msg or "rate limit" in msg)
+    if "http 429" in msg:
+        return True
+    return "429" in msg and any(
+        tok in msg for tok in ("too many requests", "rate limit", "quota", "plan upgrade")
+    )
 
 
 def iterative_search(
@@ -1501,6 +1536,13 @@ def iterative_search(
     # stall every subsequent iteration while keeping test runs fully isolated.
     rate_limit_counts: dict[str, int] = {}
     rate_limited_providers: set[str] = set()
+    notified_rate_limited: set[str] = set()
+    _PROVIDER_DISPLAY = {
+        "openalex": "OpenAlex",
+        "semanticscholar": "Semantic Scholar",
+        "arxiv": "arXiv",
+        "europepmc": "Europe PMC",
+    }
 
     def _call_provider(
         pname: str,
@@ -1524,7 +1566,9 @@ def iterative_search(
             pipeline_status.update_progress(
                 item_current=iter_idx,
                 item_total=3,
-                detail=f"Search Iteration {iter_idx}/3: '{query[:40]}'",
+                item_unit="search passes",
+                substage=f"Literature search pass {iter_idx} of 3",
+                detail=f"Searching academic catalogs (pass {iter_idx}/3): “{pipeline_status.short_text(query, 50)}”",
             )
         except Exception:
             pass
@@ -1593,20 +1637,43 @@ def iterative_search(
                 }
                 if _is_http_429_error(exc):
                     rate_limit_counts[pname] = rate_limit_counts.get(pname, 0) + 1
-                    # Trip immediately for keyless Semantic Scholar; after 2 hits for others
-                    if (pname == "semanticscholar" and not S2_API_KEY) or rate_limit_counts[pname] >= 2:
+                    err_low = err_str.lower()
+                    is_hard_quota = "quota" in err_low or "plan upgrade" in err_low
+                    # Trip immediately on quota exhaustion or keyless OpenAlex / Semantic Scholar; after 2 hits otherwise
+                    if (
+                        is_hard_quota
+                        or (pname == "semanticscholar" and not S2_API_KEY)
+                        or (pname == "openalex" and not OPENALEX_API_KEY)
+                        or rate_limit_counts[pname] >= 2
+                    ):
                         rate_limited_providers.add(pname)
                         logger.info(
                             "Provider %s hit HTTP 429; skipping it for remaining search iterations in this run.",
                             pname,
                         )
+                        if pname not in notified_rate_limited:
+                            notified_rate_limited.add(pname)
+                            prov_lbl = _PROVIDER_DISPLAY.get(pname, pname)
+                            rem_lbls = [
+                                _PROVIDER_DISPLAY.get(p, p)
+                                for p in active_providers
+                                if p not in rate_limited_providers
+                            ]
+                            via_part = f"; continuing via {', '.join(rem_lbls)}" if rem_lbls else ""
+                            try:
+                                pipeline_status.add_event(
+                                    f"ℹ️ {prov_lbl} rate/quota limit reached{via_part}"
+                                )
+                            except Exception:
+                                pass
 
         pool_after = len(pool.to_list())
         new_unique = pool_after - pool_before
 
         try:
             pipeline_status.add_event(
-                f"🔍 Iteration {iter_idx}/3: '{query[:40]}' ({new_unique} new candidates)"
+                f"🔍 Search pass {iter_idx}/3: “{pipeline_status.short_text(query, 46)}” "
+                f"(+{pipeline_status.pluralize(new_unique, 'new candidate')})"
             )
         except Exception:
             pass
@@ -2032,8 +2099,8 @@ def _heuristic_score_candidate(cand: dict[str, Any], context_profile: dict[str, 
     is_survey = any(kw in title for kw in survey_kws)
     is_empirical = any(kw in title for kw in empirical_kws)
     raw_archetype = 1.0 if is_survey else (0.75 if is_empirical else 0.0)
-    if len(pillars) >= 2 and not all_facets_present:
-        # Single-facet surveys (e.g. a pure ML survey on a physics+ML query) do not get a survey boost
+    if (bool(raw_pillars) and len(pillars) >= 2 and not all_facets_present) or s_overlap <= 0.0:
+        # Single-facet surveys (e.g. a pure ML survey on an explicit multi-facet query) do not get a survey boost
         s_survey = 0.0
     else:
         s_survey = raw_archetype * (0.25 + 0.75 * s_overlap)
@@ -2310,8 +2377,9 @@ def download_seeds_cascade(
         cand["download_status"] = f"failed: {reason}"
         logger.warning("Candidate #%d [%s] download failed (%s). Cascading...", rank_idx, key, reason)
         try:
+            cand_lbl = pipeline_status.short_text(cand.get("title") or key, 45)
             pipeline_status.add_event(
-                f"⚠️ Candidate #{rank_idx} ({cand.get('title', key)[:35]}) download failed ({reason}). Cascading to next candidate..."
+                f"⚠️ Candidate #{rank_idx} ({cand_lbl}) download failed ({pipeline_status.short_text(reason, 40)}); trying next candidate…"
             )
         except Exception:
             pass
@@ -2353,6 +2421,13 @@ def find_and_fetch_seed(query, force=False, limit=SEARCH_LIMIT, on_progress=None
             pass
         return None, None, None
 
+    try:
+        pipeline_status.update_progress(
+            substage="Ranking open-access candidates",
+            detail=f"Scoring {pipeline_status.pluralize(len(oa_candidates), 'open-access candidate')} for relevance…",
+        )
+    except Exception:
+        pass
     ranked = evaluate_candidates(oa_candidates, context_profile)
     cand, key, dest = download_seed_cascade(ranked, force=force)
     return cand, key, dest
@@ -2506,6 +2581,13 @@ def discover_from_file(
     if isinstance(file_input, (str, os.PathLike)):
         file_path = str(file_input)
         if not os.path.exists(file_path):
+            base_candidate = os.path.basename(file_path)
+            for sub in ("", "processed", "failed"):
+                alt = os.path.join(RAW_DIR, sub, base_candidate) if sub else os.path.join(RAW_DIR, base_candidate)
+                if os.path.isfile(alt):
+                    file_path = alt
+                    break
+        if not os.path.exists(file_path):
             logger.error("Seed file does not exist: %s", file_path)
             return None
         filename = filename or os.path.basename(file_path)
@@ -2629,8 +2711,9 @@ def _discover_core(
     logger.info("Searching for: %s", clean_query)
     try:
         pipeline_status.update_progress(
-            detail="Initiating adaptive literature discovery...",
-            current_item_name=clean_query[:50],
+            substage="Starting literature discovery",
+            detail="Searching arXiv, OpenAlex, and Semantic Scholar…",
+            current_item_name=pipeline_status.short_text(clean_query, 60),
         )
     except Exception:
         pass
@@ -2664,6 +2747,13 @@ def _discover_core(
             pass
         return []
 
+    try:
+        pipeline_status.update_progress(
+            substage="Ranking open-access candidates",
+            detail=f"Scoring {pipeline_status.pluralize(len(oa_candidates), 'open-access candidate')} for relevance…",
+        )
+    except Exception:
+        pass
     ranked = evaluate_candidates(oa_candidates, context_profile)
     if on_progress:
         try:
@@ -2747,8 +2837,9 @@ def _discover_core(
     try:
         score_val = cand.get("score", 0.0)
         extra_note = f" (+{len(downloaded_seeds) - 1} more)" if len(downloaded_seeds) > 1 else ""
+        sel_title = pipeline_status.short_text(cand.get("title") or key, 52)
         pipeline_status.add_event(
-            f"🏆 Selected seed paper: '{cand.get('title', key)[:40]}' (score: {score_val}){extra_note}"
+            f"🏆 Selected seed paper: “{sel_title}” (relevance score: {score_val}){extra_note}"
         )
     except Exception:
         pass

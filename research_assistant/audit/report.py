@@ -137,7 +137,10 @@ def explain_verdict_steps(item: dict) -> list[tuple[str, str]]:
 
     span = item.get("supporting_span")
     if span and item.get("span_verified") is not False:
-        steps.append(("Verbatim in the cited paper", f"\u201c{span}\u201d"))
+        if item.get("evidence_provenance") == "figure_vlm":
+            steps.append(("Figure-derived (VLM) visual readout", f"\u201c{span}\u201d"))
+        else:
+            steps.append(("Verbatim in the cited paper", f"\u201c{span}\u201d"))
 
     if judgement == "Supports":
         return steps
@@ -561,14 +564,25 @@ def generate_seed_audit_markdown(report: dict, seed_title: str | None = None) ->
         judged = item.get("outcome") == "judged"
         out_lines = [f"### Citation {index}: {ref_num} {ref_title}{ref_year}", ""]
         if judged:
+            prov_badge = (
+                " · **Provenance:** `🖼️ Figure-derived (VLM)`"
+                if item.get("evidence_provenance") == "figure_vlm"
+                else ""
+            )
             out_lines.append(
                 f"- **Verdict:** `{badge}` · **Confidence:** `{item.get('confidence')}` · "
-                f"**Evidence Sufficiency:** `{item.get('evidence_sufficiency')}`"
+                f"**Evidence Sufficiency:** `{item.get('evidence_sufficiency')}`{prov_badge}"
             )
         else:
             out_lines.append(f"- **Status:** `{badge}` — *{item.get('reliability_explanation') or explain_rubric_verdict(item)}*")
         if judged and rel_line:
             out_lines.append(rel_line)
+        if judged and item.get("secondhand_sources"):
+            from research_assistant.audit.secondhand import format_secondhand_trace
+
+            sh_md = format_secondhand_trace(item.get("secondhand_sources"), markdown_links=True)
+            if sh_md:
+                out_lines.append(f"- 🔗 **Secondhand Attribution Trace:** {sh_md}")
         if src_line:
             out_lines.append(src_line)
         role = item.get("role"); section = item.get("section_heading") or item.get("section")

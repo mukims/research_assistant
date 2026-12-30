@@ -67,7 +67,13 @@ from research_assistant.shared.chat_context import (
 from research_assistant.shared.db import load_search_resources
 from research_assistant.shared.llm import chat, chat_stream
 from research_assistant.shared.log import get_logger
-from research_assistant.shared.search import hybrid_search
+from research_assistant.shared.search import (
+    expand_neighbours,
+    format_chunk_for_context,
+    hybrid_search,
+    rerank_candidates,
+    supplement_intra_doc_lexical_hits,
+)
 
 logger = get_logger("agent7")
 
@@ -155,6 +161,13 @@ class ResearchChat:
             num_ctx = CHAT_OLLAMA_OPTIONS["num_ctx"]
         return num_ctx
 
+    def _effective_context_max_chars(self) -> int:
+        """Scale context budget safely on large hosted windows while honouring explicit overrides and 4k Ollama."""
+        win = self._window_tokens()
+        if CHAT_CONTEXT_MAX_CHARS != 7000 or win < 16384:
+            return CHAT_CONTEXT_MAX_CHARS
+        return min(22000, max(CHAT_CONTEXT_MAX_CHARS, (win // 5) * 4))
+
     def _llm_kwargs(self, *, temperature: float) -> dict[str, Any]:
         kw: dict[str, Any] = {
             "model": getattr(self, "model", CHAT_MODEL),
@@ -207,7 +220,14 @@ class ResearchChat:
         global_hits = cap_per_document(global_hits, CHAT_PER_DOC_CAP)[: self.top_k]
 
         focus_hits = []
+        has_live_corpus = (self.collection is not None) or bool(self.texts)
         if self.focus_documents and CHAT_FOCUS_TOP_K > 0:
+            focus_docs = set(self.focus_documents)
+            focus_fetch_k = (
+                max(CHAT_FOCUS_TOP_K, min(8, len(focus_docs) * max(2, CHAT_FOCUS_TOP_K)))
+                if has_live_corpus
+                else CHAT_FOCUS_TOP_K
+            )
             try:
                 focus_hits = hybrid_search(
                     query,
@@ -215,14 +235,49 @@ class ResearchChat:
                     self.bm25,
                     self.texts,
                     self.metadatas,
-                    top_k=CHAT_FOCUS_TOP_K,
-                    doc_filter=set(self.focus_documents),
+                    top_k=focus_fetch_k,
+                    doc_filter=focus_docs,
                     exclude_types=EXCLUDED_FROM_EVIDENCE,
                 )
+                if has_live_corpus and focus_hits:
+                    focus_hits = supplement_intra_doc_lexical_hits(
+                        [query],
+                        focus_docs,
+                        self.collection,
+                        self.texts,
+                        self.metadatas,
+                        focus_hits,
+                        exclude_types=EXCLUDED_FROM_EVIDENCE,
+                        max_extra=2,
+                    )
+                    focus_hits = rerank_candidates(
+                        query,
+                        focus_hits,
+                        top_k=focus_fetch_k,
+                        claim_text=query,
+                        neighbour_window=0,
+                    )
+                    focus_hits = cap_per_document(focus_hits, max(1, CHAT_FOCUS_TOP_K))[
+                        : max(CHAT_FOCUS_TOP_K, min(4, len(focus_docs) * 2))
+                    ]
             except Exception as exc:
                 logger.warning("Focus search failed (%s) — using global hits only.", exc)
                 focus_hits = []
-        return merge_results(focus_hits, global_hits)
+
+        merged = merge_results(focus_hits, global_hits)
+        if merged and has_live_corpus:
+            merged = expand_neighbours(
+                merged,
+                self.texts,
+                self.metadatas,
+                window=1,
+            )
+        for item in merged:
+            item["formatted_text"] = format_chunk_for_context(
+                item.get("text", ""),
+                item.get("metadata"),
+            )
+        return merged
 
     # ── Window budget ────────────────────────────────────────────────────
 
@@ -292,7 +347,7 @@ class ResearchChat:
         self.last_query = query
 
         results = self._search(query)
-        context, sources = format_context(results, CHAT_CONTEXT_MAX_CHARS)
+        context, sources = format_context(results, self._effective_context_max_chars())
         if context:
             user_content = CHAT_TURN_USER.format(question=user_message, context=context)
         else:

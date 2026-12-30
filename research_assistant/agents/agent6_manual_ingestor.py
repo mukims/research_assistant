@@ -1,11 +1,12 @@
 """
 Agent 6 — Manual PDF Ingestor (agent6_manual_ingestor.py)
 
-Monitors the `pulled_pdfs/` directory for manually dropped PDF files.
-When a new PDF is detected, it processes the file directly through the full
-multimodal ingestion pipeline (Detectron2 layout detection → gemma4 VLM figure
-description → ChromaDB + BM25 indexing) without requiring a citation string from
-downloaded.json.
+Monitors the `pulled_pdfs/` directory (or scans an arbitrary folder/file) for
+manually supplied documents. When new files are detected, it processes them
+through the shared Universal Extractor / Docling multimodal ingestion pipeline
+(layout-aware chunking, figure cropping, optional EasyOCR / Vision LLM OCR, and
+LanceDB + embedded Tantivy FTS indexing) without requiring an entry in
+`downloaded.json`.
 
 This is the companion to Agent 3 for cases where Agent 2 could not automatically
 find and download a paper (e.g., paywalled papers that you have downloaded manually).

@@ -18,14 +18,15 @@ This system builds and searches an evidence-grounded academic literature library
 
 | Tab | Purpose | Primary Input | Key Deliverables |
 |---|---|---|---|
-| **Tab 1: Citation auditor** | Upload a published paper, fetch open-access references, and audit whether citations support the claims | One PDF to audit; one or more PDFs, or a ZIP archive, to add to the library | In-text citation audit, 5 metric tiles, missing paywall upload cards, per-claim evidence viewer, synthesis across collection |
-| **Tab 2: Cite a draft** | Batch-cite and rigorously audit an entire academic manuscript draft | Draft (`.txt`, `.md`, `.tex` or pasted) | Fully cited draft, BibTeX mapping, sentence-by-sentence citation report, Agent 8 verification audit with 5 metric tiles |
-| **Tab 3: Research idea** | Discover literature from an idea, download open-access papers, and synthesize established findings & gaps | Topic query or arXiv/PDF link | Discovered seed paper, per-paper reading notes, structured 3-part synthesis, key evidence passages |
-| **Tab 4: Research chat** | Conversational research studio grounded in your local library | Plain-English research questions | Token-by-token streaming answers, 5 analytical lenses, keyed sources `[S#]`, clickable follow-up chips, persistent scratchpad |
-| **Tab 5: Corpus library** | Bulk ingest local files, scan directories, and inspect database state | Folder path, ZIP archive, or list of DOIs/arXiv IDs | Direct batch ingestion into LanceDB & BM25, EasyOCR/Vision LLM processing for scanned papers, and interactive corpus inspector |
-| **Tab 6 (Labs): Agent task planner (experimental)** | Deconstruct scientific papers into dependency DAGs for autonomous AI agents | Paper PDF, TEI XML, or plain text | Dependency DAG flowchart, topological wave schedule, Antigravity agent specs, replication scorecard |
-| **Tab 6 (Labs): Technique transfer (experimental)** | Discover and adapt methods from other scientific fields to solve target bottlenecks | Problem statement or computational bottleneck | Candidate technique cards, role-by-role analogy mappings, identifiability analysis, critic debate, prior-art verification, and Markdown reports |
-| **Tab 7: How to use** | Interactive documentation, architecture guide, and FAQ | None | This user guide rendered live inside the application |
+| **Tab 1: Audit paper** | Audit in-text citations in a manuscript against cited primary sources, or batch-add papers to the library | Manuscript (`.pdf`, `.docx`, `.tex`, `.bib`, `.md`, `.txt`, `.zip`) or **Quick check** pasted prose + references | Phase-1 (`<10s`) catalog/retraction triage, plain-English takeaways, side-by-side statement vs. cited-passage cards, dual-provenance VLM figure crops, secondhand source trace, paywall upload cards, optional synthesis |
+| **Tab 2: Cite draft** | Non-destructively insert verified `\cite{}` attributions into a draft and audit every citation | Draft (`.txt`, `.md`, `.tex`, `.docx`, or pasted) + optional companion `.bib` | Cited draft (zero prose rewriting), compilable round-trip **`_cited.tex`**, **`_cited.docx`**, and **`_citations.bib`**, sentence report, and Agent 8 verification of inserted + pre-existing `.bib`/`\bibitem` keys |
+| **Tab 3: Explore topic** | Synthesize existing library literature or discover & ingest new open-access papers from a topic | Topic query, uploaded seed PDF, or arXiv/PDF link | 3-iteration discovered seed paper(s), snowballed OA references, per-paper reading notes, `[P#]`-checked 3-part synthesis, BibTeX/Markdown export, 1-click Research Chat handoff |
+| **Tab 4: Research chat** | Multi-turn conversational research studio grounded in your local library | Plain-English research questions | Token-by-token streaming answers, 5 analytical lenses, keyed sources `[S#]`, pronoun condensation, focus retention, clickable follow-up chips, persistent scratchpad |
+| **Tab 5: Library** | Browse/search the corpus, upload across 12 formats, scan directories, or resolve DOIs/URLs | Files across 12 formats (`.pdf`, scans, `.docx`, `.html`, `.tex`, `.md`, `.txt`), `.zip`, folder path, or DOIs/arXiv IDs | Direct batch ingestion into LanceDB & Tantivy FTS via Universal Extractor, per-page hybrid 2-column OCR (`easyocr` / `vlm`), and interactive `PaperIndex` explorer |
+| **Tab 6: Performance** | Inspect live tool telemetry, latency percentiles, error rates, and benchmark health | Time-window filter (`1h`, `24h`, `7d`, `All time`) | Live `tool_metrics.jsonl` KPIs (`Calls`, `Success %`, `P50`, `P95`), per-category/tool tables, corpus download rates, and latest Auditor & Index-v5 RAG evaluation scorecards |
+| **Tab 7: Guide & Labs → How to use** | Interactive documentation, workflow walkthroughs, and FAQ | None | This user guide rendered live inside the application |
+| **Tab 7: Guide & Labs → Agent task planner (experimental)** | Deconstruct scientific papers into 6-phase dependency DAGs for coding agents | Paper PDF, library selection, TEI XML, or plain-text methods | Dependency DAG flowchart, topological wave schedule, `MacroCritic` + `MicroCritic` (0–100) scorecard, Antigravity agent specs, `DRY_RUN_VALIDATED` or autonomous replication scorecard |
+| **Tab 7: Guide & Labs → Technique transfer (experimental)** | Discover and adapt methods from external scientific fields to solve target bottlenecks | Problem statement / bottleneck (+ optional source discipline & live OA scouting) | Operator-matched technique cards, role-by-role analogy mappings, identifiability analysis, critic/rebuttal debate, OpenAlex + arXiv prior-art check, and Markdown/JSON dossiers |
 
 ---
 
@@ -34,21 +35,22 @@ This system builds and searches an evidence-grounded academic literature library
 The left sidebar provides persistent visibility and control over background operations and system resources:
 
 ### 1. Real-Time Telemetry & Progress
-- **Status Indicator**: Shows `⚡ Pipeline Active` during execution or `🟢 Pipeline: Idle` when ready.
-- **Stage Progression**: Tracks the active pipeline stage (Step 1: Discovery → Step 2: Seed Ingest → Step 3: Reference Extraction → Step 4: PDF Fetching → Step 5: Reference Ingestion & Synthesis).
-- **Active Item & Progress Bar**: Displays the specific paper being downloaded, parsed, or summarized, with elapsed runtime.
-- **Live Event Log**: Expandable rolling log showing the last 15 system events (e.g. `✅ Downloaded 14 reference PDFs`, `✓ Ingested 18 papers into index v3`).
+- **Status Indicator**: Shows active personal/queued runs during execution or `🟢 Ready for a new run` when idle.
+- **Workflow-Aware Stage Checklist**: Renders a sequential stage roadmap tailored to the active workflow (e.g., for manuscript audits: *1. Prepare manuscript* → *2. Extract bibliography & check catalog* → *3. Retrieve cited papers* → *4. Read & index new references* → *5. Verify in-text citations*; for topic exploration: 6 sequential stages separating *Read & summarize referenced papers* from *Synthesize related-work answer*), marking each finished stage with its outcome summary.
+- **Unit-Accurate Progress & Sub-Stage Context**: Shows elapsed runtime, plain-English active sub-task (e.g. *Checking bibliography against Crossref & OpenAlex*, *Building semantic search vectors*, *Verifying claims against primary source passages*), human-readable paper titles, and accurate progress units (`references`, `papers`, `chunks`, `summaries`, `citations`, `sentences`, `search passes`).
+- **Timestamped Pipeline Activity Log**: Chronological `HH:MM:SS` milestone log expanded automatically on the active run card (and collapsible in the sidebar), reporting run-scoped reference availability, catalog checks, indexing summaries, and live citation-verdict tallies without mid-word truncations.
 
 ### 2. Cooperative Pipeline Cancellation
 - **"⏹️ Stop Pipeline" Button**: Appears in the sidebar and at the top of active tabs whenever a background job is running.
 - **Persistent Job Cancellation Ledger**: Cancellation requests are atomically synchronized across `data/pipeline_status.json` and `data/jobs/<job_id>/status.json`. Flags persist across progress ticks without being overwritten, cleanly halting worker execution loops.
 - **Safe Item-Boundary Abort**: Cancellation is checked between discrete items (between individual PDF downloads, PDF parsings, summary calls, and graph nodes). It **never** aborts mid-write or inside an in-flight LLM call, ensuring LanceDB Arrow tables and Tantivy FTS index files are never corrupted.
 
-### 3. Corpus & System Metrics
+### 3. Multi-User Sessions, Corpus & System Metrics
+- **Named Researcher Sessions & Fair Job Lanes**: When `APP_PASSWORD` is configured (local or private-cloud VM), signing in with **Your Name** + **Access Code** stores a 7-day HMAC-SHA256 browser cookie (`marvin_auth`). Active runs under **My runs** are isolated per researcher (`Switch user` logs out without aborting your server-side background jobs), scheduled fairly across two lanes (`pipeline` and `readonly`, up to 3 queued runs/user/lane) with a 30-minute stall watchdog and automatic crash/timeout resume. Toggle **Show team runs** under Recent Runs to browse colleagues' completed analyses.
 - **Corpus Counters**: Total indexed documents, total chunks, median chunk size (typically ~1,000–1,200 characters), and total figure/table captions.
-- **Storage Engine**: Serverless LanceDB zero-copy vector store (`physics_papers_v3`, `physics_summaries_v3`) with cosine metric, MVCC compaction, and embedded Tantivy FTS.
-- **Active Backend Telemetry & Live `.env` Reload**: Displays the current inference backend (e.g. Google Gemini `gemini-3.5-flash-lite` or local Ollama `gemma4:e2b`), active embeddings (`embeddinggemma-2`), and GROBID service status. Modifying `.env` or `data/.env` while the app is open automatically propagates updated API keys and contact emails (`config.refresh_dotenv()`) without a restart.
-- **GROBID Service Controls**: Includes buttons to inspect GROBID health (cached with 10s TTL), view diagnostics, or restart the container if running in Docker.
+- **Storage Engine**: Serverless LanceDB zero-copy vector store (`physics_papers_v5` / `physics_summaries_v5` on Index v5 with `bge-m3` 1024-d, or `physics_papers_v3` / `physics_summaries_v3` on local Index v3 with `embeddinggemma-2` 768-d) with cosine metric, MVCC compaction, and embedded Tantivy FTS.
+- **Active Backend Telemetry & Live `.env` Reload**: Displays the current inference backend (Vertex AI `google/gemma-4-26b-a4b-it-maas`, Google Gemini `gemini-3.5-flash-lite`, OpenAI-compatible, or local Ollama `gemma4:e2b`), active embeddings (`bge-m3` or `embeddinggemma-2`), and GROBID service status. Modifying `.env` or `data/.env` while the app is open automatically propagates updated API keys and contact emails (`config.refresh_dotenv()`) without a restart.
+- **GROBID Service Controls**: Includes buttons to inspect GROBID health (cached with 10s TTL), view diagnostics, or restart the container if running locally in Docker.
 
 ---
 
@@ -56,118 +58,89 @@ The left sidebar provides persistent visibility and control over background oper
 
 ---
 
-### Tab 1 — Citation auditor (Seed Paper Citation Auditor & Ingestion)
+### Tab 1 — Audit paper (Multi-Format Citation Auditor, Quick Check & Ingestion)
 
-Tab 1 is the dedicated engine for auditing citations in published research papers and ingesting paper collections into your local library.
+Tab 1 is the primary verification workspace for auditing citations in research manuscripts and adding documents to your library.
 
-#### 1. Input Options
-Two buttons sit under the upload form. The button you press decides what happens; the number of files only has to agree with it.
-* **Audit this paper (exactly one PDF)**:
-  1. Drag and drop a single `.pdf` research manuscript. (A `.zip` works too if it holds exactly one PDF.)
-  2. *(Optional)* Enter a **Research topic / question** to guide the final synthesis across the literature (e.g. `mechanical properties of MXene monolayers`). If left blank, the topic is automatically inferred from the paper's title.
-  3. Configure toggles (Synthesize answer, Force re-run, Enable OCR).
+#### 1. Input Modes
+Choose between **Upload manuscript** and **Quick check (paste text + references)**:
+* **Audit this paper (single manuscript in `.pdf`, `.docx`, `.tex` + optional `.bib`, `.md`, `.txt`, or single-paper `.zip`)**:
+  1. Upload your manuscript (for LaTeX drafts with external BibTeX, upload both `.tex` and `.bib` together).
+  2. *(Optional)* Enter a **Research topic / question** to guide an accompanying related-work synthesis. If left blank, the topic is inferred from the manuscript title.
+  3. Configure controls (**Synthesize answer**, **Force re-run**, **Enable OCR**, **Flag uncited claims**, and **Max citations to judge** where `0` = check all).
   4. Click **Audit this paper**.
-  5. *What happens:* The system ingests your seed paper, parses its bibliography via GROBID TEI + monotonic dynamic-programming PDF alignment (`audit/pdf_refs.py`), downloads open-access references from Unpaywall, Europe PMC, and arXiv (enriching `venue`, `citation_count`, and `is_retracted` via OpenAlex/Semantic Scholar/Crossref), indexes full text into Docling sentence windows, optionally writes a multi-paper synthesis, and executes a full scientific audit of the seed paper's in-text citations (isolating individual sub-clauses via `[THIS CITATION: ...]` in multi-reference sentences and rescuing exact numerical/formula passages via intra-document lexical search).
-  6. If you uploaded several papers, Marvin stops with *"Audit takes exactly one paper. To index several, use **Add papers to library**."*
-* **Add papers to library (one or more PDFs, or a ZIP archive)**:
-  1. Drag and drop one or several PDFs, or a `.zip` archive containing papers.
-  2. Click **Add papers to library**.
-  3. *What happens:* Direct batch ingestion with no citation audit. All papers pass two-layer pre-parse deduplication, are parsed via Docling, chunked, embedded, and added to LanceDB and the Tantivy FTS index in a single locked pass.
+  5. *What happens:* Marvin runs a `<10s` Phase-1 bibliography & retraction check against OpenAlex and Crossref (`update-to` retractions), parses claims and references (via GROBID TEI + monotonic dynamic-programming dual-bibliography alignment for PDFs, or pure-Python `.tex`/`.bib`/`.docx`/`.md` parsing in `audit/manuscript_claims.py`), downloads open-access references + Tier-2 abstracts, indexes new references into LanceDB, isolates `[THIS CITATION]` sub-clauses in multi-citation sentences, runs 3-pass intra-document retrieval + multimodal VLM figure verification under Rubric V1.6, and traces secondhand citations to their primary source (`audit/secondhand.py`).
+* **Quick check (paste text + references)**:
+  1. Select **Quick check (paste text + references)**, paste a section or paragraph containing `[1]` or `(Author, Year)` / `\cite{key}` markers alongside your reference list or BibTeX entries, and run an instant audit without creating a file first.
+* **Add papers to library (multiple files or `.zip` archive)**:
+  1. Drop multiple papers or a `.zip` archive and click **Add papers to library** for direct deduplicated LanceDB + Tantivy FTS ingestion without running a citation audit.
 
 ---
 
-#### 2. The Three Execution Toggles
+#### 2. Execution Controls
 
-| Toggle | Default | What It Does | When to Change |
+| Control | Default | What It Does | When to Change |
 |---|---|---|---|
-| **Synthesize answer** | `ON` | Generates a structured Map-Reduce synthesis of the shortlisted papers at the end of the run. | Turn `OFF` if you only want to download and index literature without generating a summary. |
-| **Force re-run** | `OFF` | Bypasses cached seed papers and re-fetches all references from scratch. | Turn `ON` if you modified pipeline parameters or want to refresh cached web downloads. |
-| **Enable OCR** | `ON` | Permits OCR on scanned papers or notes that fail the `needs_ocr()` preflight check (clean born-digital PDFs stay on fast digital parsing). | Turn `OFF` if you want to skip OCR even on image-only scans. |
+| **Synthesize answer** | `OFF` (Audit) / `ON` (Explore) | Appends a structured multi-paper related-work synthesis alongside the audit. | Turn `ON` when you want a cross-paper overview of the cited bibliography. |
+| **Force re-run** | `OFF` | Bypasses cached audit results (`AUDIT_SCHEMA_VERSION = 2`) and re-evaluates from scratch. | Turn `ON` after changing model backends or pipeline settings. |
+| **Enable OCR** | `ON` | Repairs scanned or font-corrupted pages via per-page hybrid OCR (`triage_pdf_pages`) while keeping clean digital pages on fast `PyPdfium` parsing. | Turn `OFF` only if you want to skip image-only scans completely. |
+| **Flag uncited claims** | `OFF` | Scans uncited body sentences (`detect_uncited_claims`) to flag empirical assertions that appear to need a reference. | Turn `ON` during pre-submission manuscript review. |
+| **Max citations to judge** | `100` (`0` = all) | Caps the number of prioritized claims sent to the Rubric V1.6 judge. | Set to `0` to verify every evidential citation in very long review papers. |
 
 ---
 
-#### 3. Understanding Tab 1 Audit Outputs
+#### 3. Understanding Tab 1 Editorial Audit Outputs
 
-Once execution finishes, Tab 1 displays the following sections:
+Once execution finishes, Tab 1 presents an editorial review layout designed for fast verification:
 
-##### A. The 5 Metric Tiles
-```
-┌─────────────────┬─────────────────┬───────────────────┬──────────────────────┬─────────────────────────┐
-│ Claims Checked  │   Supports 🟢   │   Partially 🟡    │ Need Review 🔴 / 🟠  │  Pending Evidence ⏳    │
-│      124        │       62        │        18         │          8           │          36             │
-└─────────────────┴─────────────────┴───────────────────┴──────────────────────┴─────────────────────────┘
-```
-- **Supports 🟢**: The cited text confirms the statement's finding, scope, and strength.
-- **Partially Supports 🟡**: The cited text confirms the core finding, but scope or certainty is overstated.
-- **Need Review 🔴 / 🟠**: The cited text contradicts the assertion (`Contradicts 🔴`) or fails to address it (`Does Not Support 🟠`).
-- **Pending Evidence (Deferred) ⏳**: Statements whose evaluation was deferred because more than 90% of the cited references in that paragraph are paywalled/missing (configurable via `CITATION_AUDIT_DEFERRED_PAYWALL_THRESHOLD`).
+##### A. Plain-English Takeaways & Catalog Triage Banner
+- **Audit Summary Banner (`summarize_audit_takeaway`)**: Plain-English summary of how many claims were checked, supported, flagged for attention, or left inconclusive due to paywalls.
+- **Bibliography Catalog & Retraction Check (`summarize_bibliography_audit`)**: Reports how many cited references matched Crossref/OpenAlex records, flags metadata discrepancies (`Minor` / `Major inconsistency`), and highlights any **⛔ Retracted** sources (automatically downgrading claims resting on retracted papers).
 
-##### B. Filter Tabs & Claim Expanders
-- **Supported Tab**: Every verified claim with its verbatim quote from the cited paper.
-- **Need Review Tab**: Every contradicted or unsupported claim with slot-by-slot breakdown and explanation.
-- **⏸ In Corpus, Not Judged Tab**: Citations whose referenced paper is in the corpus, but which could not be evaluated (for example, due to claim caps or empty retrieval).
-- **🔧 Not a Claim Tab**: Non-assertive or structural citations (such as background mentions or section pointers) that do not require factual verification.
-- **⏳ Pending Evidence (Deferred) Tab**:
-  - Missing paper cards with direct DOI links.
-  - Inline drag-and-drop PDF uploaders to supply institutional copies.
-  - **⚡ Re-run Audit with Uploaded Papers** button to re-evaluate without restarting from scratch.
-- **All Citations Tab**: Complete registry of all in-text citations found.
+##### B. Non-Overlapping Filter Buckets & Side-by-Side Comparison Cards
+Filter claims across **`Needs attention`** (contradicted, unsupported, partial scope/strength, secondhand, or uncited), **`Supported`**, **`Inconclusive`** (`Unclear` / paywalled `abstract_only`), **`Missing PDFs`**, **`Non-claims`** (software/method/section pointers), and **`All citations`**:
+- **Left Column (*Manuscript statement*)**: Your original sentence with the focal `[THIS CITATION]` sub-clause highlighted.
+- **Right Column (*Passage in cited paper*)**: The exact verbatim quote (or explicitly badged `[Author Caption]` + `[VLM Visual Readout]` with inline cropped figure/sub-panel PNGs), section & page provenance, secondhand primary-source trace (`Paper A → Paper B → Primary Source C`), and a collapsible **Rubric details** drawer showing the 3-slot (`Finding`, `Scope`, `Strength`) grades and `SourceGrade` / `ReliabilityRating`.
+- **Interactive Paywall Upload Cards**: Missing paywalled references provide direct DOI links and drag-and-drop PDF uploaders to add institutional copies to the library and re-run.
 
 ##### C. Reports & Downloads
-- Click **📥 Download Audit Report (.md)** for a formatted markdown report.
-- Click **📥 Download Audit Data (.json)** for raw JSON data.
+- Click **📥 Download Audit Report (.md)** for a formatted Markdown report or **📥 Download Audit Data (.json)** for the complete structured JSON payload.
 
 ---
 
-### Tab 2 — Cite a draft (Batch Manuscript Citer & Agent 8 Verifier)
+### Tab 2 — Cite draft (Non-Destructive Multi-Format Citer & Agent 8 Verifier)
 
-Use Tab 2 to take an un-cited or draft manuscript and execute a two-stage attribution and verification workflow.
+Use Tab 2 to attribute an uncited or partially cited draft strictly from papers in your library—without rewriting your prose—and audit every citation.
 
 ```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                              Stage 1: Batch Citation (Agent 5)                         │
-│  Upload manuscript (.txt/.md/.tex) or paste ──▶ [ Cite the draft ] ──▶ Fully cited text│
-│                                                                                        │
-│                              Stage 2: Rigorous Audit (Agent 8)                         │
-│  [ Verify citations ] ──▶ 5 Metric Tiles ──▶ Rubric V1.6 Slot Report ──▶ Download .md │
-└────────────────────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                Stage 1: Batch Citation (Agent 5)                             │
+│  Upload (.txt/.md/.tex/.docx + optional .bib) or paste ──▶ [ Cite draft ]                    │
+│  ──▶ Non-rewritten cited text + compilable _cited.tex / _cited.docx / _citations.bib         │
+│                                                                                              │
+│                                Stage 2: Rigorous Audit (Agent 8)                             │
+│  [ Verify citations ] ──▶ Side-by-side statement vs. passage cards + .md / .json reports     │
+└──────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 #### Stage 1: Automated Batch Citation (Agent 5)
-1. **Input**: Upload a `.txt`, `.md` or `.tex` file via **Draft (.txt, .md, .tex)**, or paste your manuscript into the text area.
-   - **LaTeX (`.tex`)**: only the text between `\begin{document}` and `\end{document}` is used. Comments, equations, figures and tables are dropped, section titles become paragraphs, `\emph`/`\textbf`/`\textit` are unwrapped, and any `\cite`, `\citep` or `\citet` already in the draft are kept as they are.
-   - **The output is text with `\cite` keys, not a compilable `.tex` file.** Paste the cited text back into your manuscript yourself.
+1. **Input**: Upload a `.txt`, `.md`, `.tex`, or `.docx` draft (plus an optional companion `.bib` file so pre-existing citation keys resolve cleanly), or paste text directly.
+   - **Pre-existing citations preserved**: Sentences that already carry `\cite`, `\citep`, or `\citet` tags are skipped during insertion and kept intact.
+   - **Non-destructive round-trip exports**: Unlike older versions that flattened LaTeX to plain text, Agent 5 now splices newly verified `\cite{cite_N}` tags back into your original source structure—producing downloadable, compilable **`_cited.tex`** (via `reconstruct_cited_tex`), formatted **`_cited.docx`** (preserving Word styles and tables via `reconstruct_cited_docx`), and ready-to-compile **`_citations.bib`** (`entries_to_bibtex`).
 2. **Click "Cite the draft"**:
-   - **Sentence Segmentation**: The manuscript is split into grammatical sentences (with built-in preservation of author initials like *Smith, J. et al.* and scientific abbreviations).
-   - **Citation-Need Detection**: The model evaluates each sentence to determine whether it is a factual assertion requiring citation or non-assertive prose (introductory remarks, methodologies, transitions).
-   - **Attribution**: For each sentence requiring citation, the system searches the corpus, selects the most relevant evidence, and inserts formatted tags (`\cite{cite_1}`, `\cite{cite_2}`).
+   - **Sentence Segmentation & Batched Need Check**: Splits prose into grammatical sentences and classifies citation-worthy assertions in aligned batches of 20.
+   - **Rubric-Gated Attribution (`CITATION_CITER_JUDGE=True`)**: Searches the corpus and runs Rubric V1.6 `judge()` before inserting any key—splicing `\cite{cite_N}` *only* when a passage passes `Supports` (or flagged `Partially supports`) with `span_verified=True`, and leaving unsupported sentences uncited rather than guessing.
 3. **Stage 1 Deliverables**:
-   - **Cited Draft**: Displayed in a copyable text area with **📥 Download cited draft** button. On the CLI (`--out paper.md` or `--out paper.tex`), `sidecar_path()` derives distinct sidecar filenames so `.md` and `.tex` drafts are never overwritten.
-   - **Sources Cited (`_citations.json`) & Bipartite Evidence (`_citation_evidence.json`)**: Maps each `cite_N` tag to its source and persists `(sentence_idx, cite_key)` evidence spans for deterministic replay.
-   - **Per-Sentence Decisions (`_report.md`)**: An expandable report detailing which sentences were cited, which were skipped as non-assertive, and candidate sources considered.
+   - Copyable cited text + download buttons for **Cited Markdown/Text**, **`_cited.tex`**, **`_cited.docx`**, **`_citations.bib`**, key map (`_citations.json`), bipartite `(sentence_idx, cite_key)` evidence log (`_citation_evidence.json`), and per-sentence decision log (`_report.md`).
 
 ---
 
 #### Stage 2: Verification Audit (Agent 8)
-Once a draft is cited, verify that every cited source actually backs up its assigned statement.
-
-1. **Click "Verify citations"**:
-   - Agent 8 extracts every `(claim, \cite{key})` pair, replays persisted `(sentence_idx, cite_key)` evidence when available (or re-retrieves from the cited paper while strictly excluding `figure_image` / `figure_description` entries), and enriches bibliometrics (`venue`, `citation_count`, `is_retracted`) from `downloaded.json`.
-   - Evaluates the claim against evidence using **Judgement Rubric V1.6**:
-     * **Finding Slot**: Does the source report the asserted physical effect or outcome?
-     * **Scope Slot**: Does the system, temperature, material, or condition match?
-     * **Strength Slot**: Is the claim's certainty warranted (e.g. *proves* vs *suggests*)?
-   - **Escalation Mechanism**: If the initial top-3 passage window (`CITATION_JUDGEMENT_TOP_K=3`) is insufficient or unclear, the agent automatically escalates to examine up to 6 passages (`CITATION_JUDGEMENT_ESCALATE_TOP_K=6`) before finalizing the verdict.
+1. **Click "Verify citations"** (or upload an already-cited `.tex + .bib` / `.docx` directly in **Tab 1: Audit paper**):
+   - Agent 8 replays persisted `(sentence_idx, cite_key)` evidence for newly inserted citations and resolves pre-existing author `\cite{}` keys against companion `.bib` / inline `\bibitem` entries (`resolve_bib_entries_to_corpus`), marking matched corpus papers for full Rubric V1.6 evaluation and unindexed `.bib` entries as `not_downloaded` (only keys absent from both `_citations.json` and `.bib`/`\bibitem` are marked `orphaned`).
+   - Evaluates **Finding**, **Scope**, and **Strength** (plus deterministic `[Quantitative Unit Check]` for ≥ 20% shared-unit numerical deltas), escalating across Pass 1 (`top-3`, `12,000` chars) → Pass 2 (`top-6`, `24,000` chars) → Pass 3 section-wide (`36,000` chars).
 2. **Verification Deliverables**:
-   - **The 5 Metric Tiles**:
-     * `Checked`: Total citation pairs evaluated.
-     * `Supports`: Number of fully confirmed citations.
-     * `Partially`: Number of citations where findings match but scope/certainty differs.
-     * `Need review`: Citations marked `Contradicts`, `Does not support`, or `Unclear`.
-     * `Not judged`: Unresolved items (e.g. orphaned keys, paywalled papers, retrieval failures).
-   - **Download Buttons**:
-     * **📥 Download Report (.md)**: Detailed markdown table including claim text, cited paper, verdict, confidence, verbatim quoted supporting span, and slot-by-slot reasoning.
-     * **📥 Download Data (.json)**: Complete programmatic JSON payload.
+   - Plain-English draft verification takeaway banner, side-by-side **Draft statement vs. Cited passage** cards, and downloadable **`.md`** and **`.json`** audit reports.
 
 ---
 
@@ -191,7 +164,7 @@ Use Tab 3 to explore a new research topic or hypothesis from scratch without upl
 #### Step-by-Step Instructions:
 1. **Enter your topic**: Type your research question or idea into **Research idea** (or pick a starter from **Example Research Topics**).
 2. *(Optional)* **Anchor with a Seed URL or PDF**: Paste a direct arXiv or PDF link into **Seed paper URL**, or upload a **Seed paper PDF** directly.
-3. **Configure Toggles** *(under **⚙️ Synthesis & Pipeline Controls**)*: Choose **Synthesize answer**, **Audit seed citations**, **Synthesis Depth** (`Deep (Map-Reduce notes)` or `Fast (Single-pass)`), **Force re-run**, and **Enable OCR**.
+3. **Configure Controls**: Adjust **Synthesize answer**, **Audit seed citations**, **Synthesis depth** (defaults to `Fast (Single-pass)`; switch to `Deep (Map-Reduce notes)` for per-paper note extraction), **Force re-run**, and **Enable OCR** directly on the main form.
 4. **Click "Explore Research Idea"**:
    - **Agent 0** searches arXiv, OpenAlex, and Semantic Scholar for candidate literature and downloads the seed paper.
    - **Agents 1 & 2** extract the seed's references and fetch open-access connected literature.
@@ -279,38 +252,36 @@ Use the dropdown at the top left to switch the analytical focus of the discussio
 
 ---
 
-### Tab 5 — Corpus library (Bulk Ingestion, Folder Scan & OCR)
+### Tab 5 — Library (12-Format Ingestion, Search, Folder Scan & OCR)
 
-Tab 5 bypasses web discovery to ingest your existing literature libraries directly into LanceDB and the BM25 search index.
+Tab 5 manages your local or team knowledge base directly inside LanceDB and the embedded Tantivy FTS index.
 
-#### 1. Ingestion Sources
-* **📁 Multi-File / ZIP Upload**:
-  - Drag and drop dozens of `.pdf` files or an entire `.zip` archive.
-  - Validates `%PDF-` file magic bytes, verifies file sizes (up to 500 MB total, 100 MB single file limits to prevent ZIP bombs), extracts titles/metadata, and stages them cleanly.
-* **📂 Scan Local Directory**:
-  - Point Marvin to any local directory on disk (e.g. `/Users/you/papers/`).
-  - Toggle **Recursive scanning** to index nested subdirectories.
-* **🌐 Paste DOIs / arXiv IDs / URLs**:
-  - Enter a raw list of identifiers (one per line).
-  - Checks `PaperIndex` first to reuse local copies, then resolves missing items across Unpaywall → Europe PMC → arXiv (with SSRF checks on direct URLs), downloads open-access PDFs, and embeds them into the database.
+#### 1. Library Sub-Tabs & Ingestion Sources
+* **🔎 Browse & Search**: Run hybrid semantic + BM25 queries directly across your library and filter the interactive `PaperIndex` document inventory (`ingested_v5.json` / `ingested_v3.json` joined with `PaperIndex`, `downloaded.json`, and `seed_papers.json`) by title, author, venue, DOI, or arXiv ID.
+* **📁 Upload Files (12 Universal Formats + `.zip` + DOIs/URLs)**:
+  - Drag and drop `.pdf`, `.png`, `.jpg`, `.jpeg`, `.tiff`, `.tif`, `.docx`, `.html`, `.htm`, `.md`, `.txt`, or `.tex` files, or an entire `.zip` archive (up to 500 MB total, 100 MB single-file ZIP-bomb protection).
+  - Or paste a list of DOIs, arXiv IDs, or direct PDF URLs (one per line) for SSRF-guarded open-access resolution.
+* **📂 Scan Local Directory** *(local mode only; hidden automatically in cloud multi-user mode)*:
+  - Point Marvin to any local directory on disk (e.g. `/Users/you/papers/`) with optional recursive scanning.
 
-#### 2. OCR Engine for Scanned Papers & Notes
-Historically, photocopied reprints, older journal scans, handwritten lab notes, and whiteboard photos were discarded as `scanned_or_empty`. Marvin provides built-in OCR without penalizing clean digital PDFs:
-* **Automatic Preflight (`needs_ocr`)**: Checks character density (< 50 chars/page), hybrid scan pages ($\ge 20\%$ image pages with $< 20$ chars), and font corruption ($> 5\%$ `\ufffd` chars). Clean born-digital PDFs stay on the fast `PyPdfium` digital Docling converter even when **Enable OCR** is `ON`.
-* **Engine Selection**:
-  - **Local EasyOCR** (default): Runs offline on Apple Silicon MPS, NVIDIA CUDA GPU, or CPU using bundled weights. Extracts text in natural reading order and de-hyphenates split words.
-  - **Vision LLM Mode** (`vlm`): Wired end-to-end through `ingest_v2.py` and `docling_extract.py`, routing scanned page renderings to multimodal vision models (`gemini-3.5-flash-lite` or Ollama vision) for complex formulas, handwritten annotations, or low-contrast scans.
-
-#### 3. Interactive Corpus Explorer
-* Joins `ingested_v3.json` against `PaperIndex` (including retired duplicate aliases), `downloaded.json`, and `seed_papers.json` to display resolved titles, first authors, publication venues, indexing dates, and clickable DOI/arXiv links.
-* Filter indexed documents across title, filename, author surname, venue, DOI, or arXiv ID.
-* Real-time metrics for total indexed papers, corpus chunks, index version, and embedding configuration.
+#### 2. Per-Page Hybrid OCR & Multimodal Extraction
+* **Per-Page Triage (`triage_pdf_pages`)**: Clean digital pages stay on fast `PyPdfium` parsing while scanned or font-corrupted pages inside digital/hybrid PDFs are re-OCRed automatically with adaptive two-column gutter ordering (`easyocr` offline on MPS/CUDA/CPU, or `vlm` via Vertex/Gemini/Ollama vision).
+* **Equations, Footnotes & Figures**: Preserves footnotes (`FootnoteItem`), stitches VLM-transcribed equations onto surrounding symbol definitions, and links prose paragraphs bidirectionally (`linked_seqs`) to tables and VLM-analyzed figures.
 
 ---
 
-### Tab 6 — Labs (experimental)
+### Tab 6 — Performance (Live Tool Telemetry & Evaluation Health)
 
-Labs holds two features that work but are not yet as mature as the rest. Treat what they produce as leads, not findings. It has two sub-tabs: **Agent task planner (experimental)** and **Technique transfer (experimental)**.
+Tab 6 provides read-only operational observability over `data/tool_metrics.jsonl` and corpus evaluation artifacts:
+* **Time-Window Filter**: Filter live telemetry across `Last 1 hour`, `Last 24 hours`, `Last 7 days`, or `All time`.
+* **Top KPI Banner & Category Breakdowns**: Tracks total calls, success rate, and `Avg` / `P50` / `P95` latencies across `retrieval` (`hybrid_search`, `rerank_candidates`, `research_answer`), `validation` (`citation_judge`), `ingestion` (`ingest_pdfs`), and `llm` (`llm_chat`), alongside model call shares and live verdict distributions.
+* **Pipeline & Eval Health Snapshot**: Displays OA reference download success rates, total ingested documents, Task Planner run counts, and headline accuracy/faithfulness metrics from the latest `auditor-eval.json` and `rag-eval.json` runs (plus recent error diagnostics).
+
+---
+
+### Tab 7 — Guide & Labs (`How to use` + Experimental R&D Workspaces)
+
+Tab 7 nests three sub-tabs: **How to use** (this live user guide) and two experimental **Labs** engines (**Agent task planner** and **Technique transfer**—treat what those two produce as leads, not settled findings).
 
 #### Labs: Agent task planner (experimental — Scientific Paper-to-Agent Task Decomposition)
 
@@ -424,8 +395,8 @@ The score shown beside shortlisted papers in Tab 1 is a **semantic topic relevan
 $$\text{Relevance Score} = 1.0 - \text{Cosine Distance}$$
 It measures how closely the paper's summary matches your research query. It is a retrieval metric used to select relevant papers, **not** a verification of claim truthfulness.
 
-### 2. Why are figure descriptions kept separate from verification evidence?
-In Ingestion v2, the Vision-Language Model generates natural-language descriptions of charts, diagrams, and plots. While these descriptions are helpful for conversational exploration (Tab 4) and literature reviews (Tab 1), models can occasionally misread fine axis ticks or labels. To ensure rigorous integrity, **Agent 8 strictly excludes figure descriptions from citation verification evidence**, ensuring verdicts rest only on the authors' written words.
+### 2. How are figures and plots verified without confusing AI descriptions for author prose?
+Legacy `figure_image` and v2 `figure_description` rows remain excluded from retrieval (`EXCLUDED_FROM_EVIDENCE`). In **Index v5**, `shared/figure_agent.py` performs a 2-pass agentic VLM readout (zooming individual multi-panel sub-plots when needed) and `judgement/evidence.py` enforces **Dual-Provenance Verification**: author-written caption text is labeled `[Author Caption — Figure N]` (`provenance="author_verbatim"`), whereas AI plot readouts are distinctly labeled `[VLM Visual Readout — Figure N]` (`provenance="figure_vlm"`) and paired with the actual cropped figure PNG attached to multimodal judge calls. Every audit card badges which provenance backed the verdict so visual readouts never masquerade as author-written sentences.
 
 ### 3. What should I do if a paper is paywalled?
 1. Check Tab 1's **⏳ Pending Evidence (Deferred)** tab.
@@ -469,16 +440,19 @@ pip install -e .
 # 4. Start GROBID Docker service
 docker run --rm -d --name grobid -p 8070:8070 grobid/grobid:0.8.1
 
-# 5. Set up inference models
-# Option A: Local Ollama (Default CPU)
+# 5. Set up inference & embedding models
+# Option A: Local Ollama (Default Index v3 CPU; or pull bge-m3 when CITATION_INDEX_VERSION=5)
 ollama pull gemma4:e2b
 ollama pull embeddinggemma-2
+# For Index v5 (1024-d bge-m3 + Universal Extractor):
+# ollama pull bge-m3 && export CITATION_INDEX_VERSION=5
 
-# Option B: High-Speed Google Gemini (Recommended)
+# Option B: Hosted Google Gemini or Vertex AI Gemma 4 26B MaaS
 export GEMINI_API_KEY="your-gemini-api-key"
-# (Embeddings will continue using embeddinggemma-2 via Ollama)
+# Or on GCP with Application Default Credentials:
+# export LLM_BACKEND=vertex VERTEX_PROJECT="your-gcp-project-id" CITATION_INDEX_VERSION=5
 
-# 6. Run automated test suite
+# 6. Run automated test suite (2,909 hermetic tests)
 make test          # or: CITATION_LOG_FILE=0 pytest tests/ -q
 
 # 7. Start GROBID + application on 127.0.0.1 (recommended)
@@ -491,14 +465,16 @@ make up            # or: deploy/local.sh up  (Docker Compose alternative: make d
 
 | Variable | Default | Description |
 |---|---|---|
-| `GEMINI_API_KEY` | *(None)* | Setting this automatically activates high-speed Gemini inference (`gemini-3.5-flash-lite`). |
-| `LLM_BACKEND` | `ollama` (or `openai` if Gemini key set) | Backend engine: `ollama` for local CPU/GPU or `openai` for OpenAI/Gemini-compatible endpoints. |
-| `CITATION_CHAT_MODEL` | `gemma4:e2b` (or `gemini-3.5-flash-lite`) | Model used for research chat and literature synthesis. |
+| `GEMINI_API_KEY` | *(None)* | Activates hosted Gemini inference (`gemini-3.5-flash-lite` via Google's OpenAI-compatible endpoint). |
+| `LLM_BACKEND` | `ollama` (`openai` if Gemini key set) | Inference backend: `ollama` (local), `openai` (OpenAI/Gemini-compatible), or `vertex` (`google/gemma-4-26b-a4b-it-maas`). |
+| `VERTEX_PROJECT` | *(None)* | GCP project ID for `LLM_BACKEND=vertex` (uses auto-refreshed ADC OAuth tokens). |
+| `CITATION_CHAT_MODEL` | `gemma4:e2b` / `gemini-3.5-flash-lite` / `google/gemma-4-26b-a4b-it-maas` | Model used for research chat and literature synthesis. |
+| `APP_PASSWORD` | *(None)* | Optional access code enabling named researcher login and 7-day HMAC-SHA256 session cookies (`marvin_auth`). |
 | `UNPAYWALL_EMAIL` | *(None)* | Contact email required for Unpaywall OA lookups and Crossref/OpenAlex polite pools. |
-| `OPENALEX_API_KEY` | *(None)* | Optional OpenAlex API key for elevated daily search and prior-art rate limits. |
-| `CITATION_LANCEDB_PATH`| `data/lancedb` | Path to persistent serverless LanceDB tables (`physics_papers_v3`, `physics_summaries_v3`). |
-| `LLM_REQUEST_TIMEOUT` | `60` | Request timeout in seconds for cloud/OpenAI-compatible LLM client calls (`CITATION_OLLAMA_TIMEOUT=600` for local Ollama). |
-| `CITATION_EMBED_MODEL`| `embeddinggemma-2` | Embedding model for text and figure images. An index records which one built it and refuses a different one. A value pinned in `.env` or `data/.env` overrides this default. |
-| `CITATION_INDEX_VERSION` | `3` | Which index to read and write. `3` is the current one (Docling/GROBID full text, sentence-window chunks, figure images, embeddinggemma-2). `1` and `2` are older, read-only indexes and need `CITATION_EMBED_MODEL=nomic-embed-text`. |
-| `CITATION_CHAT_WINDOW_TOKENS` | `32768` (cloud) / `4096` (Ollama) | Maximum token budget Agent 7 uses for conversation fitting before memory folding. |
-| `CITATION_DATA_DIR` | `data/` | Path to persistent storage volume containing LanceDB tables, pulled PDFs, Docling cache, and manifests. |
+| `OPENALEX_API_KEY` | *(None)* | Optional OpenAlex API key unlocking 30 req/s and `content.openalex.org` full-text PDF downloads. |
+| `CITATION_LANCEDB_PATH`| `data/lancedb` | Path to persistent serverless LanceDB tables (`physics_papers_v5` / `physics_papers_v3`). |
+| `LLM_REQUEST_TIMEOUT` | `60` | Request timeout in seconds for hosted LLM calls (`CITATION_OLLAMA_TIMEOUT=600` for local Ollama). |
+| `CITATION_EMBED_MODEL`| `bge-m3` (`v5`) / `embeddinggemma-2` (`v3`) | Embedding model verified per index by `db.check_embedder()`. |
+| `CITATION_INDEX_VERSION` | `3` (`5` on GCE VM) | Active corpus schema version: `5` = Universal Extractor + VLM figure readouts + `bge-m3` (1024-d); `3` = local fallback (`embeddinggemma-2` 768-d); `4` = Cloud Run `gemini-embedding-001`. |
+| `CITATION_CHAT_WINDOW_TOKENS` | `32768` (hosted) / `4096` (Ollama) | Maximum token budget Agent 7 uses for conversation fitting before rolling memory folding. |
+| `CITATION_DATA_DIR` | `data/` | Path to persistent storage volume containing LanceDB tables, pulled PDFs, VLM & Docling caches, telemetry, and manifests. |

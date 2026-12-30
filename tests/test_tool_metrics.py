@@ -130,6 +130,31 @@ class TestToolMetrics(unittest.TestCase):
         self.assertEqual(snap["task_planner"]["runs"], 1)
         self.assertEqual(snap["task_planner"]["total_tasks"], 2)
 
+        rag_dir = os.path.join(data_dir, "eval", "rag", "results")
+        os.makedirs(rag_dir, exist_ok=True)
+        with open(os.path.join(data_dir, "ingested_v5.json"), "w", encoding="utf-8") as fh:
+            json.dump({"doc1.pdf": "1", "doc2.pdf": "2", "doc3.pdf": "3"}, fh)
+        with open(os.path.join(rag_dir, "20261229-v5-rag-eval.json"), "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "generated": "2026-12-29T16:30:00Z",
+                    "corpus": {"table": "physics_papers_v5", "embedder": "bge-m3", "total_chunks": 225278, "unique_documents": 3316},
+                    "open_corpus_document_retrieval": {"raw_query": {"hybrid": {"mrr": 0.22, "at_k": {"10": {"recall": 0.35}}}}},
+                    "passage_context_retrieval": {"intra_document": {"delivered_context": {"hybrid": {"mrr": 0.81, "at_k": {"5": {"hit_rate": 0.91}}}}}},
+                    "live_judge_held_out": {"strict_acc": 0.88},
+                    "synthesis_rag_evaluation": {"key_validity_rate": 1.0, "claim_faithfulness": {"faithful_rate": 0.92}},
+                    "multiturn_chat_rag_evaluation": {"condensation_entity_recovery_rate": 0.95, "claim_faithfulness": {"faithful_rate": 0.90}},
+                },
+                fh,
+            )
+        snap2 = metrics.collect_system_snapshot(data_dir=data_dir, workspace_runs_dir=os.path.join(self._tmp.name, "workspace_runs"))
+        self.assertEqual(snap2["corpus"]["ingested_docs"], 3)
+        self.assertIsNotNone(snap2["rag_eval"])
+        self.assertEqual(snap2["rag_eval"]["table"], "physics_papers_v5")
+        self.assertAlmostEqual(snap2["rag_eval"]["intra_hit5"], 0.91)
+        self.assertAlmostEqual(snap2["rag_eval"]["synthesis_faithful_rate"], 0.92)
+        self.assertAlmostEqual(snap2["rag_eval"]["chat_condense_recovery"], 0.95)
+
     def test_rerank_candidates_instrumentation(self):
         cands = [
             {"chunk_index": 0, "text": "quantum localization in disordered systems", "metadata": {"document": "a.pdf"}, "rrf_score": 0.5},

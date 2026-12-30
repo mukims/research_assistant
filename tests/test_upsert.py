@@ -255,7 +255,11 @@ class TestPrechunkedEntries(UpsertTestCase):
 
     def test_summary_source_feeds_the_summary_index_and_is_not_stored(self):
         seen = {}
-        with patch.object(ing, "upsert_summaries", lambda per_doc_text, per_doc_citation: seen.update(per_doc_text) or 0):
+        with patch.object(
+            ing,
+            "upsert_summaries",
+            lambda per_doc_text, per_doc_citation, **kwargs: seen.update(per_doc_text) or 0,
+        ):
             ing.upsert_corpus([
                 self._chunk("a.pdf", "body chunk " * 5),
                 {"document": "a.pdf", "citation": "a.pdf title", "page": 0, "type": "summary_source",

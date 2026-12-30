@@ -253,6 +253,40 @@ class TestSearchResourcesRefresh(ChatTestCase):
         self.assertEqual(custom_chat.model, "mistral:latest")
         self.assertEqual(custom_chat.backend, "ollama")
 
+    def test_live_corpus_expands_neighbours_and_scales_hosted_window_budget(self):
+        texts = [
+            "Definition of symbol alpha.",
+            "Main result for alpha transport.",
+            "Table 2: alpha = 0.42 eV.",
+        ]
+        metas = [
+            {"document": "a.pdf", "citation_source": "Paper A", "page": 1, "section": "methods", "seq": 0},
+            {
+                "document": "a.pdf",
+                "citation_source": "Paper A",
+                "page": 2,
+                "section": "results",
+                "seq": 1,
+                "linked_seqs": "2",
+                "vlm_readout": "Curve saturates at 0.42 eV.",
+            },
+            {"document": "a.pdf", "citation_source": "Paper A", "page": 2, "section": "table", "stored_form": "table", "seq": 2},
+        ]
+
+        def single_hit(query, collection, bm25, t_list, m_list, top_k, **kw):
+            return [{"chunk_index": 1, "text": t_list[1], "metadata": m_list[1], "rrf_score": 0.032}]
+
+        agent = a7.ResearchChat(top_k=3, search_resources=(None, None, texts, metas))
+        with patch.object(a7, "hybrid_search", side_effect=single_hit), \
+             patch.object(a7, "CHAT_WINDOW_TOKENS", 32768), \
+             patch.object(a7, "CHAT_CONTEXT_MAX_CHARS", 7000):
+            self.assertGreaterEqual(agent._effective_context_max_chars(), 20000)
+            "".join(agent.stream_turn("What is alpha?"))
+        delivered = agent.last_sources[0]["delivered_text"]
+        self.assertIn("Definition of symbol alpha.", delivered)
+        self.assertIn("Curve saturates at 0.42 eV.", delivered)
+        self.assertIn("Table 2: alpha = 0.42 eV.", delivered)
+
 
 
 if __name__ == "__main__":

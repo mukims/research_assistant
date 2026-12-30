@@ -210,3 +210,28 @@ def render_metrics_tab() -> None:
                 }
             )
         st.dataframe(eval_rows, use_container_width=True, hide_index=True)
+
+    re_snap = snapshot.get("rag_eval")
+    if re_snap:
+        table_lbl = f" · `{re_snap['table']}` (`{re_snap.get('embedder', '')}`)" if re_snap.get("table") else ""
+        st.markdown(f"**Latest RAG Pipeline Benchmark** (`{re_snap['file']}`{table_lbl})")
+        rag_rows = []
+        if re_snap.get("intra_hit5") is not None:
+            mrr_str = f" (MRR {re_snap['intra_mrr']:.3f})" if re_snap.get("intra_mrr") is not None else ""
+            rag_rows.append({"RAG Surface / Metric": "Intra-Doc Delivered Context Hit@5 (Hybrid)", "Score": f"{_fmt_pct(re_snap['intra_hit5'])}{mrr_str}"})
+        if re_snap.get("doc_recall10") is not None:
+            dmrr_str = f" (MRR {re_snap['doc_mrr']:.3f})" if re_snap.get("doc_mrr") is not None else ""
+            rag_rows.append({"RAG Surface / Metric": "Open-Corpus Document Recall@10 (Hybrid)", "Score": f"{_fmt_pct(re_snap['doc_recall10'])}{dmrr_str}"})
+        if re_snap.get("judge_strict_acc") is not None:
+            len_str = f" (Lenient {_fmt_pct(re_snap['judge_lenient_acc'])})" if re_snap.get("judge_lenient_acc") is not None else ""
+            rag_rows.append({"RAG Surface / Metric": "Held-Out Citation Judge Strict Accuracy", "Score": f"{_fmt_pct(re_snap['judge_strict_acc'])}{len_str}"})
+        if re_snap.get("verifier_strict_acc") is not None:
+            rag_rows.append({"RAG Surface / Metric": "Live Corpus Verifier Strict Accuracy", "Score": _fmt_pct(re_snap["verifier_strict_acc"])})
+        if re_snap.get("synthesis_faithful_rate") is not None:
+            kv_str = f" (Key Validity {_fmt_pct(re_snap['synthesis_key_validity'])})" if re_snap.get("synthesis_key_validity") is not None else ""
+            rag_rows.append({"RAG Surface / Metric": "Literature Synthesis [P#] Claim Faithfulness", "Score": f"{_fmt_pct(re_snap['synthesis_faithful_rate'])}{kv_str}"})
+        if re_snap.get("chat_faithful_rate") is not None:
+            cr_str = f" (Condense Recovery {_fmt_pct(re_snap['chat_condense_recovery'])})" if re_snap.get("chat_condense_recovery") is not None else ""
+            rag_rows.append({"RAG Surface / Metric": "Multi-Turn Chat [S#] Claim Faithfulness", "Score": f"{_fmt_pct(re_snap['chat_faithful_rate'])}{cr_str}"})
+        if rag_rows:
+            st.dataframe(rag_rows, use_container_width=True, hide_index=True)

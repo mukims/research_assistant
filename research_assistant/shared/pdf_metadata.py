@@ -438,6 +438,165 @@ def inspect_pdf_identity_cached(file_path: str) -> dict:
         return inspect_pdf_identity(file_path)
 
 
+_MACHINE_STEM_RE = re.compile(
+    r"(?i)^(?:doi_10\.|arxiv_\d{4}\.|title_[0-9a-f]{10,}|file_[0-9a-f]{10,}|quick_check_[0-9a-f]{8,})"
+)
+_EXT_FORMAT_LABELS = {
+    ".pdf": "PDF",
+    ".tex": "LaTeX",
+    ".docx": "DOCX",
+    ".doc": "DOC",
+    ".md": "Markdown",
+    ".txt": "Text",
+}
+
+
+def format_file_size(size_bytes: int | float | None) -> str:
+    """Format byte size into a compact human-readable label (e.g. '2.1 MB', '420 KB')."""
+    if size_bytes is None:
+        return ""
+    try:
+        b = max(0, int(size_bytes))
+    except (TypeError, ValueError):
+        return ""
+    if b <= 0:
+        return ""
+    if b >= 1024 * 1024:
+        return f"{b / (1024 * 1024):.1f} MB"
+    if b >= 1024:
+        return f"{max(1, round(b / 1024))} KB"
+    return f"{b} B"
+
+
+def _is_machine_or_filename_hint(hint: str, filename: str = "") -> bool:
+    s = (hint or "").strip()
+    if not s:
+        return True
+    low = s.lower()
+    if filename and low == filename.strip().lower():
+        return True
+    stem = os.path.splitext(os.path.basename(s))[0]
+    if filename and stem.lower() == os.path.splitext(os.path.basename(filename))[0].lower():
+        if "_" in stem or _MACHINE_STEM_RE.match(stem):
+            return True
+    if _MACHINE_STEM_RE.match(s) or _MACHINE_STEM_RE.match(stem):
+        return True
+    if low.endswith((".pdf", ".tex", ".docx", ".md", ".txt")) and " " not in s:
+        return True
+    return False
+
+
+@functools.lru_cache(maxsize=512)
+def _inspect_pdf_page_image_counts_cached(abs_path: str, mtime_ns: int, size: int) -> tuple[int, int]:
+    """Return (num_pages, unique_embedded_image_xrefs) for a PDF on disk."""
+    del mtime_ns, size
+    doc = None
+    try:
+        import fitz
+
+        doc = fitz.open(abs_path)
+        num_pages = len(doc)
+        seen_xrefs: set[int] = set()
+        for page in doc:
+            try:
+                for img in page.get_images(full=False):
+                    if img and img[0]:
+                        seen_xrefs.add(int(img[0]))
+            except Exception:
+                continue
+        return num_pages, len(seen_xrefs)
+    except Exception:
+        return 0, 0
+    finally:
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception:
+                pass
+
+
+def inspect_pdf_stats(file_path: str | None, title_hint: str = "") -> dict:
+    """Fast (<2ms cached) document inspection returning title, pages, embedded images, size, and IDs."""
+    filename = os.path.basename(file_path) if file_path else ""
+    ext = os.path.splitext(filename)[1].lower()
+    fmt_label = _EXT_FORMAT_LABELS.get(ext, ext.lstrip(".").upper() or "PDF")
+    pages = 0
+    embedded_images = 0
+    size_bytes = 0
+    ident: dict = {}
+
+    if file_path and os.path.isfile(file_path):
+        try:
+            st = os.stat(file_path)
+            size_bytes = int(st.st_size)
+            if ext in ("", ".pdf"):
+                pages, embedded_images = _inspect_pdf_page_image_counts_cached(
+                    os.path.abspath(file_path), st.st_mtime_ns, st.st_size
+                )
+                ident = inspect_pdf_identity_cached(file_path)
+        except OSError:
+            pass
+
+    clean_hint = " ".join(str(title_hint or "").split()).strip()
+    pdf_title = (ident.get("title") or "").strip()
+    if clean_hint and not _is_machine_or_filename_hint(clean_hint, filename):
+        resolved_title = clean_hint
+    elif pdf_title:
+        resolved_title = pdf_title
+    elif clean_hint:
+        resolved_title = clean_hint
+    elif filename:
+        stem = os.path.splitext(filename)[0]
+        resolved_title = stem if _MACHINE_STEM_RE.match(stem) else stem.replace("_", " ").strip()
+    else:
+        resolved_title = "Document"
+
+    return {
+        "title": resolved_title,
+        "filename": filename,
+        "format": fmt_label,
+        "pages": pages,
+        "images": embedded_images,
+        "embedded_images": embedded_images,
+        "size_bytes": size_bytes,
+        "size_label": format_file_size(size_bytes),
+        "doi": ident.get("doi"),
+        "arxiv_id": ident.get("arxiv_id"),
+    }
+
+
+def format_pdf_stats_brief(stats: dict | None, *, include_chunks: bool = True) -> str:
+    """Format a document stats dict into a concise human-readable summary string."""
+    if not isinstance(stats, dict):
+        return ""
+    bits: list[str] = []
+    pages = int(stats.get("pages") or 0)
+    if pages > 0:
+        bits.append(f"{pages} page{'s' if pages != 1 else ''}")
+    figures = stats.get("figures")
+    images = stats.get("images_embedded")
+    raw_imgs = stats.get("images") if stats.get("images") is not None else stats.get("embedded_images")
+    if figures is not None:
+        fig_n = int(figures or 0)
+        bits.append(f"{fig_n} figure{'s' if fig_n != 1 else ''}")
+    elif images is not None and int(images or 0) > 0:
+        img_n = int(images)
+        bits.append(f"{img_n} image{'s' if img_n != 1 else ''}")
+    elif raw_imgs is not None and int(raw_imgs or 0) > 0:
+        r_n = int(raw_imgs)
+        bits.append(f"{r_n} image{'s' if r_n != 1 else ''}")
+    tables = stats.get("tables")
+    if tables is not None and int(tables or 0) > 0:
+        tbl_n = int(tables)
+        bits.append(f"{tbl_n} table{'s' if tbl_n != 1 else ''}")
+    if include_chunks and stats.get("chunks") is not None and int(stats.get("chunks") or 0) > 0:
+        chk_n = int(stats["chunks"])
+        bits.append(f"{chk_n} chunk{'s' if chk_n != 1 else ''}")
+    elif stats.get("size_label"):
+        bits.append(str(stats["size_label"]))
+    return ", ".join(bits)
+
+
 def _content_tokens(text: str) -> set[str]:
     from research_assistant.shared.academic_apis import _fold_diacritics
 

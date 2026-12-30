@@ -35,7 +35,10 @@ class TestDefaults(unittest.TestCase):
             # Markdown wraps commands in backticks and ends sentences with punctuation.
             pulled.update(m.strip("\"'").rstrip("`.,;:)") for m in re.findall(r"ollama pull (\S+)", text))
         self.assertTrue(pulled, "the docs should tell users which models to pull")
-        self.assertLessEqual(pulled, {config.DEFAULT_OLLAMA_MODEL, config.DEFAULT_EMBED_MODEL})
+        self.assertLessEqual(
+            pulled,
+            {config.DEFAULT_OLLAMA_MODEL, config.DEFAULT_EMBED_MODEL, config.DEFAULT_V5_EMBED_MODEL},
+        )
 
     def test_no_model_literals_outside_config(self):
         pattern = re.compile(r"[\"']gemma4:|[\"']gemini-\d")

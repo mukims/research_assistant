@@ -146,6 +146,7 @@ DEFAULT_OLLAMA_MODEL = "gemma4:e2b"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_VERTEX_MODEL = "google/gemma-4-26b-a4b-it-maas"
 DEFAULT_EMBED_MODEL  = "embeddinggemma-2"
+DEFAULT_V5_EMBED_MODEL = "bge-m3"
 DEFAULT_GEMINI_EMBED_MODEL = "gemini-embedding-001"
 HOSTED_BACKENDS      = ("openai", "vertex")
 VERTEX_PROJECT       = (os.environ.get("VERTEX_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip() or None
@@ -164,6 +165,19 @@ def _resolve_model_var(name: str, default: str, ignore_legacy: bool) -> str:
     if raw is None or (ignore_legacy and (raw == "" or raw in _LEGACY_DEFAULT_OLLAMA_MODELS)):
         return default
     return raw
+
+
+# ─── Index version ───────────────────────────────────────────────────────────
+# Every on-disk name the index uses is derived from this, so an index built
+# with a different embedder lives beside the others and never opens one of
+# theirs for writing. 1 = unsuffixed (the original semantic-chunk index),
+# 2 = GROBID chunks embedded with nomic, 3 = GROBID chunks and figure images
+# embedded with embeddinggemma-2, 4 = Cloud Run Gemini embeddings,
+# 5 = Universal Extractor + VLM Figure Readout + bge-m3 (1024-d).
+# Indexes 1 and 2 are read-only history: nothing in this package writes to them any more.
+INDEX_VERSION = _env_int("CITATION_INDEX_VERSION", 3)
+_INDEX_SUFFIX = f"_v{INDEX_VERSION}"
+_DEFAULT_LOCAL_EMBED_MODEL = DEFAULT_V5_EMBED_MODEL if INDEX_VERSION >= 5 else DEFAULT_EMBED_MODEL
 
 
 # When Gemini is used, default to the official Google OpenAI-compatible endpoint
@@ -186,7 +200,7 @@ if LLM_BACKEND == "vertex":
     )
     _default_llm_model = DEFAULT_VERTEX_MODEL
     _default_embed_backend = "ollama"
-    _default_embed_model = DEFAULT_EMBED_MODEL
+    _default_embed_model = _DEFAULT_LOCAL_EMBED_MODEL
 elif LLM_BACKEND == "openai" and GEMINI_API_KEY:
     _default_base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
     _default_llm_model = DEFAULT_GEMINI_MODEL
@@ -195,7 +209,7 @@ elif LLM_BACKEND == "openai" and GEMINI_API_KEY:
         _default_embed_model = DEFAULT_GEMINI_EMBED_MODEL
     else:
         _default_embed_backend = "ollama"
-        _default_embed_model = DEFAULT_EMBED_MODEL
+        _default_embed_model = _DEFAULT_LOCAL_EMBED_MODEL
     if os.environ.get("CITATION_LLM_MODEL") in (None, "", *_LEGACY_DEFAULT_OLLAMA_MODELS):
         os.environ["CITATION_LLM_MODEL"] = _default_llm_model
         _AUTO_SET_MODEL_ENV_KEYS.add("CITATION_LLM_MODEL")
@@ -206,7 +220,7 @@ else:
     _default_base_url = "https://router.huggingface.co/v1"
     _default_llm_model = DEFAULT_OLLAMA_MODEL
     _default_embed_backend = LLM_BACKEND
-    _default_embed_model = DEFAULT_EMBED_MODEL
+    _default_embed_model = _DEFAULT_LOCAL_EMBED_MODEL
 
 EMBED_BACKEND   = os.environ.get("CITATION_EMBED_BACKEND", _default_embed_backend).lower()
 
@@ -252,16 +266,6 @@ CHAT_FOCUS_TOP_K            = _env_int("CITATION_CHAT_FOCUS_TOP_K", 2)
 CHAT_TEMPERATURE            = float(os.environ.get("CITATION_CHAT_TEMPERATURE", "0.3"))
 
 
-# ─── Index version ───────────────────────────────────────────────────────────
-# Every on-disk name the index uses is derived from this, so an index built
-# with a different embedder lives beside the others and never opens one of
-# theirs for writing. 1 = unsuffixed (the original semantic-chunk index),
-# 2 = GROBID chunks embedded with nomic, 3 = GROBID chunks and figure images
-# embedded with embeddinggemma-2 (current). Indexes 1 and 2 are read-only
-# history: nothing in this package writes to them any more.
-INDEX_VERSION = _env_int("CITATION_INDEX_VERSION", 3)
-_INDEX_SUFFIX = f"_v{INDEX_VERSION}"
-
 # ─── Vector & Columnar Database (LanceDB Native) ───────────────────────────
 LANCEDB_PATH     = os.environ.get("CITATION_LANCEDB_PATH", os.path.join(DATA_DIR, "lancedb"))
 COLLECTION_NAME  = f"physics_papers{_INDEX_SUFFIX}"       # detail chunks (stage-2 retrieval)
@@ -271,15 +275,43 @@ LANCE_SUMMARY_TABLE_NAME = SUMMARY_COLLECTION_NAME
 QUARANTINE_TABLE_NAME    = f"quarantine_chunks{_INDEX_SUFFIX}"
 
 # ─── Docling Document Conversion Settings ────────────────────────────────────
-DOCLING_PDF_BACKEND         = os.environ.get("CITATION_DOCLING_PDF_BACKEND", "pypdfium2")
-DOCLING_IMAGE_SCALE         = float(os.environ.get("CITATION_DOCLING_IMAGE_SCALE", "2.0"))
-DOCLING_MIN_FIG_PX          = _env_int("CITATION_DOCLING_MIN_FIG_PX", 60)
-DOCLING_FIGURE_PADDING      = float(os.environ.get("CITATION_DOCLING_FIGURE_PADDING", "14.0"))
-DOCLING_CACHE_DIR           = os.path.join(DATA_DIR, "docling_cache")
-DOCLING_DO_TABLE_STRUCTURE  = _env_bool("CITATION_DOCLING_TABLE_STRUCTURE", True)
-DOCLING_BATCH_SIZE          = max(1, _env_int("CITATION_DOCLING_BATCH_SIZE", 1))
-DOCLING_QUEUE_MAX_SIZE      = max(2, _env_int("CITATION_DOCLING_QUEUE_MAX_SIZE", 4))
-DOCLING_NUM_THREADS         = max(1, _env_int("CITATION_DOCLING_NUM_THREADS", 2))
+DOCLING_PDF_BACKEND           = os.environ.get("CITATION_DOCLING_PDF_BACKEND", "pypdfium2")
+DOCLING_IMAGE_SCALE           = float(os.environ.get("CITATION_DOCLING_IMAGE_SCALE", "2.0"))
+DOCLING_MIN_FIG_PX            = _env_int("CITATION_DOCLING_MIN_FIG_PX", 60)
+DOCLING_FIGURE_PADDING        = float(os.environ.get("CITATION_DOCLING_FIGURE_PADDING", "14.0"))
+DOCLING_CACHE_DIR             = os.path.join(DATA_DIR, "docling_cache")
+DOCLING_DO_TABLE_STRUCTURE    = _env_bool("CITATION_DOCLING_TABLE_STRUCTURE", True)
+DOCLING_DO_FORMULA_ENRICHMENT = _env_bool("CITATION_DOCLING_FORMULA_ENRICHMENT", True)
+DOCLING_FORMULA_ENGINE        = os.environ.get("CITATION_DOCLING_FORMULA_ENGINE", "auto").strip().lower() or "auto"
+DOCLING_BATCH_SIZE            = max(1, _env_int("CITATION_DOCLING_BATCH_SIZE", 1))
+DOCLING_QUEUE_MAX_SIZE        = max(2, _env_int("CITATION_DOCLING_QUEUE_MAX_SIZE", 4))
+DOCLING_NUM_THREADS           = max(1, _env_int("CITATION_DOCLING_NUM_THREADS", 2))
+
+FORMULA_VLM_BATCH_SIZE        = max(1, _env_int("CITATION_FORMULA_VLM_BATCH_SIZE", 10))
+FORMULA_VLM_MAX_STRIP_HEIGHT  = max(400, _env_int("CITATION_FORMULA_VLM_MAX_STRIP_HEIGHT", 1800))
+FORMULA_VLM_CONCURRENCY       = max(1, _env_int("CITATION_FORMULA_VLM_CONCURRENCY", 2))
+
+# ─── Agentic Multi-Panel VLM Figure Extractor Settings ───────────────────────
+FIGURE_VLM_BACKEND   = os.environ.get(
+    "CITATION_FIGURE_VLM_BACKEND",
+    "vertex" if LLM_BACKEND == "vertex" else "ollama",
+).strip().lower()
+FIGURE_VLM_MODEL     = os.environ.get("CITATION_FIGURE_VLM_MODEL", "").strip()
+FIGURE_VLM_ENABLED   = _env_bool("CITATION_FIGURE_VLM_ENABLED", INDEX_VERSION >= 5)
+# Whether ingestion eagerly runs live VLM extraction on every figure in every parsed PDF.
+# Default False: figures are cropped and any cached figure_vlm_cache/ readouts are attached
+# at ingest time, while citation judging hydrates uncached cited figures lazily on demand.
+INGEST_FIGURE_VLM    = _env_bool("CITATION_INGEST_FIGURE_VLM", False)
+FIGURE_VLM_CACHE_DIR = os.environ.get(
+    "CITATION_FIGURE_VLM_CACHE_DIR", os.path.join(DATA_DIR, "figure_vlm_cache")
+)
+FIGURE_VLM_CONCURRENCY = max(
+    1,
+    _env_int(
+        "CITATION_FIGURE_VLM_CONCURRENCY",
+        3 if FIGURE_VLM_BACKEND in ("vertex", "openai", "gemini", "cloud") else 4,
+    ),
+)
 
 # ─── Directories ──────────────────────────────────────────────────────────────
 RAW_DIR          = os.path.join(DATA_DIR, "raw")
@@ -315,7 +347,32 @@ DEDUPE_REPORT_PATH       = os.path.join(DATA_DIR, "dedupe_report.json")
 # ─── Ingestion Tunables ───────────────────────────────────────────────────────
 CHUNK_MIN_LENGTH         = 10       # Discard text chunks shorter than this
 EMBED_BATCH_SIZE         = _env_int("CITATION_EMBED_BATCH_SIZE", 64)     # ChromaDB upsert batch size (64 safe for Ollama runner)
-EMBED_MAX_CHARS          = 4000     # Truncate documents to this length before embedding
+EMBED_MAX_CHARS          = _env_int("CITATION_EMBED_MAX_CHARS", 8000 if INDEX_VERSION >= 5 else 4000)
+
+
+def _default_embed_concurrency(embed_backend: str) -> int:
+    if embed_backend in ("openai", "huggingface"):
+        return 4
+    return min(4, max(1, (os.cpu_count() or 2) // 4))
+
+
+def _default_embed_num_threads(llm_backend: str, embed_backend: str, embed_concurrency: int) -> int:
+    if embed_backend != "ollama" or llm_backend not in HOSTED_BACKENDS:
+        return 0
+    cpus = os.cpu_count() or 4
+    if cpus < 8:
+        return 0
+    return max(2, min(4, (cpus - 4) // max(1, embed_concurrency)))
+
+
+EMBED_CONCURRENCY        = max(1, _env_int("CITATION_EMBED_CONCURRENCY", _default_embed_concurrency(EMBED_BACKEND)))
+EMBED_NUM_THREADS        = max(
+    0,
+    _env_int(
+        "CITATION_EMBED_NUM_THREADS",
+        _default_embed_num_threads(LLM_BACKEND, EMBED_BACKEND, EMBED_CONCURRENCY),
+    ),
+)
 
 # v2 chunker (INDEX_VERSION >= 2): sentence windows packed within a section.
 # ~1,200 chars is ~300 tokens; six of them fill ~1,800 tokens of a 4k window.
@@ -388,6 +445,13 @@ JUDGEMENT_SHORT_PAPER_MIN_CHARS = _env_int("CITATION_JUDGEMENT_SHORT_PAPER_MIN_C
 JUDGEMENT_SHORT_PAPER_MAX_CHARS = _env_int("CITATION_JUDGEMENT_SHORT_PAPER_MAX_CHARS", 45000)
 JUDGEMENT_PASS1_MAX_CHARS       = _env_int("CITATION_JUDGEMENT_PASS1_MAX_CHARS", 12000)
 JUDGEMENT_ESCALATE_MAX_CHARS    = _env_int("CITATION_JUDGEMENT_ESCALATE_MAX_CHARS", 24000)
+JUDGEMENT_SECTION_ESCALATE_MAX_CHARS = _env_int("CITATION_JUDGEMENT_SECTION_ESCALATE_MAX_CHARS", 36000)
+# Multimodal figure & plot verification in the citation judge:
+# attaches up to JUDGEMENT_MAX_FIGURE_IMAGES cropped figure images (plus cached or
+# on-demand [VLM Visual Readout] blocks) when evaluating figure- or plot-backed claims.
+JUDGEMENT_MULTIMODAL_FIGURES    = _env_bool("CITATION_JUDGEMENT_MULTIMODAL_FIGURES", True)
+JUDGEMENT_MAX_FIGURE_IMAGES     = max(0, _env_int("CITATION_JUDGEMENT_MAX_FIGURE_IMAGES", 2))
+JUDGEMENT_ON_DEMAND_FIGURE_VLM  = _env_bool("CITATION_JUDGEMENT_ON_DEMAND_FIGURE_VLM", False)
 # The V1.6 rubric is ~5,400 tokens and a full evidence block adds ~1,500 more,
 # so the old 4096 no longer held even the prompt: Ollama truncates it —
 # silently, from the tail, where the worked examples and the output schema
@@ -529,6 +593,18 @@ MAX_CONCURRENT_PIPELINES     = max(1, _env_int("CITATION_MAX_CONCURRENT_PIPELINE
 MAX_CONCURRENT_READONLY_JOBS = max(1, _env_int("CITATION_MAX_CONCURRENT_READONLY_JOBS", 5))
 MAX_QUEUED_JOBS_PER_USER     = max(1, _env_int("CITATION_MAX_QUEUED_JOBS_PER_USER", 3))
 LLM_MAX_RETRIES              = max(0, _env_int("CITATION_LLM_MAX_RETRIES", 5))
+AUTO_RESUME_TIMED_OUT        = _env_bool("CITATION_AUTO_RESUME_TIMED_OUT", True)
+STAGE_WATCHDOG_SECONDS       = max(0, _env_int("CITATION_STAGE_WATCHDOG_SECONDS", 1800))
+def _default_verify_concurrency(llm_backend: str) -> int:
+    return 3 if llm_backend in HOSTED_BACKENDS else 1
+
+
+INGEST_CHECKPOINT_BATCH      = max(1, _env_int("CITATION_INGEST_CHECKPOINT_BATCH", 8))
+AUDIT_CHECKPOINT_EVERY       = max(1, _env_int("CITATION_AUDIT_CHECKPOINT_EVERY", 5))
+VERIFY_CONCURRENCY           = max(
+    1,
+    _env_int("CITATION_VERIFY_CONCURRENCY", _default_verify_concurrency(LLM_BACKEND)),
+)
 
 # ─── Contact Address and User-Agent ──────────────────────────────────────────
 # Unpaywall requires a contact email on every request; OpenAlex and Crossref
@@ -605,6 +681,9 @@ OCR_ENGINE               = os.environ.get("CITATION_OCR_ENGINE", "easyocr")  # e
 OCR_DPI                  = _env_int("CITATION_OCR_DPI", 150)
 OCR_MIN_CHARS_PER_PAGE   = _env_int("CITATION_OCR_MIN_CHARS_PER_PAGE", 50)
 OCR_MODEL_DIR            = os.environ.get("CITATION_OCR_MODEL_DIR", os.path.join(DATA_DIR, "models", "ocr"))
+OCR_LANGS                = tuple(
+    x.strip() for x in os.environ.get("CITATION_OCR_LANGS", "en").split(",") if x.strip()
+) or ("en",)
 
 # ─── Agent 2 — Fetcher ───────────────────────────────────────────────────────
 MAX_CITATION_LEN   = 500   # Skip citations longer than this (likely malformed)
@@ -635,6 +714,14 @@ _REFRESHABLE_ATTRS = (
     "MAX_CONCURRENT_READONLY_JOBS",
     "MAX_QUEUED_JOBS_PER_USER",
     "LLM_MAX_RETRIES",
+    "AUTO_RESUME_TIMED_OUT",
+    "STAGE_WATCHDOG_SECONDS",
+    "EMBED_CONCURRENCY",
+    "EMBED_NUM_THREADS",
+    "INGEST_FIGURE_VLM",
+    "INGEST_CHECKPOINT_BATCH",
+    "AUDIT_CHECKPOINT_EVERY",
+    "VERIFY_CONCURRENCY",
     "UNPAYWALL_EMAIL",
     "USER_AGENT",
     "OPENALEX_MAILTO",
@@ -650,6 +737,8 @@ def _apply_env_settings() -> None:
     global HF_TOKEN, LLM_MODEL, CHAT_MODEL, EMBED_MODEL, EMBED_IMAGES, CHAT_WINDOW_TOKENS
     global JUDGEMENT_MODEL, INGEST_WORKERS, UNPAYWALL_EMAIL, USER_AGENT, OPENALEX_MAILTO, OPENALEX_API_KEY, S2_API_KEY
     global MAX_CONCURRENT_PIPELINES, MAX_CONCURRENT_READONLY_JOBS, MAX_QUEUED_JOBS_PER_USER, LLM_MAX_RETRIES
+    global AUTO_RESUME_TIMED_OUT, STAGE_WATCHDOG_SECONDS, INGEST_CHECKPOINT_BATCH, AUDIT_CHECKPOINT_EVERY
+    global EMBED_CONCURRENCY, EMBED_NUM_THREADS, INGEST_FIGURE_VLM, VERIFY_CONCURRENCY
 
     GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     VERTEX_PROJECT = (os.environ.get("VERTEX_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "").strip() or None
@@ -659,6 +748,7 @@ def _apply_env_settings() -> None:
         llm_backend = "openai" if GEMINI_API_KEY else "ollama"
     LLM_BACKEND = llm_backend.lower()
 
+    default_local_embed = DEFAULT_V5_EMBED_MODEL if INDEX_VERSION >= 5 else DEFAULT_EMBED_MODEL
     if LLM_BACKEND == "vertex":
         default_base_url = (
             f"https://aiplatform.googleapis.com/v1/projects/{VERTEX_PROJECT}/locations/{VERTEX_LOCATION}/endpoints/openapi"
@@ -667,7 +757,7 @@ def _apply_env_settings() -> None:
         )
         default_llm_model = DEFAULT_VERTEX_MODEL
         default_embed_backend = "ollama"
-        default_embed_model = DEFAULT_EMBED_MODEL
+        default_embed_model = default_local_embed
     elif LLM_BACKEND == "openai" and GEMINI_API_KEY:
         default_base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
         default_llm_model = DEFAULT_GEMINI_MODEL
@@ -676,7 +766,7 @@ def _apply_env_settings() -> None:
             default_embed_model = DEFAULT_GEMINI_EMBED_MODEL
         else:
             default_embed_backend = "ollama"
-            default_embed_model = DEFAULT_EMBED_MODEL
+            default_embed_model = default_local_embed
         if os.environ.get("CITATION_LLM_MODEL") in (None, "", *_LEGACY_DEFAULT_OLLAMA_MODELS):
             os.environ["CITATION_LLM_MODEL"] = default_llm_model
             _AUTO_SET_MODEL_ENV_KEYS.add("CITATION_LLM_MODEL")
@@ -687,7 +777,7 @@ def _apply_env_settings() -> None:
         default_base_url = "https://router.huggingface.co/v1"
         default_llm_model = DEFAULT_OLLAMA_MODEL
         default_embed_backend = LLM_BACKEND
-        default_embed_model = DEFAULT_EMBED_MODEL
+        default_embed_model = default_local_embed
 
     EMBED_BACKEND = os.environ.get("CITATION_EMBED_BACKEND", default_embed_backend).lower()
     OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL", default_base_url)
@@ -717,6 +807,26 @@ def _apply_env_settings() -> None:
     MAX_CONCURRENT_READONLY_JOBS = max(1, _env_int("CITATION_MAX_CONCURRENT_READONLY_JOBS", 5))
     MAX_QUEUED_JOBS_PER_USER = max(1, _env_int("CITATION_MAX_QUEUED_JOBS_PER_USER", 3))
     LLM_MAX_RETRIES = max(0, _env_int("CITATION_LLM_MAX_RETRIES", 5))
+    AUTO_RESUME_TIMED_OUT = _env_bool("CITATION_AUTO_RESUME_TIMED_OUT", True)
+    STAGE_WATCHDOG_SECONDS = max(0, _env_int("CITATION_STAGE_WATCHDOG_SECONDS", 1800))
+    INGEST_CHECKPOINT_BATCH = max(1, _env_int("CITATION_INGEST_CHECKPOINT_BATCH", 8))
+    AUDIT_CHECKPOINT_EVERY = max(1, _env_int("CITATION_AUDIT_CHECKPOINT_EVERY", 5))
+    VERIFY_CONCURRENCY = max(
+        1,
+        _env_int("CITATION_VERIFY_CONCURRENCY", _default_verify_concurrency(LLM_BACKEND)),
+    )
+    EMBED_CONCURRENCY = max(
+        1,
+        _env_int("CITATION_EMBED_CONCURRENCY", _default_embed_concurrency(EMBED_BACKEND)),
+    )
+    EMBED_NUM_THREADS = max(
+        0,
+        _env_int(
+            "CITATION_EMBED_NUM_THREADS",
+            _default_embed_num_threads(LLM_BACKEND, EMBED_BACKEND, EMBED_CONCURRENCY),
+        ),
+    )
+    INGEST_FIGURE_VLM = _env_bool("CITATION_INGEST_FIGURE_VLM", False)
 
     UNPAYWALL_EMAIL = os.environ.get("UNPAYWALL_EMAIL") or None
     USER_AGENT = "research_assistant/0.2 (+" + PROJECT_URL + (

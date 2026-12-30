@@ -20,6 +20,7 @@ source does not contain.
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -44,11 +45,16 @@ from research_assistant.config import (
     JUDGEMENT_TOP_K,
     LLM_MODEL,
 )
+from research_assistant import config as _config
 from research_assistant.judgement.evidence import (
     assemble_evidence,
+    collect_evidence_figure_images,
+    should_hydrate_missing_figure_vlm,
     effective_evidence_max_chars,
+    load_best_section_evidence,
     load_short_paper_evidence,
     needs_escalation,
+    supplement_referenced_artifacts,
     _warn_if_context_is_tight,
 )
 from research_assistant.judgement.judge import (
@@ -67,6 +73,7 @@ from research_assistant.audit.resolver import (
 )
 from research_assistant.judgement.policy import evaluate_reliability
 from research_assistant.judgement.source_assessor import assess_source
+from research_assistant.shared import pipeline_status
 from research_assistant.shared.atomic import atomic_write, atomic_write_json
 from research_assistant.shared.claim_text import tidy_punctuation
 from research_assistant.shared.draft_input import sidecar_path
@@ -256,7 +263,9 @@ _JUDGE_ATTEMPTS = 2
 
 
 @retry(max_retries=_JUDGE_ATTEMPTS, backoff=1.0)
-def _judge_once(claim, evidence, context=None):
+def _judge_once(claim, evidence, context=None, images=None):
+    if images:
+        return judge(claim, evidence, context=context, images=images)
     return judge(claim, evidence, context=context)
 
 
@@ -278,7 +287,8 @@ def _judgement_model() -> str:
 
 
 def verify_draft(draft_path, citations_path=None, top_k=None,
-                 search_resources=None, concurrency=None) -> dict:
+                 search_resources=None, concurrency=None, *, resume: bool = True,
+                 bib_path: str | None = None) -> dict:
     """Judge every citation in *draft_path* against its cited source.
 
     When ``_citation_evidence.json`` was written by Agent 5 alongside the draft,
@@ -297,16 +307,67 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
     if citations_path is None:
         citations_path = sidecar_path(draft_path, "_citations.json")
 
-    if not os.path.exists(citations_path):
+    if bib_path is None:
+        cand_bib = sidecar_path(draft_path, ".bib")
+        if os.path.isfile(cand_bib):
+            bib_path = cand_bib
+
+    has_citations_json = bool(citations_path and os.path.exists(citations_path))
+    has_bib_file = bool(bib_path and os.path.isfile(bib_path))
+
+    with open(draft_path, encoding="utf-8-sig") as fh:
+        draft_text = fh.read()
+
+    has_inline_bibitems = "\\bibitem" in draft_text
+    if not has_citations_json and not has_bib_file and not has_inline_bibitems:
         raise FileNotFoundError(
-            f"No citation mapping at {citations_path}. Agent 8 needs it to "
-            "resolve \\cite keys back to sources — run Agent 5 first."
+            f"No citation mapping at {citations_path} (and no .bib file supplied). Agent 8 needs one to "
+            "resolve \\cite keys back to sources — run Agent 5 or provide a .bib file."
         )
 
-    with open(draft_path, encoding="utf-8") as fh:
-        draft_text = fh.read()
-    with open(citations_path, encoding="utf-8") as fh:
-        mapping = json.load(fh)
+    raw_draft_for_bib = draft_text
+    if draft_path.lower().endswith(".tex"):
+        from research_assistant.shared.draft_input import tex_to_text
+        draft_text = tex_to_text(draft_text)
+
+    mapping: dict = {}
+    if has_citations_json:
+        with open(citations_path, encoding="utf-8") as fh:
+            mapping = dict(json.load(fh) or {})
+
+    unindexed_bib_by_key: dict[str, dict] = {}
+    if has_bib_file or has_inline_bibitems:
+        from research_assistant.shared.bib_parser import (
+            parse_any_references,
+            parse_thebibliography,
+            resolve_bib_entries_to_corpus,
+        )
+        bib_entries = []
+        if has_bib_file:
+            with open(bib_path, encoding="utf-8-sig", errors="replace") as bfh:
+                bib_entries.extend(parse_any_references(bfh.read()))
+        if has_inline_bibitems:
+            bib_entries.extend(parse_thebibliography(raw_draft_for_bib))
+        if bib_entries:
+            try:
+                dl_man = _load_downloaded_manifest()
+            except Exception:
+                dl_man = {}
+            probe_col = search_resources[0] if (isinstance(search_resources, tuple) and search_resources) else None
+            if probe_col is None:
+                try:
+                    from research_assistant.shared.db import load_search_resources as _lsr
+                    search_resources = _lsr()
+                    probe_col = search_resources[0]
+                except Exception:
+                    probe_col = None
+            bib_additions, unindexed_bib_by_key = resolve_bib_entries_to_corpus(
+                bib_entries, downloaded_manifest=dl_man, collection=probe_col
+            )
+            existing_keys = set(mapping.values())
+            for src_val, k_val in bib_additions.items():
+                if k_val not in existing_keys and src_val not in mapping:
+                    mapping[src_val] = k_val
 
     # Check for replayed evidence persisted by Agent 5
     if citations_path.endswith("_citations.json"):
@@ -332,6 +393,13 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
     paras = split_paragraphs(draft_text)
     sentences = [s for p in paras for s in p]
     pairs = citation_pairs(sentences, invert_citation_mapping(mapping))
+    if unindexed_bib_by_key:
+        for p in pairs:
+            if p.get("outcome") == "orphaned" and p.get("cite_key") in unindexed_bib_by_key:
+                b_ref = unindexed_bib_by_key[p["cite_key"]]
+                p["outcome"] = "not_downloaded"
+                p["ref"] = b_ref
+                p["citation_source"] = b_ref.get("title") or b_ref.get("raw_reference") or p["cite_key"]
 
     def _replayed_for(pair: dict):
         s_idx = pair.get("sentence_index")
@@ -370,8 +438,8 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
         entry = dict(pair)
         logger.info("[%d/%d] %s", i, len(pairs), entry["claim"][:80])
 
-        if entry["outcome"] == "orphaned":
-            logger.info(" -> key %s is not in the mapping.", entry["cite_key"])
+        if entry["outcome"] in ("orphaned", "not_downloaded"):
+            logger.info(" -> key %s outcome=%s.", entry["cite_key"], entry["outcome"])
             return entry
 
         judge_claim = format_judge_claim(
@@ -400,6 +468,8 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
                 logger.warning(" -> unusable reply on replayed evidence after %d attempts.", _JUDGE_ATTEMPTS)
                 return entry
             except Exception as exc:
+                if pipeline_status.is_cancellation(exc):
+                    raise
                 entry["outcome"] = "call_failed"
                 entry["error_type"] = type(exc).__name__
                 entry["raw"] = str(exc)
@@ -508,12 +578,43 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
         if not entry.get("document") and documents:
             entry["document"] = sorted(documents)[0]
         expand_neighbours(hits, texts, metadatas, window=JUDGEMENT_NEIGHBOUR_WINDOW)
+        if entry.get("document") and len(documents) == 1:
+            hits = supplement_referenced_artifacts(
+                hits,
+                entry.get("claim", ""),
+                entry["document"],
+                collection,
+                texts,
+                metadatas,
+                scan_top_k=top_k,
+                exclude_types=EXCLUDED_FROM_EVIDENCE,
+            )
         for h in hits[:top_k]:
             if isinstance(h.get("metadata"), dict):
                 enrich_item_bibliometrics(entry, hit_meta=h["metadata"])
         entry["evidence_tier"] = infer_evidence_tier(hits[:top_k], prior_tier=entry.get("evidence_tier"))
 
+        def _select_verifier_images(active_hits: list[dict]) -> list[str]:
+            fig_recs = collect_evidence_figure_images(
+                active_hits,
+                claim_text=entry.get("claim", ""),
+                hydrate_missing_vlm=should_hydrate_missing_figure_vlm(),
+            )
+            if fig_recs:
+                entry["evidence_figures"] = [
+                    {k: v for k, v in fr.items() if k != "abs_path"} for fr in fig_recs
+                ]
+            if fig_recs and getattr(_config, "JUDGEMENT_MULTIMODAL_FIGURES", True):
+                return [fr["abs_path"] for fr in fig_recs]
+            return []
+
+        def _call_verifier_judge(ev_text: str, ctx_text: str | None, img_paths: list[str]):
+            if img_paths:
+                return _judge_once(judge_claim, ev_text, context=ctx_text, images=img_paths)
+            return _judge_once(judge_claim, ev_text, context=ctx_text)
+
         full_paper_used = False
+        active_img_paths: list[str] = []
         if (
             top_k >= 2
             and len(documents) == 1
@@ -531,6 +632,7 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
                 for ch in short_paper["chunks"]:
                     if isinstance(ch.get("metadata"), dict):
                         enrich_item_bibliometrics(entry, hit_meta=ch["metadata"])
+                active_img_paths = _select_verifier_images(short_paper["chunks"])
                 entry["evidence_tier"] = infer_evidence_tier(
                     short_paper["chunks"], prior_tier=entry.get("evidence_tier")
                 )
@@ -540,6 +642,7 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
                 full_paper_used = True
 
         if not full_paper_used:
+            active_img_paths = _select_verifier_images(hits[:top_k])
             pass1_max_chars = (
                 effective_evidence_max_chars(JUDGEMENT_PASS1_MAX_CHARS)
                 if top_k >= 2
@@ -550,11 +653,12 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
             entry["evidence_scope"] = "retrieved_chunks"
         entry["escalated"] = False
         try:
-            verdict = _judge_once(judge_claim, entry["evidence"], context=entry.get("context"))
+            verdict = _call_verifier_judge(entry["evidence"], entry.get("context"), active_img_paths)
             # Escalation
             if not full_paper_used and escalate_k and len(hits) > top_k and needs_escalation(verdict):
                 entry["first_judgement"] = verdict["judgement"]
                 entry["first_sufficiency"] = verdict["evidence_sufficiency"]
+                active_img_paths = _select_verifier_images(hits[:escalate_k])
                 esc_max_chars = (
                     effective_evidence_max_chars(JUDGEMENT_ESCALATE_MAX_CHARS)
                     if top_k >= 2
@@ -565,14 +669,41 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
                 entry["escalated"] = True
                 logger.info(" -> %s on %d hit(s), sufficiency %s — judging again with %d hit(s).",
                             verdict["judgement"], top_k, verdict["evidence_sufficiency"], entry["evidence_hits"])
-                verdict = _judge_once(judge_claim, entry["evidence"], context=entry.get("context"))
+                verdict = _call_verifier_judge(entry["evidence"], entry.get("context"), active_img_paths)
 
-            # Second Judge Pass: for Unclear verdicts or Low confidence
+            # Second Judge Pass (Pass-3 Section-Wide Escalation on long papers when still Unclear)
             if CITATION_JUDGEMENT_SECOND_PASS and (
                 verdict.get("judgement") == "Unclear / insufficient evidence"
                 or verdict.get("confidence") == "Low"
             ):
-                if not full_paper_used and len(hits) > top_k and not entry.get("escalated"):
+                if not full_paper_used and entry.get("document") and len(documents) == 1:
+                    sec_ev = load_best_section_evidence(
+                        entry["document"],
+                        hits,
+                        collection,
+                        texts,
+                        metadatas,
+                        claim_text=entry.get("claim", ""),
+                        exclude_types=EXCLUDED_FROM_EVIDENCE,
+                    )
+                    if sec_ev is not None and len(sec_ev["evidence"]) > len(entry.get("evidence") or ""):
+                        entry["evidence"] = sec_ev["evidence"]
+                        entry["evidence_hits"] = sec_ev["chunk_count"]
+                        entry["evidence_scope"] = "section_escalated"
+                        entry["escalated"] = True
+                    elif len(hits) > top_k and not entry.get("escalated"):
+                        entry["first_judgement"] = verdict.get("judgement", "Unclear / insufficient evidence")
+                        entry["first_sufficiency"] = verdict.get("evidence_sufficiency", "unknown")
+                        expanded_k = escalate_k if escalate_k else min(len(hits), top_k + 2)
+                        esc_max_chars = (
+                            effective_evidence_max_chars(JUDGEMENT_ESCALATE_MAX_CHARS)
+                            if top_k >= 2
+                            else JUDGEMENT_EVIDENCE_MAX_CHARS
+                        )
+                        entry["evidence"] = assemble_evidence(hits[:expanded_k], esc_max_chars)
+                        entry["evidence_hits"] = min(expanded_k, len(hits))
+                        entry["escalated"] = True
+                elif not full_paper_used and len(hits) > top_k and not entry.get("escalated"):
                     entry["first_judgement"] = verdict.get("judgement", "Unclear / insufficient evidence")
                     entry["first_sufficiency"] = verdict.get("evidence_sufficiency", "unknown")
                     expanded_k = escalate_k if escalate_k else min(len(hits), top_k + 2)
@@ -592,9 +723,11 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
                     f"to see if the claim is supported or partially supported."
                 )
                 combined_ctx = f"{adjudication_context}\n\n[Note: {adjudication_note}]".strip()
+                if not active_img_paths:
+                    active_img_paths = _select_verifier_images(hits[: max(top_k, escalate_k or top_k)])
                 logger.info(" -> Second-pass adjudication triggered for %s (%s confidence)",
                             verdict.get("judgement"), verdict.get("confidence"))
-                verdict2 = _judge_once(judge_claim, entry["evidence"], context=combined_ctx)
+                verdict2 = _call_verifier_judge(entry["evidence"], combined_ctx, active_img_paths)
                 if verdict2.get("judgement"):
                     entry["first_pass_verdict"] = verdict.get("judgement")
                     entry["first_pass_confidence"] = verdict.get("confidence")
@@ -605,6 +738,8 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
             logger.warning(" -> unusable reply after %d attempts.", _JUDGE_ATTEMPTS)
             return entry
         except Exception as exc:
+            if pipeline_status.is_cancellation(exc):
+                raise
             entry["outcome"] = "call_failed"
             entry["error_type"] = type(exc).__name__
             entry["raw"] = str(exc)
@@ -619,25 +754,190 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
         logger.info(" -> %s (%s confidence)", verdict["judgement"], verdict["confidence"])
         return entry
 
-    try:
-        default_concurrency = max(1, int(os.environ.get("CITATION_VERIFY_CONCURRENCY", "1")))
-    except (ValueError, TypeError):
-        default_concurrency = 1
-    workers = concurrency if concurrency is not None else default_concurrency
-    workers = max(1, min(workers, len(pairs))) if pairs else 1
+    partial_path = sidecar_path(draft_path, "_verification_partial.json")
+    input_sha1 = hashlib.sha1(
+        (draft_text + "\0" + json.dumps(mapping, sort_keys=True)).encode("utf-8")
+    ).hexdigest()
+    resumable_outcomes = ("judged", "orphaned", "unresolved", "no_evidence")
+    results: list[dict | None] = [None] * len(pairs)
+    restored_count = 0
 
-    if workers <= 1:
-        results = [_verify_pair(i, pair) for i, pair in enumerate(pairs, 1)]
-    else:
-        results = [None] * len(pairs)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            future_to_idx = {
-                executor.submit(_verify_pair, i, pair): i - 1
-                for i, pair in enumerate(pairs, 1)
-            }
-            for future in concurrent.futures.as_completed(future_to_idx):
-                idx = future_to_idx[future]
-                results[idx] = future.result()
+    if not resume:
+        try:
+            if os.path.exists(partial_path):
+                os.unlink(partial_path)
+        except OSError:
+            pass
+    elif os.path.exists(partial_path):
+        try:
+            with open(partial_path, "r", encoding="utf-8") as pf:
+                partial_payload = json.load(pf)
+            if (
+                isinstance(partial_payload, dict)
+                and partial_payload.get("input_sha1") == input_sha1
+                and partial_payload.get("pair_count") == len(pairs)
+                and isinstance(partial_payload.get("completed"), dict)
+            ):
+                for k_idx, saved_entry in partial_payload["completed"].items():
+                    if str(k_idx).isdigit():
+                        idx_num = int(k_idx)
+                        if (
+                            0 <= idx_num < len(pairs)
+                            and isinstance(saved_entry, dict)
+                            and saved_entry.get("outcome") in resumable_outcomes
+                        ):
+                            results[idx_num] = saved_entry
+                            restored_count += 1
+                if restored_count:
+                    logger.info(
+                        "Resumed %d/%d verified citation pair(s) from %s",
+                        restored_count,
+                        len(pairs),
+                        partial_path,
+                    )
+        except Exception as exc:
+            logger.warning("Could not load partial verification checkpoint %s: %s", partial_path, exc)
+
+    def _save_partial_verification() -> None:
+        completed_map = {
+            str(idx_p): entry_p
+            for idx_p, entry_p in enumerate(results)
+            if isinstance(entry_p, dict) and entry_p.get("outcome") in resumable_outcomes
+        }
+        if not completed_map:
+            return
+        try:
+            atomic_write_json(
+                partial_path,
+                {
+                    "input_sha1": input_sha1,
+                    "pair_count": len(pairs),
+                    "completed": completed_map,
+                },
+            )
+        except Exception as exc:
+            logger.warning("Could not write partial verification checkpoint %s: %s", partial_path, exc)
+
+    pending_indices = [idx_p for idx_p in range(len(pairs)) if results[idx_p] is None]
+    from research_assistant.shared.seed_audit import _resolve_verify_concurrency
+
+    workers = _resolve_verify_concurrency(concurrency)
+    workers = max(1, min(workers, len(pending_indices))) if pending_indices else 1
+
+    finished_all = False
+    newly_verified_since_ckpt = 0
+    done_pairs = restored_count
+    if restored_count:
+        pipeline_status.add_event(
+            f"⏩ Resumed {restored_count}/{len(pairs)} previously verified citations from checkpoint"
+        )
+    if pending_indices:
+        pipeline_status.add_event(
+            f"🔍 Verifying {pipeline_status.pluralize(len(pending_indices), 'draft citation')} against source passages…"
+        )
+        pipeline_status.update_progress(
+            item_current=done_pairs,
+            item_total=max(1, len(pairs)),
+            item_unit="citations",
+            substage="Verifying inserted citations against primary passages",
+            detail=f"Checking {pipeline_status.pluralize(len(pending_indices), 'citation')}…",
+        )
+
+    def _draft_verdict_tally() -> str:
+        sup_n = 0
+        flg_n = 0
+        unc_n = 0
+        for r_it in results:
+            if not isinstance(r_it, dict) or r_it.get("outcome") != "judged":
+                continue
+            v = r_it.get("judgement")
+            if v in ("Supports", "Partially supports"):
+                sup_n += 1
+            elif v in ("Contradicts", "Does not support"):
+                flg_n += 1
+            elif v:
+                unc_n += 1
+        if not (sup_n or flg_n or unc_n):
+            return ""
+        bits = [f"{sup_n} supported"]
+        if flg_n:
+            bits.append(f"{flg_n} flagged")
+        if unc_n:
+            bits.append(f"{unc_n} unclear")
+        return ", ".join(bits)
+
+    try:
+        if workers <= 1:
+            for idx_p in pending_indices:
+                if pipeline_status.is_cancel_requested():
+                    if pipeline_status.is_timed_out_requested():
+                        raise pipeline_status.PipelineTimeoutError("Draft verification timed out")
+                    raise pipeline_status.PipelineCancelledError("Draft verification stopped by user")
+                results[idx_p] = _verify_pair(idx_p + 1, pairs[idx_p])
+                done_pairs += 1
+                newly_verified_since_ckpt += 1
+                short_claim = pipeline_status.short_text(pairs[idx_p]["claim"], 60)
+                tally_txt = _draft_verdict_tally()
+                tally_suffix = f" · So far: {tally_txt}" if tally_txt else ""
+                pipeline_status.update_progress(
+                    item_current=done_pairs,
+                    item_total=max(1, len(pairs)),
+                    item_unit="citations",
+                    current_item_name=short_claim,
+                    substage="Verifying inserted citations against primary passages",
+                    detail=f"Verified citation {done_pairs}/{len(pairs)}: {pipeline_status.short_text(short_claim, 42)}{tally_suffix}",
+                )
+                if newly_verified_since_ckpt >= 5:
+                    _save_partial_verification()
+                    newly_verified_since_ckpt = 0
+        else:
+            active_job_id = getattr(pipeline_status._local, "current_job_id", None)
+
+            def _verify_with_ctx(i_num, pair_obj):
+                if active_job_id:
+                    with pipeline_status.job_status_context(active_job_id):
+                        return _verify_pair(i_num, pair_obj)
+                return _verify_pair(i_num, pair_obj)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                future_to_idx = {
+                    executor.submit(_verify_with_ctx, idx_p + 1, pairs[idx_p]): idx_p
+                    for idx_p in pending_indices
+                }
+                for future in concurrent.futures.as_completed(future_to_idx):
+                    idx_p = future_to_idx[future]
+                    results[idx_p] = future.result()
+                    done_pairs += 1
+                    newly_verified_since_ckpt += 1
+                    short_claim = pipeline_status.short_text(pairs[idx_p]["claim"], 60)
+                    tally_txt = _draft_verdict_tally()
+                    tally_suffix = f" · So far: {tally_txt}" if tally_txt else ""
+                    pipeline_status.update_progress(
+                        item_current=done_pairs,
+                        item_total=max(1, len(pairs)),
+                        item_unit="citations",
+                        current_item_name=short_claim,
+                        substage="Verifying inserted citations against primary passages",
+                        detail=f"Verified citation {done_pairs}/{len(pairs)}: {pipeline_status.short_text(short_claim, 42)}{tally_suffix}",
+                    )
+                    if newly_verified_since_ckpt >= 5:
+                        _save_partial_verification()
+                        newly_verified_since_ckpt = 0
+                    if pipeline_status.is_cancel_requested():
+                        for pending_fut in future_to_idx:
+                            if not pending_fut.done():
+                                pending_fut.cancel()
+                        if pipeline_status.is_timed_out_requested():
+                            raise pipeline_status.PipelineTimeoutError("Draft verification timed out")
+                        raise pipeline_status.PipelineCancelledError("Draft verification stopped by user")
+        if pipeline_status.is_cancel_requested():
+            if pipeline_status.is_timed_out_requested():
+                raise pipeline_status.PipelineTimeoutError("Draft verification timed out")
+            raise pipeline_status.PipelineCancelledError("Draft verification stopped by user")
+        finished_all = True
+    finally:
+        if not finished_all:
+            _save_partial_verification()
 
     try:
         downloaded_manifest = _load_downloaded_manifest()
@@ -705,6 +1005,23 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
         entry["reliability_badge"] = rel_eval["badge"]
         entry["reliability_label"] = rel_eval["rating_label"]
         entry["reliability_explanation"] = rel_eval["explanation"]
+        if entry.get("span_cites_others") and entry.get("supporting_span"):
+            from research_assistant.audit.secondhand import (
+                format_secondhand_trace,
+                trace_secondhand_primary_sources,
+            )
+
+            if "secondhand_sources" not in entry:
+                cited_doc = entry.get("document") or (dl_match.get("canonical_document") if dl_match else None)
+                entry["secondhand_sources"] = trace_secondhand_primary_sources(
+                    entry.get("supporting_span"),
+                    cited_doc,
+                    ref_info=entry.get("ref"),
+                    downloaded_manifest=downloaded_manifest,
+                )
+            sh_note = format_secondhand_trace(entry.get("secondhand_sources"))
+            if sh_note and sh_note not in entry["reliability_explanation"]:
+                entry["reliability_explanation"] = f"{entry['reliability_explanation']} {sh_note}".strip()
 
     report = {
         "draft": os.path.abspath(draft_path),
@@ -724,6 +1041,12 @@ def verify_draft(draft_path, citations_path=None, top_k=None,
     md_path = sidecar_path(draft_path, "_verification.md")
     _write_markdown(md_path, report)
     logger.info("Saved verification report to %s", md_path)
+
+    try:
+        if os.path.exists(partial_path):
+            os.unlink(partial_path)
+    except OSError:
+        pass
 
     from research_assistant.shared.metrics import record_metric
 
@@ -890,6 +1213,12 @@ def _entry_block(entry) -> list:
     ]
     if entry.get("reliability_badge"):
         block.append(f"🛡️ **Scientific Reliability:** `{entry['reliability_badge']}` — {entry.get('reliability_explanation', '')}\n")
+    if entry.get("secondhand_sources"):
+        from research_assistant.audit.secondhand import format_secondhand_trace
+
+        sh_md = format_secondhand_trace(entry.get("secondhand_sources"), markdown_links=True)
+        if sh_md:
+            block.append(f"🔗 **Secondhand attribution trace:** {sh_md}\n")
     if entry.get("source_assessment", {}).get("badge"):
         src = entry["source_assessment"]
         block.append(f"🏛️ **Source Quality:** `{src['badge']}` ({src.get('grade_label', '')}) · *{src.get('rationale', '')}*\n")
@@ -942,13 +1271,15 @@ def main():
     parser.add_argument("--draft", required=True, help="Path to the cited draft (.txt).")
     parser.add_argument("--citations", default=None,
                         help="Path to _citations.json. Defaults to the draft's sibling.")
+    parser.add_argument("--bib", default=None,
+                        help="Optional path to a .bib bibliography file for pre-existing \\cite keys.")
     parser.add_argument("--top-k", type=int, default=None,
                         help=f"Chunks judged per source (default {JUDGEMENT_TOP_K}).")
     parser.add_argument("--concurrency", type=int, default=None,
                         help="Parallel worker count (default 1, or CITATION_VERIFY_CONCURRENCY).")
     args = parser.parse_args()
 
-    report = verify_draft(args.draft, args.citations, args.top_k, concurrency=args.concurrency)
+    report = verify_draft(args.draft, args.citations, args.top_k, concurrency=args.concurrency, bib_path=args.bib)
     totals = report["totals"]
     flagged = sum(
         totals.get(j, 0)

@@ -18,7 +18,7 @@ Every claim is decomposed into the same three slots. Do not add, merge, or omit 
 
 If a slot is genuinely absent from the claim — most often `strength`, when the claim only asserts that something exists — set its verdict to `Not applicable`.
 
-For experimental claims, `scope` includes the measurement conditions the result depends on: electrolyte and its concentration, current density or scan rate, potential window, temperature, cell configuration (two- vs three-electrode), and the specific composition or loading tested.
+For empirical, computational, or policy claims, `scope` includes the domain conditions the result depends on — for example: material composition, temperature, electrolyte, or device geometry in physical/materials experiments; patient cohort, organism, dosage, and clinical endpoint in biomedical studies; dataset, model architecture, scale, and evaluation metric in machine learning; or jurisdiction, sample period, and identification regime in economics, law, and policy.
 
 ---
 
@@ -27,10 +27,10 @@ For experimental claims, `scope` includes the measurement conditions the result 
 Compare each slot against what the evidence **explicitly reports**.
 
 **`finding`** — one of:
-* `Supports` — the evidence reports this relationship
-* `Contradicts` — the evidence reports a result inconsistent with it (see the gate in Step 3)
-* `Does not support` — the evidence is on a related topic but reports nothing about this relationship
-* `Insufficient` — the evidence is too fragmentary to tell
+* `Supports` — the evidence reports this relationship (including any stated numerical value or satisfied threshold)
+* `Contradicts` — the evidence reports a result inconsistent with it, including an incompatible numerical measurement or ceiling for the same quantity under matching scope (see the gate in Step 3)
+* `Does not support` — the evidence presents substantive content from the cited paper on the topic, system, or experiment, and that content reports nothing about this relationship
+* `Insufficient` — the evidence is too fragmentary, off-cut, or points only to an unretrieved figure, table, or supplement to tell whether the paper reports this relationship
 
 **`scope`** — one of:
 * `Supports` — the evidence examined the system and conditions the claim covers
@@ -48,7 +48,7 @@ Similarly, when a sentence introduces the citing paper's *own* architecture, des
 * `Insufficient` — the evidence reports the relationship but says nothing about its magnitude, generality, or causal status
 * `Not applicable`
 
-`Contradicts` is available for the `finding` slot only. A mismatch in scope or strength is never a contradiction.
+`Contradicts` is available for the `finding` slot only. A qualitative mismatch in scope or strength is never a contradiction. However, **explicit numerical values, bounds, and physical magnitudes asserted as the result belong in `finding`, not `strength`**: when `scope` matches (`Supports`) and the claim asserts a specific numerical value or threshold (for example, "at least 1,200 F/g" or "a working voltage of 2.2 V") while the evidence measures that same quantity under those conditions and reports an incompatible value or lower ceiling ("623 F/g" or "1.1 V"), set `finding` = `Contradicts` rather than `Partially supports`. Reserve `strength` for qualitative framing (causal vs. hedged attribution such as "may"/"suggests"/"could be attributed to", universal vs. single-case generality, or "substantial" vs. modest qualitative descriptors) — and whenever the evidence hedges a causal or general claim, set `strength` = `Partially supports` rather than rounding up to `Supports`.
 
 ---
 
@@ -78,6 +78,8 @@ Rate how much of what you needed was actually present, independently of the judg
 * `insufficient` — the evidence is too fragmentary or off-topic to assess the claim at all
 
 This field describes the **retrieved evidence**, not the claim. It is what separates a citation problem from a retrieval gap. Results that the cited paper reports only in supplementary tables, figures, or sections not present in the retrieved text count as absent.
+
+When the retrieved evidence contains `[Author Caption — …]` / `[VLM Visual Readout — …]` blocks or attached figure crop image(s), inspect both the visual readout and any attached figure image(s) to verify plotted trends, sub-panel labels, axis units, and numeric values. Always quote `supporting_span` verbatim from a text sentence inside `Citation Evidence` (either from body prose, `[Author Caption — …]`, or `[VLM Visual Readout — …]`) so provenance can be verified deterministically.
 
 ---
 

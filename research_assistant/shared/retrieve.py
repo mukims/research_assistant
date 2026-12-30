@@ -22,6 +22,8 @@ import time
 
 from research_assistant.config import (
     EXCLUDED_FROM_EVIDENCE,
+    HOSTED_BACKENDS,
+    LLM_BACKEND,
     SUMMARY_COLLECTION_NAME,
     DOC_SELECT_K,
     DOC_FLAT_K,
@@ -46,7 +48,13 @@ from research_assistant.prompts import (
 from research_assistant.shared.db import check_embedder, load_search_resources, open_store
 from research_assistant.shared.llm import chat
 from research_assistant.shared.log import get_logger
-from research_assistant.shared.search import hybrid_search, rerank_candidates
+from research_assistant.shared.search import (
+    expand_neighbours,
+    format_chunk_for_context,
+    hybrid_search,
+    rerank_candidates,
+    supplement_intra_doc_lexical_hits,
+)
 
 
 logger = get_logger("retrieve")
@@ -283,18 +291,48 @@ def assign_keys(selected: list[dict]) -> dict:
     return keys
 
 
+def effective_synthesis_per_paper_max_chars(backend: str | None = None) -> int:
+    """Return per-paper passage character budget, scaling safely on hosted 32k+ backends."""
+    if SYNTHESIS_PER_PAPER_MAX_CHARS != 5000:
+        return SYNTHESIS_PER_PAPER_MAX_CHARS
+    eff_backend = (backend or LLM_BACKEND or "").lower()
+    if eff_backend in HOSTED_BACKENDS:
+        return 12000
+    return SYNTHESIS_PER_PAPER_MAX_CHARS
+
+
 def passages_per_paper(query: str, selected: list[dict], per_paper: int) -> dict:
     """One restricted hybrid search per shortlisted paper, so every paper on
     the shortlist is read — the global top-k left four of six unread."""
     collection, bm25, texts, metadatas = load_search_resources()
+    has_live_corpus = (collection is not None) or bool(texts)
     out = {}
     for r in selected:
+        doc_set = {r["document"]}
         hits = hybrid_search(
             query, collection, bm25, texts, metadatas,
-            top_k=per_paper, doc_filter={r["document"]},
+            top_k=per_paper, doc_filter=doc_set,
             exclude_types=EXCLUDED_FROM_EVIDENCE,
         )
-        hits = rerank_candidates(query, hits, top_k=per_paper)
+        if has_live_corpus and hits:
+            hits = supplement_intra_doc_lexical_hits(
+                [query],
+                doc_set,
+                collection,
+                texts,
+                metadatas,
+                hits,
+                exclude_types=EXCLUDED_FROM_EVIDENCE,
+                max_extra=2,
+            )
+        hits = rerank_candidates(query, hits, top_k=per_paper, claim_text=query)
+        if has_live_corpus and hits:
+            hits = expand_neighbours(
+                hits,
+                texts,
+                metadatas,
+                window=1,
+            )
         for h in hits:
             h["key"] = r["key"]
         out[r["key"]] = hits
@@ -303,9 +341,24 @@ def passages_per_paper(query: str, selected: list[dict], per_paper: int) -> dict
 
 def format_passages(hits: list[dict], max_chars: int) -> str:
     parts, total = [], 0
+    seen_pieces: set[str] = set()
     for h in hits:
         m = h.get("metadata") or {}
-        block = f"(p.{m.get('page_first', m.get('page', '?'))}, {m.get('section') or 'text'}) {h.get('text', '')}"
+        primary_txt = format_chunk_for_context(h.get("text", ""), m)
+        cb = str(h.get("context_before") or "").strip()
+        ca = str(h.get("context_after") or "").strip()
+        if cb or ca:
+            pieces = [p for p in (cb, primary_txt, ca) if p and p not in seen_pieces]
+            if not pieces and primary_txt:
+                pieces = [primary_txt]
+            for p in pieces:
+                seen_pieces.add(p)
+            body = "\n".join(pieces)
+        else:
+            if primary_txt:
+                seen_pieces.add(primary_txt)
+            body = primary_txt
+        block = f"(p.{m.get('page_first', m.get('page', '?'))}, {m.get('section') or 'text'}) {body}"
         room = max_chars - total
         if room <= 0:
             break
@@ -326,7 +379,7 @@ def deep_search(query: str, documents, top_k: int = DEFAULT_TOP_K) -> list[dict]
         query, collection, bm25, texts, metadatas,
         top_k=top_k, doc_filter=set(documents),
     )
-    return rerank_candidates(query, hits, top_k=top_k)
+    return rerank_candidates(query, hits, top_k=top_k, claim_text=query)
 
 
 
@@ -336,7 +389,7 @@ def deep_search(query: str, documents, top_k: int = DEFAULT_TOP_K) -> list[dict]
 def paper_notes(query: str, key: str, title: str, hits: list[dict], *, model: str | None = None,
                 backend: str | None = None):
     """One call over one paper's passages. Returns (notes, relevant)."""
-    passages = format_passages(hits, SYNTHESIS_PER_PAPER_MAX_CHARS)
+    passages = format_passages(hits, effective_synthesis_per_paper_max_chars(backend))
     text = chat(
         [{"role": "system", "content": SYNTHESIS_SYSTEM},
          {"role": "user", "content": PAPER_NOTES_USER.format(query=query, key=key, title=title, passages=passages)}],
@@ -482,10 +535,11 @@ def research_answer(query: str, top_k: int = DEFAULT_TOP_K, mode: str | None = N
         blocks = []
         for r in selected:
             hits = passages.get(r["key"]) or []
-            body = format_passages(hits, SYNTHESIS_PER_PAPER_MAX_CHARS) if hits else r.get("summary", "")
+            body = format_passages(hits, effective_synthesis_per_paper_max_chars(backend)) if hits else r.get("summary", "")
             blocks.append(f"[{r['key']}] {keys[r['key']]}\n{body}")
         material = "\n\n".join(blocks)
 
+    emit("drafting", {"count": len(selected)})
     t0 = time.perf_counter()
     answer = synthesise(query, material, len(selected), model=model, backend=backend)
     t_reduce = time.perf_counter() - t0

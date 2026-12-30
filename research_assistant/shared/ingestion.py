@@ -193,7 +193,7 @@ def _ingest_lock():
 
 # Entries arrive already chunked from ingest_v2; these pass straight to the store.
 # "figure_image" carries a precomputed image embedding (see ingest_v2).
-PRECHUNKED_TYPES = ("text_chunk", "caption", "figure_image", "formula")
+PRECHUNKED_TYPES = ("text_chunk", "caption", "figure_image", "formula", "footnote")
 
 
 def process_pdf(
@@ -230,7 +230,157 @@ def process_pdf(
 last_summary_run: dict = {"attempted": 0, "made": 0, "failed": 0, "error": "", "failed_docs": []}
 
 
-def upsert_summaries(per_doc_text: dict, per_doc_citation: dict) -> int:
+def _build_doc_card_from_stats(
+    stats: dict | None,
+    *,
+    role: str = "",
+    fallback_title: str = "",
+    fallback_filename: str = "",
+    batch_note: str = "",
+) -> dict:
+    base = dict(stats) if isinstance(stats, dict) else {}
+    title = str(base.get("title") or fallback_title or fallback_filename or "Document").strip()
+    filename = str(base.get("filename") or fallback_filename or "").strip()
+    card = {
+        "role": role or str(base.get("role") or "Active PDF"),
+        "title": title,
+        "filename": filename,
+        "pages": int(base.get("pages") or 0),
+        "figures": base.get("figures"),
+        "images": base.get("images") if base.get("images") is not None else base.get("embedded_images"),
+        "images_embedded": base.get("images_embedded"),
+        "tables": base.get("tables"),
+        "formulas": base.get("formulas"),
+        "chunks": base.get("chunks"),
+        "references": base.get("references"),
+        "size_label": str(base.get("size_label") or ""),
+        "extractor": str(base.get("extractor") or base.get("format") or ""),
+        "doi": base.get("doi"),
+        "arxiv_id": base.get("arxiv_id"),
+        "batch_note": batch_note or str(base.get("batch_note") or ""),
+    }
+    return card
+
+
+def _extract_doc_stats_from_entries(
+    entries: list[dict],
+    pdf_path: str,
+    label: str,
+    quick_stats: dict | None = None,
+) -> dict:
+    from research_assistant.shared.pdf_metadata import inspect_pdf_stats
+
+    for e in reversed(entries or []):
+        if isinstance(e, dict) and e.get("type") == "summary_source" and isinstance(e.get("doc_stats"), dict):
+            ds = dict(e["doc_stats"])
+            if not ds.get("title") and label:
+                ds["title"] = label
+            return ds
+
+    qs = dict(quick_stats) if isinstance(quick_stats, dict) else inspect_pdf_stats(pdf_path, title_hint=label)
+    searchable = [
+        e for e in (entries or [])
+        if isinstance(e, dict) and e.get("type") != "summary_source"
+    ]
+    fig_imgs = sum(1 for e in searchable if e.get("type") == "figure_image")
+    captions = [e for e in searchable if e.get("type") == "caption"]
+    n_tbl = sum(
+        1 for e in captions if str((e.get("meta") or {}).get("figure_kind") or "") == "table"
+    )
+    n_fig = max(fig_imgs, len(captions) - n_tbl)
+    n_form = sum(1 for e in searchable if e.get("type") == "formula")
+    raw_ext = next((str(e.get("extraction") or "") for e in (entries or []) if isinstance(e, dict) and e.get("extraction")), "")
+    ext_map = {
+        "docling": "Docling",
+        "docling_cached": "Docling (cached)",
+        "docling_ocr": "Docling + OCR",
+        "grobid": "GROBID",
+        "pymupdf": "PyMuPDF",
+        "ocr": "OCR",
+    }
+    return {
+        "document": pdf_key(pdf_path),
+        "title": qs.get("title") or label or os.path.basename(pdf_path),
+        "filename": os.path.basename(pdf_path),
+        "pages": int(qs.get("pages") or 0),
+        "figures": n_fig if searchable else None,
+        "images": fig_imgs or qs.get("images"),
+        "images_embedded": fig_imgs,
+        "tables": n_tbl if searchable else None,
+        "formulas": n_form if n_form else None,
+        "chunks": len(searchable),
+        "references": None,
+        "size_bytes": int(qs.get("size_bytes") or 0),
+        "size_label": str(qs.get("size_label") or ""),
+        "extractor": ext_map.get(raw_ext, raw_ext or str(qs.get("format") or "PDF")),
+        "doi": qs.get("doi"),
+        "arxiv_id": qs.get("arxiv_id"),
+    }
+
+
+def _announce_parse_candidates(candidates: dict[str, str], wave_tag: str = "") -> dict[str, dict]:
+    """Inspect candidate PDFs before parsing, log their names & PDF details, and prime status 0/N."""
+    from research_assistant.shared.pdf_metadata import format_pdf_stats_brief, inspect_pdf_stats
+
+    quick_by_path: dict[str, dict] = {}
+    if not candidates:
+        return quick_by_path
+    for p, lbl in candidates.items():
+        quick_by_path[p] = inspect_pdf_stats(p, title_hint=lbl)
+
+    items = list(candidates.items())
+    total_n = len(items)
+    preview_bits: list[str] = []
+    for p, lbl in items[:3]:
+        qs = quick_by_path[p]
+        t_short = pipeline_status.short_text(qs.get("title") or lbl or os.path.basename(p), 52)
+        brief = format_pdf_stats_brief(qs, include_chunks=False)
+        preview_bits.append(f'"{t_short}" ({brief})' if brief else f'"{t_short}"')
+    if total_n > 3:
+        tot_pp = sum(int(v.get("pages") or 0) for v in quick_by_path.values())
+        pp_note = f", {tot_pp} pages total" if tot_pp > 0 else ""
+        pipeline_status.add_event(
+            f"📄 Queued {pipeline_status.pluralize(total_n, 'PDF')} for parsing{pp_note}: "
+            f"{' · '.join(preview_bits)} · +{total_n - 3} more"
+        )
+    else:
+        pipeline_status.add_event(
+            f"📄 Parsing {pipeline_status.pluralize(total_n, 'PDF')}: {' · '.join(preview_bits)}"
+        )
+
+    first_p, first_lbl = items[0]
+    first_qs = quick_by_path[first_p]
+    first_title = pipeline_status.short_text(first_qs.get("title") or first_lbl or os.path.basename(first_p), 68)
+    other_titles = [
+        pipeline_status.short_text(quick_by_path[p].get("title") or l or os.path.basename(p), 44)
+        for p, l in items[1:4]
+    ]
+    more_sfx = f" (+{total_n - 4} more)" if total_n > 4 else ""
+    batch_note = (
+        f"Also queued in batch: {' · '.join(other_titles)}{more_sfx}"
+        if other_titles
+        else ""
+    )
+    doc_card = _build_doc_card_from_stats(
+        first_qs,
+        role=f"{wave_tag}Parsing PDF (1 of {total_n})" if total_n > 1 else f"{wave_tag}Parsing PDF",
+        fallback_title=first_title,
+        fallback_filename=os.path.basename(first_p),
+        batch_note=batch_note,
+    )
+    pipeline_status.update_progress(
+        item_current=0,
+        item_total=total_n,
+        item_unit="papers",
+        current_item_name=first_title,
+        substage=f"{wave_tag}Extracting text, equations, tables & figures",
+        detail=f"Parsing PDF (1/{total_n}): {pipeline_status.short_text(first_title, 48)}…",
+        active_doc=doc_card,
+    )
+    return quick_by_path
+
+
+def upsert_summaries(per_doc_text: dict, per_doc_citation: dict, per_doc_stats: dict | None = None) -> int:
     """One LLM summary per new document, into SUMMARY_COLLECTION_NAME.
 
     This is the coarse "is this paper even relevant" index that retrieval
@@ -262,7 +412,9 @@ def upsert_summaries(per_doc_text: dict, per_doc_citation: dict) -> int:
     total_to_sum = len(to_summarize)
     model_name = SUMMARY_MODEL or LLM_MODEL
     if total_to_sum:
-        pipeline_status.add_event(f"📝 Generating summaries for {total_to_sum} paper(s) with {model_name}…")
+        pipeline_status.add_event(
+            f"📝 Summarizing {pipeline_status.pluralize(total_to_sum, 'paper')} with {model_name}…"
+        )
 
     def _summarize_doc(doc):
         if pipeline_status.is_cancel_requested():
@@ -317,11 +469,22 @@ def upsert_summaries(per_doc_text: dict, per_doc_citation: dict) -> int:
                 for unfinished_doc in to_summarize[idx - 1:]:
                     failed_docs.add(unfinished_doc)
                 break
+            doc_title = pipeline_status.short_text(per_doc_citation.get(doc) or doc, 60)
+            sum_card = _build_doc_card_from_stats(
+                (per_doc_stats or {}).get(doc),
+                role=f"Generating stage-1 summary ({idx} of {total_to_sum})",
+                fallback_title=per_doc_citation.get(doc) or doc,
+                fallback_filename=doc,
+                batch_note=f"Model: {model_name}",
+            )
             pipeline_status.update_progress(
                 item_current=idx,
                 item_total=total_to_sum,
-                current_item_name=doc,
-                detail=f"Generating summary with {model_name} ({idx}/{total_to_sum})",
+                item_unit="summaries",
+                current_item_name=doc_title,
+                substage=f"Summarizing new papers ({model_name})",
+                detail=f"Summarizing paper ({idx}/{total_to_sum}): {pipeline_status.short_text(doc_title, 48)}",
+                active_doc=sum_card,
             )
             doc_id, summary_text, err = _summarize_doc(doc)
             if err:
@@ -345,11 +508,22 @@ def upsert_summaries(per_doc_text: dict, per_doc_citation: dict) -> int:
             for fut in concurrent.futures.as_completed(fut_to_doc):
                 done_count += 1
                 doc_id, summary_text, err = fut.result()
+                doc_title = pipeline_status.short_text(per_doc_citation.get(doc_id) or doc_id, 60)
+                sum_card = _build_doc_card_from_stats(
+                    (per_doc_stats or {}).get(doc_id),
+                    role=f"Generated stage-1 summary ({done_count} of {total_to_sum})",
+                    fallback_title=per_doc_citation.get(doc_id) or doc_id,
+                    fallback_filename=doc_id,
+                    batch_note=f"Model: {model_name}",
+                )
                 pipeline_status.update_progress(
                     item_current=done_count,
                     item_total=total_to_sum,
-                    current_item_name=doc_id,
-                    detail=f"Generating summary with {model_name} ({done_count}/{total_to_sum})",
+                    item_unit="summaries",
+                    current_item_name=doc_title,
+                    substage=f"Summarizing new papers ({model_name})",
+                    detail=f"Summarized paper ({done_count}/{total_to_sum}): {pipeline_status.short_text(doc_title, 48)}",
+                    active_doc=sum_card,
                 )
                 if err:
                     failed += 1
@@ -384,12 +558,15 @@ def upsert_summaries(per_doc_text: dict, per_doc_citation: dict) -> int:
 
     last_summary_run.update(attempted=total_to_sum, made=made, failed=failed, error=last_error, failed_docs=list(failed_docs))
     if made:
-        pipeline_status.add_event(f"✓ Generated {made} paper summaries with {model_name}")
+        pipeline_status.add_event(
+            f"✅ Generated {pipeline_status.pluralize(made, 'paper summary', 'paper summaries')} with {model_name}"
+        )
         logger.info("✓ Wrote %d document summary/-ies.", made)
     if failed:
         # Without a summary a paper is invisible to stage-1 retrieval, so a run
         # that lost them is not a clean success, and must not look like one.
-        msg = f"{failed} of {total_to_sum} summaries failed with {model_name}: {last_error}"
+        short_err = pipeline_status.short_text(last_error, 80)
+        msg = f"{failed} of {total_to_sum} summaries failed with {model_name}: {short_err}"
         logger.warning(msg)
         pipeline_status.add_event(f"⚠️ {msg}")
     return made
@@ -398,27 +575,36 @@ def upsert_summaries(per_doc_text: dict, per_doc_citation: dict) -> int:
 # ─── ChromaDB upsert ─────────────────────────────────────────────────────────
 
 
-def _embed_documents_safe(embeddings, texts: list[str], sub_batch_size: int = 32) -> list[list[float]]:
-    """Embed texts safely in sub-batches, with single-item fallback if a batch fails."""
+def _embed_documents_safe(
+    embeddings,
+    texts: list[str],
+    sub_batch_size: int = 32,
+    max_workers: int | None = None,
+) -> list[list[float]]:
+    """Embed texts safely in sub-batches (concurrently when EMBED_CONCURRENCY > 1), with single-item fallback."""
     if not texts:
         return []
-    results = []
-    for j in range(0, len(texts), sub_batch_size):
-        sub_chunk = texts[j : j + sub_batch_size]
+    step = max(1, int(sub_batch_size))
+    sub_chunks = [texts[j : j + step] for j in range(0, len(texts), step)]
+    default_dim = 1024 if int(getattr(config, "INDEX_VERSION", 3)) >= 5 else 768
+
+    def _embed_sub_chunk(sub_chunk: list[str]) -> tuple[list[list[float]], list[int]]:
         try:
             embs = embeddings.embed_documents(sub_chunk)
-            results.extend(embs)
+            return list(embs), []
         except Exception as e:
             logger.warning(
                 "Sub-batch embedding of %d texts failed (%s); trying one by one...",
                 len(sub_chunk),
                 e,
             )
-            for text in sub_chunk:
+            sub_res: list[list[float]] = []
+            zero_idxs: list[int] = []
+            for idx_local, text in enumerate(sub_chunk):
                 safe_text = (text or "")[:EMBED_MAX_CHARS]
                 try:
                     embs = embeddings.embed_documents([safe_text])
-                    results.extend(embs)
+                    sub_res.extend(embs)
                 except Exception as inner_e:
                     logger.error(
                         "Failed to embed single text chunk: %s. Using query fallback or zero vector.",
@@ -426,10 +612,42 @@ def _embed_documents_safe(embeddings, texts: list[str], sub_batch_size: int = 32
                     )
                     try:
                         emb = embeddings.embed_query(safe_text[:1000])
-                        results.append(emb)
+                        sub_res.append(emb)
                     except Exception:
-                        dim = len(results[0]) if results else 768
-                        results.append([0.0] * dim)
+                        dim = len(sub_res[0]) if sub_res else default_dim
+                        zero_idxs.append(len(sub_res))
+                        sub_res.append([0.0] * dim)
+            return sub_res, zero_idxs
+
+    raw_workers = (
+        int(max_workers)
+        if max_workers is not None
+        else int(getattr(config, "EMBED_CONCURRENCY", 1) or 1)
+    )
+    eff_workers = max(1, min(raw_workers, len(sub_chunks)))
+    if eff_workers <= 1:
+        batch_outputs = [_embed_sub_chunk(sc) for sc in sub_chunks]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            batch_outputs = list(pool.map(_embed_sub_chunk, sub_chunks))
+
+    results: list[list[float]] = []
+    global_zero_positions: list[int] = []
+    observed_dim: int | None = None
+    for sub_vecs, zero_positions in batch_outputs:
+        base_offset = len(results)
+        zero_set = set(zero_positions)
+        for local_pos, vec in enumerate(sub_vecs):
+            if local_pos in zero_set:
+                global_zero_positions.append(base_offset + local_pos)
+            elif observed_dim is None and vec:
+                observed_dim = len(vec)
+        results.extend(sub_vecs)
+
+    if observed_dim is not None and global_zero_positions:
+        for g_pos in global_zero_positions:
+            if len(results[g_pos]) != observed_dim:
+                results[g_pos] = [0.0] * observed_dim
     return results
 
 
@@ -460,13 +678,17 @@ def upsert_corpus(corpus: list[dict]):
 
     # One summary_source entry per document feeds the stage-1 summary index.
     total_corpus = []
-    per_doc_text, per_doc_citation = {}, {}
+    per_doc_text, per_doc_citation, per_doc_stats = {}, {}, {}
     for entry in corpus:
         if entry["type"] in PRECHUNKED_TYPES:
             total_corpus.append(entry)
+            if entry.get("document") and entry.get("citation"):
+                per_doc_citation.setdefault(entry["document"], entry["citation"])
         elif entry["type"] == "summary_source":
             per_doc_text[entry["document"]] = entry.get("content") or ""
             per_doc_citation.setdefault(entry["document"], entry["citation"])
+            if isinstance(entry.get("doc_stats"), dict):
+                per_doc_stats[entry["document"]] = dict(entry["doc_stats"])
 
     chunk_time = time.perf_counter() - t0
     logger.info("Prepared %d entries in %.1fs", len(total_corpus), chunk_time)
@@ -542,43 +764,148 @@ def upsert_corpus(corpus: list[dict]):
             current_index += 1
 
     inserted_count = 0
+    unembedded_docs: set[str] = set()
     if documents:
         db_name = "LanceDB" if is_lance else "ChromaDB"
+        chunk_cnt_str = pipeline_status.pluralize(len(documents), "chunk")
         logger.info("Embedding and ingesting %d chunks into %s…", len(documents), db_name)
+
+        ordered_embed_docs: list[str] = []
+        chunks_by_doc: dict[str, int] = {}
+        for m in metadatas:
+            dk = str((m or {}).get("document") or "")
+            if not dk:
+                continue
+            if dk not in chunks_by_doc:
+                ordered_embed_docs.append(dk)
+                chunks_by_doc[dk] = 0
+            chunks_by_doc[dk] += 1
+
+        def _make_embed_doc_card(slice_metas: list[dict]) -> tuple[str, dict | None]:
+            if not ordered_embed_docs:
+                return "", None
+            slice_docs: list[str] = []
+            for sm in slice_metas:
+                sdk = str((sm or {}).get("document") or "")
+                if sdk and sdk not in slice_docs:
+                    slice_docs.append(sdk)
+            primary_dk = slice_docs[0] if slice_docs else ordered_embed_docs[0]
+            p_stats = dict(per_doc_stats.get(primary_dk) or {})
+            p_title = str(p_stats.get("title") or per_doc_citation.get(primary_dk) or primary_dk)
+            if "chunks" not in p_stats or not p_stats.get("chunks"):
+                p_stats["chunks"] = chunks_by_doc.get(primary_dk, 0)
+
+            n_wave_docs = len(ordered_embed_docs)
+            if n_wave_docs <= 1:
+                role = "Embedding passages into semantic index"
+                b_note = ""
+                item_lbl = pipeline_status.short_text(p_title, 68)
+            else:
+                pos = ordered_embed_docs.index(primary_dk) + 1 if primary_dk in ordered_embed_docs else 1
+                role = f"Embedding passages · Paper {pos} of {n_wave_docs} in batch"
+                tot_pp = sum(int((per_doc_stats.get(d) or {}).get("pages") or 0) for d in ordered_embed_docs)
+                tot_fig = sum(int((per_doc_stats.get(d) or {}).get("figures") or 0) for d in ordered_embed_docs)
+                tot_tbl = sum(int((per_doc_stats.get(d) or {}).get("tables") or 0) for d in ordered_embed_docs)
+                wave_bits = [pipeline_status.pluralize(n_wave_docs, "document")]
+                if tot_pp > 0:
+                    wave_bits.append(pipeline_status.pluralize(tot_pp, "page"))
+                if tot_fig > 0:
+                    wave_bits.append(pipeline_status.pluralize(tot_fig, "figure"))
+                if tot_tbl > 0:
+                    wave_bits.append(pipeline_status.pluralize(tot_tbl, "table"))
+                wave_bits.append(chunk_cnt_str)
+                others = [
+                    pipeline_status.short_text(
+                        (per_doc_stats.get(d) or {}).get("title") or per_doc_citation.get(d) or d, 42
+                    )
+                    for d in ordered_embed_docs
+                    if d != primary_dk
+                ]
+                also_part = f" · Also in batch: {', '.join(others[:2])}" if others else ""
+                if len(others) > 2:
+                    also_part += f" (+{len(others) - 2} more)"
+                b_note = f"Batch total: {' · '.join(wave_bits)}{also_part}"
+                extra_in_slice = f" (+{len(slice_docs) - 1} more)" if len(slice_docs) > 1 else ""
+                item_lbl = f"{pipeline_status.short_text(p_title, 58)}{extra_in_slice}"
+
+            card = _build_doc_card_from_stats(
+                p_stats,
+                role=role,
+                fallback_title=p_title,
+                fallback_filename=str(p_stats.get("filename") or primary_dk),
+                batch_note=b_note,
+            )
+            return item_lbl, card
+
+        embed_workers = max(1, int(getattr(config, "EMBED_CONCURRENCY", 1) or 1))
+        sub_batch_sz = 16 if embed_workers > 1 else 32
+        outer_batch_sz = max(EMBED_BATCH_SIZE, sub_batch_sz * embed_workers * 2)
+        init_item_lbl, init_embed_card = _make_embed_doc_card(metadatas[:outer_batch_sz])
         pipeline_status.update_progress(
             item_current=0,
             item_total=len(documents),
-            current_item_name=f"{db_name} Vectors",
-            detail=f"Embedding {len(documents)} chunks",
+            item_unit="chunks",
+            current_item_name=init_item_lbl,
+            substage="Building semantic search vectors",
+            detail=f"Embedding text & figure passages (0/{len(documents):,})…",
+            active_doc=init_embed_card,
         )
-        pipeline_status.add_event(f"🧠 Embedding {len(documents)} chunks into {db_name}…")
+        if 1 <= len(ordered_embed_docs) <= 3:
+            doc_names_str = ", ".join(
+                f'"{pipeline_status.short_text((per_doc_stats.get(d) or {}).get("title") or per_doc_citation.get(d) or d, 46)}"'
+                for d in ordered_embed_docs
+            )
+            pipeline_status.add_event(f"🧠 Embedding {chunk_cnt_str} for hybrid search ({doc_names_str})…")
+        elif len(ordered_embed_docs) > 3:
+            pipeline_status.add_event(
+                f"🧠 Embedding {chunk_cnt_str} across {pipeline_status.pluralize(len(ordered_embed_docs), 'paper')} for hybrid search…"
+            )
+        else:
+            pipeline_status.add_event(f"🧠 Embedding {chunk_cnt_str} for hybrid search…")
         embed_t0 = time.perf_counter()
-        for i in range(0, len(documents), EMBED_BATCH_SIZE):
+        for i in range(0, len(documents), outer_batch_sz):
             if pipeline_status.is_cancel_requested():
                 logger.info("Embedding stopped early by user request at chunk %d/%d", i, len(documents))
+                for rem_meta in metadatas[i:]:
+                    doc_id = (rem_meta or {}).get("document")
+                    if doc_id:
+                        unembedded_docs.add(doc_id)
                 break
-            batch_embed_texts = embed_texts[i : i + EMBED_BATCH_SIZE]
-            batch_ready = precomputed[i : i + EMBED_BATCH_SIZE]
+            batch_embed_texts = embed_texts[i : i + outer_batch_sz]
+            batch_ready = precomputed[i : i + outer_batch_sz]
             todo = [t for t, v in zip(batch_embed_texts, batch_ready) if v is None]
-            fresh = iter(_embed_documents_safe(embeddings, todo))
+            fresh = iter(
+                _embed_documents_safe(
+                    embeddings,
+                    todo,
+                    sub_batch_size=sub_batch_sz,
+                    max_workers=embed_workers,
+                )
+            )
             batch_embs = [v if v is not None else next(fresh) for v in batch_ready]
-            batch_docs = documents[i : i + EMBED_BATCH_SIZE]
+            batch_docs = documents[i : i + outer_batch_sz]
+            batch_metas = metadatas[i : i + outer_batch_sz]
             collection.add(
                 embeddings=batch_embs,
                 documents=batch_docs,
-                metadatas=metadatas[i : i + EMBED_BATCH_SIZE],
-                ids=ids[i : i + EMBED_BATCH_SIZE],
+                metadatas=batch_metas,
+                ids=ids[i : i + outer_batch_sz],
             )
             inserted_count += len(batch_docs)
-            batch_end = min(i + EMBED_BATCH_SIZE, len(documents))
+            batch_end = min(i + outer_batch_sz, len(documents))
+            cur_item_lbl, cur_embed_card = _make_embed_doc_card(batch_metas)
             pipeline_status.update_progress(
                 item_current=batch_end,
                 item_total=len(documents),
-                detail=f"Embedding {len(documents)} chunks ({batch_end}/{len(documents)})",
+                item_unit="chunks",
+                current_item_name=cur_item_lbl,
+                substage="Building semantic search vectors",
+                detail=f"Embedding text & figure passages ({batch_end:,}/{len(documents):,})…",
+                active_doc=cur_embed_card,
             )
         elapsed = time.perf_counter() - t0
         embed_elapsed = time.perf_counter() - embed_t0
-        pipeline_status.add_event(f"✅ Embedded and indexed {inserted_count} chunks")
+        pipeline_status.add_event(f"✅ Embedded and indexed {pipeline_status.pluralize(inserted_count, 'chunk')}")
         logger.info(
             "✓ Ingested %d chunks into %s in %.1fs (embed: %.1fs, total: %.1fs)",
             inserted_count, db_name, elapsed, embed_elapsed, elapsed,
@@ -593,7 +920,7 @@ def upsert_corpus(corpus: list[dict]):
 
     # Stage-1 summary index — one model call per new document.
     try:
-        upsert_summaries(per_doc_text, per_doc_citation)
+        upsert_summaries(per_doc_text, per_doc_citation, per_doc_stats=per_doc_stats)
     except Exception as e:
         logger.error("Summary index update failed: %s", e)
         pipeline_status.add_event(f"⚠️ Summary index update failed: {e}")
@@ -603,6 +930,14 @@ def upsert_corpus(corpus: list[dict]):
         last_summary_run.update(
             failed=max(last_summary_run.get("failed", 0), len(failed_doc_ids), 1),
             error=str(e),
+            failed_docs=list(failed_doc_ids),
+        )
+
+    if unembedded_docs:
+        failed_doc_ids = set(last_summary_run.get("failed_docs", []))
+        failed_doc_ids.update(unembedded_docs)
+        last_summary_run.update(
+            failed=max(last_summary_run.get("failed", 0), len(failed_doc_ids)),
             failed_docs=list(failed_doc_ids),
         )
 
@@ -653,19 +988,23 @@ def rebuild_bm25(full: bool = False):
     t0 = time.perf_counter()
     logger.info("Refreshing LanceDB Tantivy FTS index…")
     pipeline_status.update_progress(
-        current_item_name="FTS Index",
-        detail="Refreshing Tantivy full-text search index…",
+        current_item_name="",
+        substage="Updating full-text keyword index",
+        detail="Refreshing full-text keyword search index…",
     )
-    pipeline_status.add_event("📚 Refreshing Tantivy FTS index…")
     store_client = open_store()
     collection = store_client.get_collection(name=COLLECTION_NAME)
 
     if full and hasattr(collection, "create_fts_index"):
         collection.create_fts_index("text", replace=True)
-        pipeline_status.add_event("📚 Rebuilt LanceDB Tantivy FTS index")
+        pipeline_status.add_event("📚 Rebuilt full-text search index")
     elif hasattr(collection, "ensure_fts_index"):
         if collection.ensure_fts_index("text"):
-            pipeline_status.add_event("📚 Built LanceDB Tantivy FTS index")
+            pipeline_status.add_event("📚 Built full-text search index")
+        else:
+            pipeline_status.add_event("📚 Updated full-text search index")
+    else:
+        pipeline_status.add_event("📚 Updated full-text search index")
 
     from research_assistant.shared.db import clear_search_cache
     clear_search_cache()
@@ -775,18 +1114,26 @@ def ingest_pdfs(
                             "%sSkipping %d already-ingested PDF(s); %d to process.",
                             log_prefix, res["skipped"], len(remaining),
                         )
+                        if remaining:
+                            pipeline_status.add_event(
+                                f"♻️ Skipping {pipeline_status.pluralize(res['skipped'], 'paper')} already indexed in library; "
+                                f"parsing {pipeline_status.pluralize(len(remaining), 'new paper')}…"
+                            )
                     candidates = remaining
 
                 if not candidates:
                     logger.info("%sNothing to ingest.", log_prefix)
                     if res["skipped"]:
+                        skip_str = pipeline_status.pluralize(res["skipped"], "paper")
                         pipeline_status.add_event(
-                            f"ℹ️ All {res['skipped']} PDF(s) already indexed into corpus"
+                            f"ℹ️ All {skip_str} already indexed in shared library"
                         )
                         pipeline_status.update_progress(
                             item_current=0,
                             item_total=0,
-                            detail=f"All {res['skipped']} PDF(s) already ingested, skipping",
+                            item_unit="papers",
+                            substage="",
+                            detail=f"All {skip_str} already indexed in shared library",
                         )
                     early_exit = True
                 else:
@@ -800,7 +1147,8 @@ def ingest_pdfs(
                             total_steps=5,
                             item_total=len(candidates),
                             item_current=0,
-                            detail=f"Starting ingestion of {len(candidates)} PDF(s)",
+                            item_unit="papers",
+                            detail=f"Starting ingestion of {pipeline_status.pluralize(len(candidates), 'paper')}",
                         )
 
                     if not is_grobid_alive():
@@ -858,243 +1206,526 @@ def ingest_pdfs(
                                 early_exit = True
 
             if not early_exit:
-                # ── Stage 2: Parallel Parse OUTSIDE _ingest_lock() ────────────
-                corpus = []
-                scanned_or_empty = []
-                try:
-                    if workers <= 1:
-                        logger.info("%sProcessing %d PDF(s) sequentially…", log_prefix, len(candidates))
-                        for i, (path, label) in enumerate(candidates.items(), 1):
-                            if pipeline_status.is_cancel_requested():
-                                logger.info(
-                                    "%sIngestion stopped early by user request at PDF %d/%d",
-                                    log_prefix, i, len(candidates),
-                                )
-                                pipeline_status.add_event(
-                                    f"⏹️ Ingestion stopped by user ({i-1}/{len(candidates)} processed)"
-                                )
-                                break
-                            name = os.path.basename(path)
-                            pipeline_status.update_progress(
-                                item_current=i,
-                                item_total=len(candidates),
-                                current_item_name=label or name,
-                                detail=f"Parsing PDF [{i}/{len(candidates)}]: {name}",
-                            )
-                            logger.info("%s[%d/%d] %s", log_prefix, i, len(candidates), name)
-                            try:
-                                entries = process_pdf(
-                                    path,
-                                    label,
-                                    enable_ocr=enable_ocr,
-                                    ocr_engine=ocr_engine,
-                                )
-                                if not entries:
-                                    scanned_or_empty.append(name)
-                                corpus.extend(entries)
-                            except Exception as e:
-                                if pipeline_status.is_cancellation(e):
-                                    raise
-                                logger.error("%sFailed to parse %s: %s", log_prefix, path, e)
-                                res["failed"].append(path)
-                    else:
+                from research_assistant.shared.ingest_v2 import EXTRACTION_MODES_V2 as modes
+
+                mode_aliases = {"docling_cached": "docling", "docling_ocr": "ocr"}
+                total_by_mode = {mode: set() for mode in modes}
+                total_fell_back: set[str] = set()
+                total_scanned_or_empty: list[str] = []
+                total_duplicates: list[dict] = list(pre_duplicates)
+                total_figure_images = 0
+                total_processed = 0
+                total_kept_count = 0
+                had_any_wave_candidates = False
+                had_summary_run = False
+                total_summaries = {
+                    "attempted": 0,
+                    "made": 0,
+                    "failed": 0,
+                    "error": "",
+                    "failed_docs": [],
+                }
+
+                candidate_items = list(candidates.items())
+                total_candidates = len(candidate_items)
+                wave_size = max(1, int(getattr(config, "INGEST_CHECKPOINT_BATCH", 8)))
+                commit_state_lock = threading.Lock()
+                active_job_id = getattr(pipeline_status._local, "current_job_id", None)
+                parsed_doc_stats_all: list[dict] = []
+                quick_stats_by_path = _announce_parse_candidates(candidates)
+
+                def _commit_parsed_wave(
+                    wave_candidates: dict[str, str],
+                    corpus: list[dict],
+                    scanned_or_empty: list[str],
+                    parsed_in_wave: set[str],
+                    span_start: int,
+                    span_end: int,
+                ) -> None:
+                    # If cancel/timeout hit before commit begins, do not commit an unembedded
+                    # partial wave — previously completed waves are already checkpointed in manifest.
+                    if pipeline_status.is_cancel_requested():
                         logger.info(
-                            "%sProcessing %d PDF(s) with %d workers…",
-                            log_prefix, len(candidates), workers,
+                            "%sSkipping Stage 3 commit for interrupted wave (%d-%d); prior waves preserved.",
+                            log_prefix,
+                            span_start,
+                            span_end,
                         )
-                        with _make_process_pool(workers) as executor:
-                            futures = {
-                                executor.submit(
-                                    process_pdf,
-                                    path,
-                                    label,
-                                    None,
-                                    enable_ocr,
-                                    ocr_engine,
-                                ): (path, label)
-                                for path, label in candidates.items()
+                        return
+
+                    # ── Stage 3: Atomic Commit INSIDE _ingest_lock() ──────────────
+                    with _ingest_lock():
+                        if skip_ingested and wave_candidates:
+                            with commit_state_lock:
+                                failed_paths_stage2 = set(res["failed"])
+                            already = get_ingested_documents()
+                            newly_already = {
+                                p for p in wave_candidates
+                                if p not in failed_paths_stage2 and pdf_key(p) in already
                             }
-                            completed_count = 0
-                            for future in concurrent.futures.as_completed(futures):
+                            if newly_already:
+                                skipped_doc_keys = {pdf_key(p) for p in newly_already}
+                                with commit_state_lock:
+                                    res["skipped"] += len(newly_already)
+                                wave_candidates = {
+                                    p: l for p, l in wave_candidates.items() if p not in newly_already
+                                }
+                                corpus = [
+                                    e for e in corpus if e.get("document") not in skipped_doc_keys
+                                ]
+                                logger.info(
+                                    "%sSkipping %d PDF(s) committed concurrently during parsing; %d remaining in wave.",
+                                    log_prefix, len(newly_already), len(wave_candidates),
+                                )
+
+                        if wave_candidates:
+                            nonlocal had_any_wave_candidates, total_figure_images, total_processed
+                            nonlocal total_kept_count, had_summary_run
+
+                            if require_grobid:
+                                fell_back = {
+                                    e["document"]
+                                    for e in corpus
+                                    if e.get("extraction") == "pymupdf" and e.get("document")
+                                }
+                                corpus = [e for e in corpus if e.get("document") not in fell_back]
+                                with commit_state_lock:
+                                    total_fell_back.update(fell_back)
+                                    res["failed"].extend(
+                                        p for p in wave_candidates if pdf_key(p) in fell_back and p not in res["failed"]
+                                    )
+                                if fell_back:
+                                    logger.warning(
+                                        "%s%d document(s) could not be read by GROBID and were not stored: %s",
+                                        log_prefix, len(fell_back), ", ".join(sorted(fell_back)[:5]),
+                                    )
+
+                            wave_by_mode = {mode: set() for mode in modes}
+                            for entry in corpus:
+                                raw_mode = entry.get("extraction")
+                                docs = wave_by_mode.get(mode_aliases.get(raw_mode, raw_mode))
+                                if docs is not None and entry.get("document"):
+                                    docs.add(entry["document"])
+                            wave_fig_imgs = sum(
+                                1 for e in corpus if e.get("type") == "figure_image"
+                            )
+
+                            with commit_state_lock:
+                                failed_set = set(res["failed"])
+                            valid_candidates = {
+                                p: l for p, l in wave_candidates.items()
+                                if p not in failed_set and p in parsed_in_wave
+                            }
+                            wave_processed = len(valid_candidates)
+
+                            if wave_by_mode.get("ocr"):
+                                logger.info(
+                                    "%s%d of %d document(s) extracted via OCR (%s).",
+                                    log_prefix,
+                                    len(wave_by_mode["ocr"]),
+                                    wave_processed,
+                                    ocr_engine or "easyocr",
+                                )
+
+                            if wave_by_mode["pymupdf"]:
+                                logger.warning(
+                                    "%s%d of %d document(s) fell back to PyMuPDF extraction — no sections, "
+                                    "captions or figures for them, and the bibliography may be in the text. "
+                                    "Check GROBID at the configured GROBID_SERVER.",
+                                    log_prefix, len(wave_by_mode["pymupdf"]), wave_processed,
+                                )
+
+                            kept_candidates, corpus, duplicates, kept_headers = _drop_title_duplicates(
+                                valid_candidates, corpus, log_prefix=log_prefix, headers=pre_headers
+                            )
+
+                            with commit_state_lock:
+                                had_any_wave_candidates = True
+                                total_scanned_or_empty.extend(scanned_or_empty)
+                                for mode, docs in wave_by_mode.items():
+                                    total_by_mode[mode].update(docs)
+                                total_figure_images += wave_fig_imgs
+                                total_processed += wave_processed
+                                total_duplicates.extend(duplicates)
+                                total_kept_count += len(kept_candidates)
+
+                            if corpus:
+                                last_summary_run.update(
+                                    attempted=0, made=0, failed=0, error="", failed_docs=[]
+                                )
+                                wave_inserted = upsert_corpus(corpus)
+                                with commit_state_lock:
+                                    res["inserted"] += wave_inserted
+                                    had_summary_run = True
+                                    total_summaries["attempted"] += int(last_summary_run.get("attempted", 0) or 0)
+                                    total_summaries["made"] += int(last_summary_run.get("made", 0) or 0)
+                                    total_summaries["failed"] += int(last_summary_run.get("failed", 0) or 0)
+                                    if last_summary_run.get("error"):
+                                        total_summaries["error"] = str(last_summary_run.get("error"))
+                                    for fd in last_summary_run.get("failed_docs", []):
+                                        if fd not in total_summaries["failed_docs"]:
+                                            total_summaries["failed_docs"].append(fd)
+                                logger.info("%sInserted %d new chunk(s).", log_prefix, wave_inserted)
+                            else:
+                                last_summary_run.update(
+                                    attempted=0, made=0, failed=0, error="", failed_docs=[]
+                                )
+                                logger.info("%sNo content extracted from the processed PDF(s).", log_prefix)
+
+                            with commit_state_lock:
+                                failed_paths = set(res["failed"])
+                            failed_summary_docs = set(last_summary_run.get("failed_docs", []))
+                            if last_summary_run.get("failed", 0) > 0 and not failed_summary_docs:
+                                failed_summary_docs = {
+                                    entry.get("document") for entry in corpus if entry.get("document")
+                                }
+                            if failed_summary_docs:
+                                logger.warning(
+                                    "Excluding %d paper(s) from manifest because summary generation failed or was cancelled.",
+                                    len(failed_summary_docs),
+                                )
+                            if pipeline_status.is_cancel_requested():
+                                docs_in_corpus = {
+                                    entry.get("document") for entry in corpus if entry.get("document")
+                                }
+                                marked = [
+                                    path for path in kept_candidates
+                                    if path not in failed_paths
+                                    and pdf_key(path) in docs_in_corpus
+                                    and pdf_key(path) not in failed_summary_docs
+                                ]
+                            else:
+                                marked = [
+                                    path for path in kept_candidates
+                                    if path not in failed_paths
+                                    and pdf_key(path) not in failed_summary_docs
+                                ]
+                            if marked:
+                                manifest.add_many(pdf_key(path) for path in marked)
+                                _add_ingested_to_paper_index(marked, kept_headers)
+
+                def _commit_parsed_wave_with_ctx(
+                    wave_candidates: dict[str, str],
+                    corpus: list[dict],
+                    scanned_or_empty: list[str],
+                    parsed_in_wave: set[str],
+                    span_start: int,
+                    span_end: int,
+                ) -> None:
+                    if active_job_id:
+                        with pipeline_status.job_status_context(active_job_id):
+                            _commit_parsed_wave(
+                                wave_candidates, corpus, scanned_or_empty, parsed_in_wave, span_start, span_end
+                            )
+                    else:
+                        _commit_parsed_wave(
+                            wave_candidates, corpus, scanned_or_empty, parsed_in_wave, span_start, span_end
+                        )
+
+                if workers <= 1:
+                    for wave_start in range(0, total_candidates, wave_size):
+                        if pipeline_status.is_cancel_requested():
+                            logger.info(
+                                "%sIngestion stopped before wave at %d/%d.",
+                                log_prefix, wave_start, total_candidates,
+                            )
+                            break
+
+                        wave_candidates = dict(candidate_items[wave_start : wave_start + wave_size])
+                        corpus: list[dict] = []
+                        scanned_or_empty: list[str] = []
+                        parsed_in_wave: set[str] = set()
+
+                        # ── Stage 2: Sequential Parse OUTSIDE _ingest_lock() ──────────
+                        try:
+                            logger.info(
+                                "%sProcessing %d PDF(s) sequentially (wave %d-%d of %d)…",
+                                log_prefix,
+                                len(wave_candidates),
+                                wave_start + 1,
+                                wave_start + len(wave_candidates),
+                                total_candidates,
+                            )
+                            for rel_idx, (path, label) in enumerate(wave_candidates.items(), 1):
+                                global_idx = wave_start + rel_idx
                                 if pipeline_status.is_cancel_requested():
                                     logger.info(
-                                        "%sIngestion stopped early by user request (cancelling pending jobs)",
-                                        log_prefix,
+                                        "%sIngestion stopped early by user request at PDF %d/%d",
+                                        log_prefix, global_idx, total_candidates,
                                     )
-                                    for f in futures:
-                                        f.cancel()
                                     pipeline_status.add_event(
-                                        f"⏹️ Ingestion stopped by user ({completed_count}/{len(candidates)} processed)"
+                                        f"⏹️ Ingestion stopped by user ({global_idx - 1}/{total_candidates} processed)"
                                     )
                                     break
-                                path, label = futures[future]
                                 name = os.path.basename(path)
-                                completed_count += 1
-                                pipeline_status.update_progress(
-                                    item_current=completed_count,
-                                    item_total=len(candidates),
-                                    current_item_name=label or name,
-                                    detail=f"Parsed [{completed_count}/{len(candidates)}]: {name}",
+                                quick_st = quick_stats_by_path.get(path) or {}
+                                disp_title = pipeline_status.short_text(quick_st.get("title") or label or name, 64)
+                                total_waves = max(1, (total_candidates + wave_size - 1) // wave_size)
+                                cur_wave = (wave_start // wave_size) + 1
+                                wave_tag = f"Wave {cur_wave}/{total_waves} · " if total_waves > 1 else ""
+                                pre_card = _build_doc_card_from_stats(
+                                    quick_st,
+                                    role=f"{wave_tag}Parsing PDF ({global_idx} of {total_candidates})",
+                                    fallback_title=disp_title,
+                                    fallback_filename=name,
                                 )
+                                pipeline_status.update_progress(
+                                    item_current=global_idx - 1,
+                                    item_total=total_candidates,
+                                    item_unit="papers",
+                                    current_item_name=disp_title,
+                                    substage=f"{wave_tag}Extracting text, equations, tables & figures",
+                                    detail=f"Parsing paper ({global_idx}/{total_candidates}): {pipeline_status.short_text(disp_title, 48)}",
+                                    active_doc=pre_card,
+                                )
+                                logger.info("%s[%d/%d] %s", log_prefix, global_idx, total_candidates, name)
                                 try:
-                                    entries = future.result()
+                                    entries = process_pdf(
+                                        path,
+                                        label,
+                                        enable_ocr=enable_ocr,
+                                        ocr_engine=ocr_engine,
+                                    )
+                                    parsed_in_wave.add(path)
                                     if not entries:
                                         scanned_or_empty.append(name)
                                     corpus.extend(entries)
-                                except Exception as e:
-                                    logger.error("%sWorker failed on %s: %s", log_prefix, path, e)
-                                    res["failed"].append(path)
-                finally:
-                    docling_extract.release_converters()
+                                    d_stats = _extract_doc_stats_from_entries(entries, path, label, quick_stats=quick_st)
+                                    parsed_doc_stats_all.append(d_stats)
+                                    from research_assistant.shared.pdf_metadata import format_pdf_stats_brief
 
-                # ── Stage 3: Atomic Commit INSIDE _ingest_lock() ──────────────
-                with _ingest_lock():
-                    if skip_ingested and candidates:
-                        failed_paths_stage2 = set(res["failed"])
-                        already = get_ingested_documents()
-                        newly_already = {
-                            p for p in candidates
-                            if p not in failed_paths_stage2 and pdf_key(p) in already
-                        }
-                        if newly_already:
-                            skipped_doc_keys = {pdf_key(p) for p in newly_already}
-                            res["skipped"] += len(newly_already)
-                            candidates = {
-                                p: l for p, l in candidates.items() if p not in newly_already
-                            }
-                            corpus = [
-                                e for e in corpus if e.get("document") not in skipped_doc_keys
-                            ]
-                            logger.info(
-                                "%sSkipping %d PDF(s) committed concurrently during parsing; %d remaining.",
-                                log_prefix, len(newly_already), len(candidates),
+                                    done_title = pipeline_status.short_text(d_stats.get("title") or disp_title, 64)
+                                    done_brief = format_pdf_stats_brief(d_stats, include_chunks=True)
+                                    pipeline_status.add_event(
+                                        f'📑 Parsed "{pipeline_status.short_text(done_title, 54)}"'
+                                        + (f" — {done_brief}" if done_brief else "")
+                                    )
+                                    pipeline_status.update_progress(
+                                        item_current=global_idx,
+                                        item_total=total_candidates,
+                                        item_unit="papers",
+                                        current_item_name=done_title,
+                                        substage=f"{wave_tag}Extracting text, equations, tables & figures",
+                                        detail=f"Parsed paper ({global_idx}/{total_candidates}): {pipeline_status.short_text(done_title, 48)}",
+                                        active_doc=_build_doc_card_from_stats(
+                                            d_stats,
+                                            role=f"{wave_tag}Parsed PDF ({global_idx} of {total_candidates})",
+                                            fallback_title=done_title,
+                                            fallback_filename=name,
+                                        ),
+                                    )
+                                except Exception as e:
+                                    if pipeline_status.is_cancellation(e):
+                                        raise
+                                    logger.error("%sFailed to parse %s: %s", log_prefix, path, e)
+                                    res["failed"].append(path)
+                        finally:
+                            docling_extract.release_converters()
+
+                        _commit_parsed_wave(
+                            wave_candidates,
+                            corpus,
+                            scanned_or_empty,
+                            parsed_in_wave,
+                            wave_start + 1,
+                            wave_start + len(wave_candidates),
+                        )
+                        if pipeline_status.is_cancel_requested():
+                            break
+                elif total_candidates > 0:
+                    # ── Stage 2 + 3 (workers > 1): Continuous Parse Pool + Pipelined Commit ──
+                    # Submitting all candidate PDFs to a single pool eliminates wave-barrier
+                    # straggler stalls and repeated process spawns, while a 1-thread background
+                    # committer overlaps embedding and summarization of each completed batch
+                    # with ongoing Docling parsing of the remaining PDFs.
+                    pool_workers = min(workers, total_candidates)
+                    logger.info(
+                        "%sProcessing %d PDF(s) with %d workers (checkpoint batch %d)…",
+                        log_prefix,
+                        total_candidates,
+                        pool_workers,
+                        wave_size,
+                    )
+                    batch_candidates: dict[str, str] = {}
+                    batch_corpus: list[dict] = []
+                    batch_scanned: list[str] = []
+                    batch_parsed: set[str] = set()
+                    batch_span_start = 1
+                    inflight_commit: concurrent.futures.Future | None = None
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as commit_pool:
+                        try:
+                            with _make_process_pool(pool_workers) as executor:
+                                futures = {
+                                    executor.submit(
+                                        process_pdf,
+                                        path,
+                                        label,
+                                        None,
+                                        enable_ocr,
+                                        ocr_engine,
+                                    ): (path, label)
+                                    for path, label in candidate_items
+                                }
+                                completed_count = 0
+                                for future in concurrent.futures.as_completed(futures):
+                                    if pipeline_status.is_cancel_requested():
+                                        logger.info(
+                                            "%sIngestion stopped early by user request (cancelling pending jobs)",
+                                            log_prefix,
+                                        )
+                                        for f in futures:
+                                            f.cancel()
+                                        pipeline_status.add_event(
+                                            f"⏹️ Ingestion stopped by user ({completed_count}/{total_candidates} processed)"
+                                        )
+                                        break
+                                    path, label = futures[future]
+                                    name = os.path.basename(path)
+                                    quick_st = quick_stats_by_path.get(path) or {}
+                                    disp_title = pipeline_status.short_text(quick_st.get("title") or label or name, 64)
+                                    completed_count += 1
+                                    total_waves = max(1, (total_candidates + wave_size - 1) // wave_size)
+                                    cur_wave = ((completed_count - 1) // wave_size) + 1
+                                    wave_tag = f"Wave {cur_wave}/{total_waves} · " if total_waves > 1 else ""
+                                    batch_candidates[path] = label
+                                    try:
+                                        entries = future.result()
+                                        batch_parsed.add(path)
+                                        if not entries:
+                                            batch_scanned.append(name)
+                                        batch_corpus.extend(entries)
+                                        d_stats = _extract_doc_stats_from_entries(entries, path, label, quick_stats=quick_st)
+                                        parsed_doc_stats_all.append(d_stats)
+                                        from research_assistant.shared.pdf_metadata import format_pdf_stats_brief
+
+                                        done_title = pipeline_status.short_text(d_stats.get("title") or disp_title, 64)
+                                        done_brief = format_pdf_stats_brief(d_stats, include_chunks=True)
+                                        rem_paths = [
+                                            fp for f, (fp, _) in futures.items()
+                                            if not f.done()
+                                        ]
+                                        next_note = ""
+                                        if rem_paths:
+                                            nxt_qs = quick_stats_by_path.get(rem_paths[0]) or {}
+                                            nxt_t = pipeline_status.short_text(
+                                                nxt_qs.get("title") or candidates.get(rem_paths[0]) or os.path.basename(rem_paths[0]),
+                                                48,
+                                            )
+                                            more_rem = f" (+{len(rem_paths) - 1} more)" if len(rem_paths) > 1 else ""
+                                            next_note = f"Still parsing: {nxt_t}{more_rem}"
+                                        pipeline_status.add_event(
+                                            f'📑 Parsed "{pipeline_status.short_text(done_title, 54)}"'
+                                            + (f" — {done_brief}" if done_brief else "")
+                                        )
+                                        pipeline_status.update_progress(
+                                            item_current=completed_count,
+                                            item_total=total_candidates,
+                                            item_unit="papers",
+                                            current_item_name=done_title,
+                                            substage=f"{wave_tag}Extracting text, equations, tables & figures",
+                                            detail=f"Parsed paper ({completed_count}/{total_candidates}): {pipeline_status.short_text(done_title, 48)}",
+                                            active_doc=_build_doc_card_from_stats(
+                                                d_stats,
+                                                role=f"{wave_tag}Parsed PDF ({completed_count} of {total_candidates})",
+                                                fallback_title=done_title,
+                                                fallback_filename=name,
+                                                batch_note=next_note,
+                                            ),
+                                        )
+                                    except Exception as e:
+                                        logger.error("%sWorker failed on %s: %s", log_prefix, path, e)
+                                        with commit_state_lock:
+                                            res["failed"].append(path)
+                                        pipeline_status.update_progress(
+                                            item_current=completed_count,
+                                            item_total=total_candidates,
+                                            item_unit="papers",
+                                            current_item_name=disp_title,
+                                            substage=f"{wave_tag}Extracting text, equations, tables & figures",
+                                            detail=f"Failed parsing ({completed_count}/{total_candidates}): {pipeline_status.short_text(disp_title, 48)}",
+                                        )
+
+                                    if len(batch_candidates) >= wave_size:
+                                        if inflight_commit is not None:
+                                            inflight_commit.result()
+                                            inflight_commit = None
+                                        if pipeline_status.is_cancel_requested():
+                                            logger.info(
+                                                "%sSkipping Stage 3 commit for interrupted wave (%d-%d); prior waves preserved.",
+                                                log_prefix,
+                                                batch_span_start,
+                                                completed_count,
+                                            )
+                                            batch_candidates.clear()
+                                            batch_corpus.clear()
+                                            batch_scanned.clear()
+                                            batch_parsed.clear()
+                                            break
+                                        inflight_commit = commit_pool.submit(
+                                            _commit_parsed_wave_with_ctx,
+                                            dict(batch_candidates),
+                                            list(batch_corpus),
+                                            list(batch_scanned),
+                                            set(batch_parsed),
+                                            batch_span_start,
+                                            completed_count,
+                                        )
+                                        batch_candidates.clear()
+                                        batch_corpus.clear()
+                                        batch_scanned.clear()
+                                        batch_parsed.clear()
+                                        batch_span_start = completed_count + 1
+                        finally:
+                            docling_extract.release_converters()
+                            if inflight_commit is not None:
+                                inflight_commit.result()
+                                inflight_commit = None
+
+                        if batch_candidates:
+                            final_end = batch_span_start + len(batch_candidates) - 1
+                            _commit_parsed_wave_with_ctx(
+                                dict(batch_candidates),
+                                list(batch_corpus),
+                                list(batch_scanned),
+                                set(batch_parsed),
+                                batch_span_start,
+                                final_end,
                             )
 
-                    if not candidates:
-                        res["processed"] = 0
-                        res["duplicates"] = pre_duplicates
+                res["duplicates"] = total_duplicates
+                if not had_any_wave_candidates and not pipeline_status.is_cancel_requested():
+                    res["processed"] = 0
+                    if standalone:
+                        pipeline_status.set_status(
+                            active=False,
+                            stage="idle",
+                            stage_label="Idle",
+                            detail="All PDFs already ingested",
+                            last_completed_at=pipeline_status._now_iso(),
+                            last_summary="+0 papers ingested",
+                        )
+                else:
+                    res["processed"] = total_processed
+                    res["scanned_or_empty"] = total_scanned_or_empty
+                    if require_grobid:
+                        res["fell_back"] = sorted(total_fell_back)
+                    res["extraction"] = {mode: len(docs) for mode, docs in total_by_mode.items()}
+                    res["figure_images"] = total_figure_images
+                    if had_summary_run:
+                        res["summaries"] = dict(total_summaries)
+
+                    if pipeline_status.is_cancel_requested():
+                        logger.info("%sIngestion stopped early by user request.", log_prefix)
                         if standalone:
                             pipeline_status.set_status(
                                 active=False,
                                 stage="idle",
                                 stage_label="Idle",
-                                detail="All PDFs already ingested",
-                                last_completed_at=pipeline_status._now_iso(),
-                                last_summary="+0 papers ingested",
+                                detail="Ingestion cancelled",
                             )
                     else:
-                        res["processed"] = len(candidates)
-                        res["scanned_or_empty"] = scanned_or_empty
-
-                        if require_grobid:
-                            fell_back = {
-                                e["document"]
-                                for e in corpus
-                                if e.get("extraction") == "pymupdf" and e.get("document")
-                            }
-                            corpus = [e for e in corpus if e.get("document") not in fell_back]
-                            res["fell_back"] = sorted(fell_back)
-                            res["failed"].extend(
-                                p for p in candidates if pdf_key(p) in fell_back and p not in res["failed"]
-                            )
-                            res["processed"] = len(candidates) - len(fell_back)
-                            if fell_back:
-                                logger.warning(
-                                    "%s%d document(s) could not be read by GROBID and were not stored: %s",
-                                    log_prefix, len(fell_back), ", ".join(sorted(fell_back)[:5]),
-                                )
-
-                        from research_assistant.shared.ingest_v2 import EXTRACTION_MODES_V2 as modes
-
-                        mode_aliases = {"docling_cached": "docling", "docling_ocr": "ocr"}
-                        by_mode = {mode: set() for mode in modes}
-                        for entry in corpus:
-                            raw_mode = entry.get("extraction")
-                            docs = by_mode.get(mode_aliases.get(raw_mode, raw_mode))
-                            if docs is not None and entry.get("document"):
-                                docs.add(entry["document"])
-                        res["extraction"] = {mode: len(docs) for mode, docs in by_mode.items()}
-                        res["figure_images"] = sum(
-                            1 for e in corpus if e.get("type") == "figure_image"
-                        )
-
-                        if by_mode.get("ocr"):
-                            logger.info(
-                                "%s%d of %d document(s) extracted via OCR (%s).",
-                                log_prefix,
-                                len(by_mode["ocr"]),
-                                res["processed"],
-                                ocr_engine or "easyocr",
-                            )
-
-                        if by_mode["pymupdf"]:
-                            logger.warning(
-                                "%s%d of %d document(s) fell back to PyMuPDF extraction — no sections, "
-                                "captions or figures for them, and the bibliography may be in the text. "
-                                "Check GROBID at the configured GROBID_SERVER.",
-                                log_prefix, len(by_mode["pymupdf"]), res["processed"],
-                            )
-
-                        failed_set = set(res["failed"])
-                        valid_candidates = {p: l for p, l in candidates.items() if p not in failed_set}
-                        res["processed"] = len(valid_candidates)
-                        kept_candidates, corpus, duplicates, kept_headers = _drop_title_duplicates(
-                            valid_candidates, corpus, log_prefix=log_prefix, headers=pre_headers
-                        )
-                        candidates = kept_candidates
-                        res["duplicates"] = pre_duplicates + duplicates
-
-                        if corpus:
-                            last_summary_run.update(
-                                attempted=0, made=0, failed=0, error="", failed_docs=[]
-                            )
-                            res["inserted"] = upsert_corpus(corpus)
-                            res["summaries"] = dict(last_summary_run)
-                            logger.info("%sInserted %d new chunk(s).", log_prefix, res["inserted"])
-                        else:
-                            logger.info("%sNo content extracted from the processed PDF(s).", log_prefix)
-
-                        failed_paths = set(res["failed"])
-                        failed_summary_docs = set(last_summary_run.get("failed_docs", []))
-                        if last_summary_run.get("failed", 0) > 0 and not failed_summary_docs:
-                            failed_summary_docs = {
-                                entry.get("document") for entry in corpus if entry.get("document")
-                            }
-                        if failed_summary_docs:
-                            logger.warning(
-                                "Excluding %d paper(s) from manifest because summary generation failed or was cancelled.",
-                                len(failed_summary_docs),
-                            )
-                        if pipeline_status.is_cancel_requested():
-                            docs_in_corpus = {
-                                entry.get("document") for entry in corpus if entry.get("document")
-                            }
-                            marked = [
-                                path for path in candidates
-                                if path not in failed_paths
-                                and pdf_key(path) in docs_in_corpus
-                                and pdf_key(path) not in failed_summary_docs
-                            ]
-                        else:
-                            marked = [
-                                path for path in candidates
-                                if path not in failed_paths
-                                and pdf_key(path) not in failed_summary_docs
-                            ]
-                        if marked:
-                            manifest.add_many(pdf_key(path) for path in marked)
-                            _add_ingested_to_paper_index(marked, kept_headers)
-
-                        if pipeline_status.is_cancel_requested():
-                            logger.info("%sIngestion stopped early by user request.", log_prefix)
-                            if standalone:
-                                pipeline_status.set_status(
-                                    active=False,
-                                    stage="idle",
-                                    stage_label="Idle",
-                                    detail="Ingestion cancelled",
-                                )
-                        else:
+                        with _ingest_lock():
                             if rebuild_index and res["inserted"]:
                                 rebuild_bm25()
 
@@ -1106,23 +1737,43 @@ def ingest_pdfs(
                             except Exception as exc:
                                 logger.debug("Post-batch optimization notice: %s", exc)
 
+                        ing_papers_str = pipeline_status.pluralize(res["processed"], "paper")
+                        ing_chunks_str = pipeline_status.pluralize(res["inserted"], "chunk")
+                        tot_pages_ing = sum(int(ds.get("pages") or 0) for ds in parsed_doc_stats_all)
+                        tot_figs_ing = sum(int(ds.get("figures") or 0) for ds in parsed_doc_stats_all)
+                        extra_meta_bits: list[str] = []
+                        if tot_pages_ing > 0:
+                            extra_meta_bits.append(pipeline_status.pluralize(tot_pages_ing, "page"))
+                        if tot_figs_ing > 0:
+                            extra_meta_bits.append(pipeline_status.pluralize(tot_figs_ing, "figure"))
+                        extra_meta_bits.append(ing_chunks_str)
+                        if res["processed"] == 1 and parsed_doc_stats_all:
+                            only_title = pipeline_status.short_text(parsed_doc_stats_all[0].get("title") or "", 52)
+                            title_sfx = f' — "{only_title}"' if only_title else ""
                             pipeline_status.add_event(
-                                f"✅ Ingested {res['processed']} PDFs ({res['inserted']} chunks)"
+                                f"✅ Ingested {ing_papers_str} ({', '.join(extra_meta_bits)}{title_sfx})"
                             )
-                            pipeline_status.update_progress(
-                                item_current=len(candidates),
-                                item_total=len(candidates),
-                                detail=f"Ingestion batch complete: {res['processed']} processed, {res['inserted']} chunks inserted",
+                        else:
+                            pipeline_status.add_event(
+                                f"✅ Ingested {ing_papers_str} ({', '.join(extra_meta_bits)})"
                             )
-                            if standalone:
-                                pipeline_status.set_status(
-                                    active=False,
-                                    stage="idle",
-                                    stage_label="Idle",
-                                    detail="Ingestion complete",
-                                    last_completed_at=pipeline_status._now_iso(),
-                                    last_summary=f"+{res['processed']} papers ingested",
-                                )
+                        pipeline_status.update_progress(
+                            item_current=total_kept_count,
+                            item_total=total_kept_count,
+                            item_unit="papers",
+                            current_item_name="",
+                            substage="",
+                            detail=f"Ingestion complete: {ing_papers_str} indexed ({ing_chunks_str})",
+                        )
+                        if standalone:
+                            pipeline_status.set_status(
+                                active=False,
+                                stage="idle",
+                                stage_label="Idle",
+                                detail="Ingestion complete",
+                                last_completed_at=pipeline_status._now_iso(),
+                                last_summary=f"+{res['processed']} papers ingested",
+                            )
         except BaseException as exc:
             if standalone:
                 if pipeline_status.is_cancellation(exc):
@@ -1285,9 +1936,11 @@ def _execute_drops(
             "%sDuplicate dropped: %s (matches %s, deleted=%s)",
             log_prefix, doc_key, keeper_doc, deleted,
         )
+
+    if duplicates:
         try:
             pipeline_status.add_event(
-                f"🗑️ Dropped duplicate {doc_key} (matches {keeper_doc})"
+                f"♻️ Skipped {pipeline_status.pluralize(len(duplicates), 'duplicate paper')} already represented in library"
             )
         except Exception:
             pass
@@ -1310,10 +1963,14 @@ def _drop_duplicates_before_parse(
         if pipeline_status.is_cancel_requested():
             return None
         name = os.path.basename(path)
+        disp_title = pipeline_status.short_text(label or name, 60)
         pipeline_status.update_progress(
             item_current=i,
             item_total=n,
-            detail=f"Checking for duplicates [{i}/{n}]: {name}",
+            item_unit="papers",
+            current_item_name=disp_title,
+            substage="Checking for duplicate papers before parsing",
+            detail=f"Checking header ({i}/{n}): {pipeline_status.short_text(disp_title, 48)}",
         )
         headers[path] = _read_header_for_dedupe(path)
 
@@ -1488,11 +2145,14 @@ def _ingest_pdfs_locked(
     if not candidates:
         logger.info("%sNothing to ingest.", log_prefix)
         if result["skipped"]:
-            pipeline_status.add_event(f"ℹ️ All {result['skipped']} PDF(s) already indexed into corpus")
+            skip_str = pipeline_status.pluralize(result["skipped"], "paper")
+            pipeline_status.add_event(f"ℹ️ All {skip_str} already indexed in shared library")
             pipeline_status.update_progress(
                 item_current=0,
                 item_total=0,
-                detail=f"All {result['skipped']} PDF(s) already ingested, skipping",
+                item_unit="papers",
+                substage="",
+                detail=f"All {skip_str} already indexed in shared library",
             )
         return result
 
@@ -1506,7 +2166,8 @@ def _ingest_pdfs_locked(
             total_steps=5,
             item_total=len(candidates),
             item_current=0,
-            detail=f"Starting ingestion of {len(candidates)} PDF(s)",
+            item_unit="papers",
+            detail=f"Starting ingestion of {pipeline_status.pluralize(len(candidates), 'paper')}",
         )
 
     try:
@@ -1543,6 +2204,8 @@ def _ingest_pdfs_locked(
 
         corpus = []
         scanned_or_empty = []
+        locked_doc_stats: list[dict] = []
+        locked_quick_stats = _announce_parse_candidates(candidates) if candidates else {}
         try:
             if workers <= 1:
                 logger.info("%sProcessing %d PDF(s) sequentially…", log_prefix, len(candidates))
@@ -1552,11 +2215,21 @@ def _ingest_pdfs_locked(
                         pipeline_status.add_event(f"⏹️ Ingestion stopped by user ({i-1}/{len(candidates)} processed)")
                         break
                     name = os.path.basename(path)
+                    q_st = locked_quick_stats.get(path) or {}
+                    disp_title = pipeline_status.short_text(q_st.get("title") or label or name, 64)
                     pipeline_status.update_progress(
-                        item_current=i,
+                        item_current=i - 1,
                         item_total=len(candidates),
-                        current_item_name=label or name,
-                        detail=f"Parsing PDF [{i}/{len(candidates)}]: {name}",
+                        item_unit="papers",
+                        current_item_name=disp_title,
+                        substage="Extracting text, equations, tables & figures",
+                        detail=f"Parsing paper ({i}/{len(candidates)}): {pipeline_status.short_text(disp_title, 48)}",
+                        active_doc=_build_doc_card_from_stats(
+                            q_st,
+                            role=f"Parsing PDF ({i} of {len(candidates)})",
+                            fallback_title=disp_title,
+                            fallback_filename=name,
+                        ),
                     )
                     logger.info("%s[%d/%d] %s", log_prefix, i, len(candidates), name)
                     try:
@@ -1569,11 +2242,43 @@ def _ingest_pdfs_locked(
                         if not entries:
                             scanned_or_empty.append(name)
                         corpus.extend(entries)
+                        d_stats = _extract_doc_stats_from_entries(entries, path, label, quick_stats=q_st)
+                        locked_doc_stats.append(d_stats)
+                        from research_assistant.shared.pdf_metadata import format_pdf_stats_brief
+
+                        done_title = pipeline_status.short_text(d_stats.get("title") or disp_title, 64)
+                        done_brief = format_pdf_stats_brief(d_stats, include_chunks=True)
+                        pipeline_status.add_event(
+                            f'📑 Parsed "{pipeline_status.short_text(done_title, 54)}"'
+                            + (f" — {done_brief}" if done_brief else "")
+                        )
+                        pipeline_status.update_progress(
+                            item_current=i,
+                            item_total=len(candidates),
+                            item_unit="papers",
+                            current_item_name=done_title,
+                            substage="Extracting text, equations, tables & figures",
+                            detail=f"Parsed paper ({i}/{len(candidates)}): {pipeline_status.short_text(done_title, 48)}",
+                            active_doc=_build_doc_card_from_stats(
+                                d_stats,
+                                role=f"Parsed PDF ({i} of {len(candidates)})",
+                                fallback_title=done_title,
+                                fallback_filename=name,
+                            ),
+                        )
                     except Exception as e:
                         if pipeline_status.is_cancellation(e):
                             raise
                         logger.error("%sFailed to parse %s: %s", log_prefix, path, e)
                         result["failed"].append(path)
+                        pipeline_status.update_progress(
+                            item_current=i,
+                            item_total=len(candidates),
+                            item_unit="papers",
+                            current_item_name=disp_title,
+                            substage="Extracting text, equations, tables & figures",
+                            detail=f"Failed parsing ({i}/{len(candidates)}): {pipeline_status.short_text(disp_title, 48)}",
+                        )
             else:
                 logger.info(
                     "%sProcessing %d PDF(s) with %d workers…", log_prefix, len(candidates), workers
@@ -1600,21 +2305,49 @@ def _ingest_pdfs_locked(
                             break
                         path, label = futures[future]
                         name = os.path.basename(path)
+                        q_st = locked_quick_stats.get(path) or {}
+                        disp_title = pipeline_status.short_text(q_st.get("title") or label or name, 64)
                         completed_count += 1
-                        pipeline_status.update_progress(
-                            item_current=completed_count,
-                            item_total=len(candidates),
-                            current_item_name=label or name,
-                            detail=f"Parsed [{completed_count}/{len(candidates)}]: {name}",
-                        )
                         try:
                             entries = future.result()
                             if not entries:
                                 scanned_or_empty.append(name)
                             corpus.extend(entries)
+                            d_stats = _extract_doc_stats_from_entries(entries, path, label, quick_stats=q_st)
+                            locked_doc_stats.append(d_stats)
+                            from research_assistant.shared.pdf_metadata import format_pdf_stats_brief
+
+                            done_title = pipeline_status.short_text(d_stats.get("title") or disp_title, 64)
+                            done_brief = format_pdf_stats_brief(d_stats, include_chunks=True)
+                            pipeline_status.add_event(
+                                f'📑 Parsed "{pipeline_status.short_text(done_title, 54)}"'
+                                + (f" — {done_brief}" if done_brief else "")
+                            )
+                            pipeline_status.update_progress(
+                                item_current=completed_count,
+                                item_total=len(candidates),
+                                item_unit="papers",
+                                current_item_name=done_title,
+                                substage="Extracting text, equations, tables & figures",
+                                detail=f"Parsed paper ({completed_count}/{len(candidates)}): {pipeline_status.short_text(done_title, 48)}",
+                                active_doc=_build_doc_card_from_stats(
+                                    d_stats,
+                                    role=f"Parsed PDF ({completed_count} of {len(candidates)})",
+                                    fallback_title=done_title,
+                                    fallback_filename=name,
+                                ),
+                            )
                         except Exception as e:
                             logger.error("%sWorker failed on %s: %s", log_prefix, path, e)
                             result["failed"].append(path)
+                            pipeline_status.update_progress(
+                                item_current=completed_count,
+                                item_total=len(candidates),
+                                item_unit="papers",
+                                current_item_name=disp_title,
+                                substage="Extracting text, equations, tables & figures",
+                                detail=f"Failed parsing ({completed_count}/{len(candidates)}): {pipeline_status.short_text(disp_title, 48)}",
+                            )
         finally:
             docling_extract.release_converters()
 
@@ -1726,13 +2459,18 @@ def _ingest_pdfs_locked(
         except Exception as exc:
             logger.debug("Post-batch optimization notice: %s", exc)
 
+        ing_papers_str = pipeline_status.pluralize(result["processed"], "paper")
+        ing_chunks_str = pipeline_status.pluralize(result["inserted"], "chunk")
         pipeline_status.add_event(
-            f"✅ Ingested {result['processed']} PDFs ({result['inserted']} chunks)"
+            f"✅ Ingested {ing_papers_str} ({ing_chunks_str})"
         )
         pipeline_status.update_progress(
             item_current=len(candidates),
             item_total=len(candidates),
-            detail=f"Ingestion batch complete: {result['processed']} processed, {result['inserted']} chunks inserted",
+            item_unit="papers",
+            current_item_name="",
+            substage="",
+            detail=f"Ingestion complete: {ing_papers_str} indexed ({ing_chunks_str})",
         )
         if standalone:
             pipeline_status.set_status(

@@ -125,6 +125,18 @@ def _clear_in_process_caches():
     if st is not None:
         st.cache_data.clear()
         st.cache_resource.clear()
+        dgs = mods.get("streamlit.delta_generator_singletons")
+        if dgs is not None and hasattr(dgs, "get_dg_singleton_instance"):
+            try:
+                inst = dgs.get_dg_singleton_instance()
+                for dg_attr in ("main_dg", "sidebar_dg", "event_dg"):
+                    dg = getattr(inst, dg_attr, None)
+                    if dg is not None and hasattr(dg, "_form_data"):
+                        dg._form_data = None
+                if hasattr(dgs, "context_dg_stack") and getattr(inst, "main_dg", None) is not None:
+                    dgs.context_dg_stack.set((inst.main_dg,))
+            except Exception:
+                pass
 
 
 @pytest.fixture(autouse=True)

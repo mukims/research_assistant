@@ -699,6 +699,62 @@ def attach_cited_summaries(claims: list[dict]) -> None:
             c["cited_summary"] = sums[doc]
 
 
+_PRONOUN_DEMONSTRATIVE_RE = re.compile(
+    r"\b(?:this|that|these|those|such)\s+(?:method|approach|technique|model|algorithm|framework|system|study|work|paper)\b",
+    re.IGNORECASE,
+)
+
+
+def strip_intra_doc_biblio_noise(query: str, ref: dict | None) -> str:
+    """Strip cited author surnames, year, and redundant title header before intra-document search.
+
+    When ``hybrid_search`` is already restricted to ``doc_filter={cited_doc}``, the cited paper's
+    own author names and publication year match Page-1 front matter / running headers rather than
+    Results or Methods. If *query* uses the ``'<Author Year Title>: <claim>'`` fallback template,
+    the title prefix is also dropped unless ``<claim>`` relies on an unresolved demonstrative
+    ('this method') or has fewer than 5 words.
+    """
+    q = (query or "").strip()
+    if not q or not isinstance(ref, dict):
+        return q
+
+    ref_title = (ref.get("title") or "").strip()
+    if ":" in q and ref_title:
+        head, tail = q.split(":", 1)
+        tail_s = tail.strip()
+        if ref_title.lower() in head.lower() and tail_s:
+            if len(tail_s.split()) >= 5 and not _PRONOUN_DEMONSTRATIVE_RE.search(tail_s):
+                q = tail_s
+
+    surnames: list[str] = []
+    for raw_auth in ref.get("authors") or []:
+        a_clean = _fold_accents(str(raw_auth or "")).strip()
+        if not a_clean:
+            continue
+        surname = a_clean.split(",")[0].strip() if "," in a_clean else a_clean.split()[-1].strip()
+        if len(surname) >= 3:
+            surnames.append(surname)
+
+    cleaned = q
+    for sname in surnames[:3]:
+        cleaned = re.sub(
+            rf"\b{re.escape(sname)}(?:\s+et\s+al\.?)?\b[,;:\s]*",
+            " ",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        folded_q = _fold_accents(cleaned)
+        if re.search(rf"\b{re.escape(sname)}\b", folded_q, re.IGNORECASE) and folded_q == cleaned:
+            cleaned = re.sub(rf"\b{re.escape(sname)}\b[,;:\s]*", " ", cleaned, flags=re.IGNORECASE)
+
+    year_val = str(ref.get("year") or "").strip()
+    if re.fullmatch(r"(?:1[89]\d{2}|20\d{2})", year_val):
+        cleaned = re.sub(rf"\(?\b{re.escape(year_val)}[a-z]?\b\)?[,;:\s]*", " ", cleaned)
+
+    cleaned = re.sub(r"^\s*[:;,\-–—]+\s*", "", " ".join(cleaned.split())).strip()
+    return cleaned if len(cleaned) >= 6 else q
+
+
 def contextualize_citation_queries(claims: list[dict], model: str | None = None, enabled: bool | None = None) -> None:
     """Batch-contextualize search queries for claims using paragraph context.
 
@@ -782,7 +838,10 @@ def contextualize_citation_queries(claims: list[dict], model: str | None = None,
             "caption below) instead of its number — the cited paper has its own figure numbers.\n"
             "3. Phrase the query in the cited paper's own vocabulary: its summary, where given, says "
             "what it calls its system and method.\n"
-            "4. Include the cited author's name, publication year, and essential domain keywords.\n"
+            "4. Do NOT include the cited authors' names, publication year, or paper title — search "
+            "already runs strictly inside the cited paper, where author/title tokens match Page-1 "
+            "front matter rather than Results or Methods. Emit only concrete domain concepts, "
+            "quantities, variables, organisms/materials, methods, and conditions.\n"
             "5. Keep each query concise (10-25 words), focused on concrete technical search terms.\n"
             "6. Return ONLY a valid JSON array of strings in the exact same order as the inputs, e.g.:\n"
             '["query for 0", "query for 1"]\n\n'

@@ -65,6 +65,13 @@ os.makedirs(config.DATA_DIR, exist_ok=True)
 if not _check_auth():
     st.stop()
 
+if not ("unittest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST")):
+    try:
+        from research_assistant.shared import run_jobs as _startup_run_jobs
+        _startup_run_jobs.ensure_startup_reconciled()
+    except Exception:
+        pass
+
 # ─── UI Styling ─────────────────────────────────────────────────────────────
 
 st.markdown(
@@ -91,6 +98,71 @@ st.markdown(
     .stTabs [aria-selected="true"] {
         font-weight: 600;
         border-bottom: 2px solid #4f46e5;
+    }
+    /* Keep primary navigation tabs always visible while scrolling deep in chat or audit views */
+    [data-testid="stApp"] {
+        --marvin-tabbar-bg: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+        [data-testid="stApp"] {
+            --marvin-tabbar-bg: #0e1117;
+        }
+    }
+    @supports (color: light-dark(#ffffff, #0e1117)) {
+        [data-testid="stApp"] {
+            --marvin-tabbar-bg: light-dark(#ffffff, #0e1117);
+        }
+    }
+    :is(
+        .stTabs.st-key-main_tabs,
+        [data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] > [data-testid="stTabs"]
+    ) > div > :is([role="tablist"], [data-baseweb="tab-list"]),
+    :is(
+        .stTabs.st-key-main_tabs,
+        [data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] > [data-testid="stTabs"]
+    ) > [data-baseweb="tab-list"] {
+        position: sticky;
+        top: 3.75rem;
+        z-index: 50;
+        padding-top: 0.25rem;
+        background-color: var(--marvin-tabbar-bg, #ffffff);
+        box-shadow:
+            -0.5rem 0 0 0 var(--marvin-tabbar-bg, #ffffff),
+            0.5rem 0 0 0 var(--marvin-tabbar-bg, #ffffff),
+            0 -0.35rem 0 0 var(--marvin-tabbar-bg, #ffffff),
+            -0.5rem -0.35rem 0 0 var(--marvin-tabbar-bg, #ffffff),
+            0.5rem -0.35rem 0 0 var(--marvin-tabbar-bg, #ffffff),
+            0 1px 0 0 rgba(128, 128, 128, 0.16);
+    }
+    [data-testid="stAppViewContainer"]:has([data-testid="stHeader"]:empty) :is(
+        .stTabs.st-key-main_tabs,
+        [data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] > [data-testid="stTabs"]
+    ) > div > :is([role="tablist"], [data-baseweb="tab-list"]),
+    [data-testid="stAppViewContainer"]:has([data-testid="stHeader"]:empty) :is(
+        .stTabs.st-key-main_tabs,
+        [data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] > [data-testid="stTabs"]
+    ) > [data-baseweb="tab-list"] {
+        top: 0;
+    }
+    :is(
+        .stTabs.st-key-main_tabs,
+        [data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] > [data-testid="stTabs"]
+    ) > [data-testid^="stTabsScroll"] {
+        top: 0.25rem;
+        z-index: 51;
+    }
+    @media print {
+        :is(
+            .stTabs.st-key-main_tabs,
+            [data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] > [data-testid="stTabs"]
+        ) > div > :is([role="tablist"], [data-baseweb="tab-list"]),
+        :is(
+            .stTabs.st-key-main_tabs,
+            [data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] > [data-testid="stTabs"]
+        ) > [data-baseweb="tab-list"] {
+            position: static;
+            box-shadow: none;
+        }
     }
     .stButton > button {
         border-radius: 8px;
@@ -152,7 +224,10 @@ st.caption(
 
 _render_docker_fallback_notice()
 
-(tab_audit, tab_draft, tab_idea, tab_chat, tab_corpus, tab_metrics, tab_guide_labs) = st.tabs(MAIN_TABS)
+(tab_audit, tab_draft, tab_idea, tab_chat, tab_corpus, tab_metrics, tab_guide_labs) = st.tabs(
+    MAIN_TABS,
+    key="main_tabs",
+)
 
 with tab_audit:
     render_audit_tab()
